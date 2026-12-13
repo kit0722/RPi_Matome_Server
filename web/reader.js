@@ -6016,6 +6016,10 @@ function trimLinkFarmTail(container) {
       );
 
     if (!looksLikeFarm) continue;
+    // The first reply can contain a multi-link tweet. Never discard a
+    // required reply, or a later protected reply, as a link directory.
+    if (children.slice(i).some(node => node.matches('[data-required-reply="1"]') ||
+        node.querySelector('[data-required-reply="1"]'))) continue;
 
     for (let j = i; j < children.length; j++) children[j].remove();
     break;
