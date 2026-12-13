@@ -1558,11 +1558,16 @@ class ReadyStore:
         with self.connect() as c:
             row=c.execute("""SELECT url,ready_time,body_file,assets,revision FROM articles WHERE url=?
               AND schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
-              AND (state='ready' OR state IN ('retry','preparing'))""",(url,VIEW_SCHEMA_MIN)).fetchone()
+              AND (state='ready' OR state IN ('retry','preparing') OR (state='retired' AND view_until>?))""",(url,VIEW_SCHEMA_MIN,time.time())).fetchone()
             if not row:return None
             try:assets=[a for a in json.loads(row['assets'] or '[]') if ASSET_RE.fullmatch(str(a or ''))]
             except Exception:assets=[]
-            sizes={r['path']:int(r['size'] or 0) for r in c.execute('SELECT path,size FROM asset_files')}
+            # Match article() for still-leased readers, without scanning unrelated assets.
+            sizes={}
+            for offset in range(0,len(assets),500):
+                batch=assets[offset:offset+500]
+                query='SELECT path,size FROM asset_files WHERE path IN ('+','.join('?' for _ in batch)+')'
+                sizes.update((r['path'],int(r['size'] or 0)) for r in c.execute(query,batch))
         body_path=self.bodies / row['body_file']
         try:body_bytes=int(body_path.stat().st_size)
         except OSError:return None

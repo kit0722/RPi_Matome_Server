@@ -36,6 +36,21 @@ class NewBufferFlowTests(unittest.TestCase):
                 (url,item,source_time,ready_time,state,body_file,schema_version,release_time)
                 VALUES (?,?,?,?,?,?,?,?)""", data)
 
+    def test_retired_body_and_inventory_share_the_same_read_lease(self):
+        self.seed("lease", 1, 2)
+        url = "https://example.test/lease/1"
+        path = "/prepared/assets/" + "a"*64 + ".jpg"
+        with self.store.connect() as db:
+            db.execute("INSERT INTO asset_files VALUES (?,?)", (path, 123))
+            db.execute("UPDATE articles SET assets=?, state='retired', view_until=? WHERE url=?",
+                       (json.dumps([path]), 4102444800, url))
+        self.assertIsNotNone(self.store.article(url))
+        self.assertEqual(self.store.app_cache_info(url)["assets"], [{"path":path,"bytes":123}])
+        with self.store.connect() as db:
+            db.execute("UPDATE articles SET view_until=0 WHERE url=?", (url,))
+        self.assertIsNone(self.store.article(url))
+        self.assertIsNone(self.store.app_cache_info(url))
+
     def test_partial_ack_is_atomic_idempotent_and_monotonic(self):
         self.seed("base", 1000, 1500)
         self.seed("new", 1500, 1519)
