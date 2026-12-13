@@ -162,3 +162,17 @@ class StabilityTests(unittest.TestCase):
         self.assertIsNone(self.store.known_asset(source))
         self.store.save_asset(b'gif','image/gif',source)
         self.assertEqual(self.store.maintain(),[])
+
+    def test_source_cleanup_preserves_allowed_topics_and_claims(self):
+        self.seed('allowed')
+        self.seed('disabled')
+        with self.store.connect() as c:
+            c.execute("UPDATE articles SET item=? WHERE url='disabled'",(json.dumps({'source':'other'}),))
+            for name in ['allowed','disabled']:
+                c.execute("INSERT INTO topic_history VALUES (?,?,?,?,?,?,?,?)",(name,name,name,name,name,1,1,1))
+                c.execute("INSERT INTO asset_claims VALUES (?,?,?)",(name,'p',1))
+            c.execute("UPDATE articles SET state='pending' WHERE url='disabled'")
+        self.assertEqual(self.store.filter_unpublished_sources(['test']),1)
+        with self.store.connect() as c:
+            self.assertEqual([r[0] for r in c.execute('SELECT url FROM topic_history')],['allowed'])
+            self.assertEqual([r[0] for r in c.execute('SELECT article FROM asset_claims')],['allowed'])

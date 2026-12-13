@@ -156,6 +156,8 @@ class ReadyStore:
                   body_file TEXT, assets TEXT, title TEXT, thumb TEXT, error TEXT, view_until REAL NOT NULL DEFAULT 0,
                   schema_version INTEGER NOT NULL DEFAULT 33, legacy_public_time REAL NOT NULL DEFAULT 0,
                   revision TEXT NOT NULL DEFAULT '', release_time REAL NOT NULL DEFAULT 0);
+                CREATE INDEX IF NOT EXISTS disabled_topic_urls ON articles(url)
+                    WHERE state IN ('evicted','retired') AND substr(error,1,6)='許可サイト外';
                 CREATE INDEX IF NOT EXISTS ready_order ON articles(state,ready_time DESC);
                 CREATE INDEX IF NOT EXISTS queue_due ON articles(state,retry_at,attempts,source_time DESC);
                 CREATE TABLE IF NOT EXISTS status (key TEXT PRIMARY KEY,value TEXT);
@@ -559,7 +561,7 @@ class ReadyStore:
                 c.execute(f"UPDATE articles SET state='evicted',error='最新待機枠の対象外' "
                           f"WHERE state IN ('pending','retry','failed') "
                           f"AND (body_file IS NULL OR ready_time IS NULL) AND url NOT IN ({placeholders})", active_urls)
-                c.execute("DELETE FROM asset_claims WHERE article IN (SELECT url FROM articles WHERE state='evicted')")
+                c.execute("DELETE FROM asset_claims WHERE EXISTS (SELECT 1 FROM articles a WHERE a.url=asset_claims.article AND a.state='evicted')")
         self.set_status('last_discovery', int(time.time()*1000))
         return len(latest)
 
@@ -580,9 +582,9 @@ class ReadyStore:
                 else:
                     c.execute("UPDATE articles SET state='evicted',error='許可サイト外のため候補除外' WHERE url=?", (row['url'],))
                 changed += 1
-            c.execute("DELETE FROM asset_claims WHERE article IN (SELECT url FROM articles WHERE state='evicted')")
+            c.execute("DELETE FROM asset_claims WHERE EXISTS (SELECT 1 FROM articles a WHERE a.url=asset_claims.article AND a.state='evicted')")
             # Disabled-source topics must not suppress articles from still-enabled sources.
-            c.execute("DELETE FROM topic_history WHERE url IN (SELECT url FROM articles WHERE state IN ('evicted','retired') AND error LIKE '許可サイト外%')")
+            c.execute("DELETE FROM topic_history WHERE url IN (SELECT url FROM articles INDEXED BY disabled_topic_urls WHERE state IN ('evicted','retired') AND substr(error,1,6)='許可サイト外')")
         return changed
 
     def next_job(self):
