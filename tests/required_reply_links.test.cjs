@@ -12,3 +12,8 @@ const children=[block(),block(true,7),block(),block(false,6)];
 run({children});
 assert.deepEqual(children.map(x=>!!x.removed),[false,false,false,true]);
 console.log('PASS multiple links in required reply preserved, trailing link directory removed');
+const embeds=block(false,8);
+embeds.querySelector=selector=>selector.includes('twitter-tweet');
+run({children:[block(),embeds]});
+assert(!embeds.removed);
+console.log('PASS embedded posts retained');

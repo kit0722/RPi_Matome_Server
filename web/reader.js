@@ -5435,6 +5435,7 @@ function removeMidArticleExternalCards(container, baseUrl="") {
   const anchors = [...container.querySelectorAll("a[href]")].filter(a => isLikelyExternalArticleLink(a, baseUrl));
   for (const a of anchors) {
     if (!container.contains(a)) continue;
+    if (isRabbitSokuhoUrl(baseUrl) && a.closest('blockquote.twitter-tweet,[data-x-embed-preserve="1"]')) continue;
     if (a.closest('[data-required-reply="1"]')) continue;
 
     let block = a;
@@ -6019,7 +6020,8 @@ function trimLinkFarmTail(container) {
     // The first reply can contain a multi-link tweet. Never discard a
     // required reply, or a later protected reply, as a link directory.
     if (children.slice(i).some(node => node.matches('[data-required-reply="1"]') ||
-        node.querySelector('[data-required-reply="1"]'))) continue;
+        node.querySelector('[data-required-reply="1"]') ||
+        node.querySelector('blockquote.twitter-tweet,[data-x-embed-preserve="1"],.x-static-card'))) continue;
 
     for (let j = i; j < children.length; j++) children[j].remove();
     break;
