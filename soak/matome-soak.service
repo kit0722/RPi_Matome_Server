@@ -1,0 +1,31 @@
+[Unit]
+Description=Matome HDD endurance test
+After=network-online.target rpi-matome.service
+RequiresMountsFor=/mnt/kit-hdd
+ConditionPathIsMountPoint=/mnt/kit-hdd
+ConditionPathExists=/mnt/kit-hdd/MatomeSoak/active
+
+[Service]
+User=kit
+WorkingDirectory=/mnt/kit-hdd/MatomeSoak
+ExecStart=/usr/bin/python3 -Bu monitor.py
+Restart=on-failure
+RestartSec=60
+Nice=19
+CPUQuota=35%
+IOWeight=1
+IOSchedulingClass=idle
+TasksMax=180
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/mnt/kit-hdd/MatomeSoak /opt/rpi-matome/cache/prepared
+ReadOnlyPaths=/opt/rpi-matome/cache/prepared/ready.sqlite3 /mnt/kit-hdd/Matome_Cache
+NoNewPrivileges=yes
+UMask=0077
+Environment=HOME=/mnt/kit-hdd/MatomeSoak/work
+StandardOutput=append:/mnt/kit-hdd/MatomeSoak/service.log
+StandardError=inherit
+
+[Install]
+WantedBy=multi-user.target

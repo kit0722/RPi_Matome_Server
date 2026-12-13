@@ -1,0 +1,170 @@
+import sys,os,json,time,hashlib,sqlite3,threading,traceback,re,html,collections
+import urllib.request as http,urllib.parse as url,xml.etree.ElementTree as ET
+from pathlib import Path as P
+from contextlib import closing
+source=P('/opt/rpi-matome')
+work=P.cwd()/'work'
+assert work.parent==P('/mnt/kit-hdd/MatomeSoak') and work.is_dir()
+n=int(sys.argv[1])
+sys.path.insert(0,str(source))
+os.environ['MATOME_CACHE_DIR']=str(work/'cache')
+import server as api,prepare_worker as worker
+store=api.READY
+assert store.db.is_relative_to(work)
+def log(event,**kw):
+    print('@'+json.dumps(dict(event=event,t=time.time(),**kw),ensure_ascii=False),flush=True)
+def httpd(handler):
+    h=api.ThreadingHTTPServer(('127.0.0.1',0),handler)
+    threading.Thread(target=h.serve_forever,daemon=True).start()
+    return h,'http://127.0.0.1:'+str(h.server_port)
+h,origin=httpd(api.Handler)
+def get(path,data=None):
+    with http.urlopen(origin+path,None if data is None else json.dumps(data).encode(),timeout=16) as f:
+        if path.startswith('/prepared/'):return f.read()
+        a=json.load(f)
+        assert a.get('ok',True),a.get('error')
+        return a
+def live():
+    return closing(sqlite3.connect((source/'cache/prepared/ready.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=6))
+def inspect_item(x):
+    u=x['link']
+    assert url.urlsplit(u).scheme in ('http','https') and url.urlsplit(u).hostname
+    a=get('/api/app-article?'+url.urlencode(dict(url=u,rev=x['revision'])))
+    b=a['article']
+    assert b['url']==u and b['revision']==x['revision'] and b['title']==x['title'] and b['title'].strip()
+    raw=b['html']
+    text=html.unescape(re.sub('<[^>]*>','',raw)).strip()
+    links=re.findall(r'''href=["']([^"']*)''',raw,re.I)
+    bad=[v for v in links if not v or v.lower().startswith('javascript:') or (v.startswith('http') and not url.urlsplit(v).hostname)]
+    assets=a['cache']['assets']
+    assert text or assets
+    assert not bad,bad[:2]
+    refs=set(re.findall('/prepared/assets/[0-9a-f]{64}[.][a-z0-9]+',raw))
+    assert refs.issubset({v['path'] for v in assets})
+    for v in assets:
+        assert store.asset_path(v['path']).stat().st_size==v['bytes']>0
+    sample=assets if n%6==3 else ([assets[n%len(assets)]] if assets else [])
+    for v in sample:
+        data=get(v['path'])
+        assert len(data)==v['bytes'] and hashlib.sha256(data).hexdigest()==P(v['path']).stem
+        worker._validate_image_bytes(data,v['mime'])
+    return len(text),len(links),len(assets),len(sample)
+def check300():
+    with live() as db:
+        db.row_factory=sqlite3.Row
+        db.execute('BEGIN')
+        cutoff=db.execute("select value from status where key='new_buffer_cutoff'").fetchone()[0]
+        rows=db.execute("""select * from articles where schema_version>=33 and body_file is not null and ready_time is not null
+          and release_time>0 and state in ('ready','retry','preparing') order by release_time desc,url limit 800""").fetchall()
+    with store.connect() as c:
+        c.execute("insert or replace into status values('new_buffer_cutoff',?)",(cutoff,))
+        for r in rows:
+            assert P(r['body_file']).name==r['body_file']
+            (store.bodies/r['body_file']).symlink_to(source/'cache/prepared/bodies'/r['body_file'])
+            for path in json.loads(r['assets'] or '[]'):
+                p=store.asset_path(path)
+                if not p.is_symlink():p.symlink_to(source/'cache/prepared/assets'/p.name)
+            c.execute('insert into articles ('+','.join(r.keys())+') values ('+','.join('?'*len(r))+')',tuple(r))
+        assert c.execute('pragma integrity_check').fetchone()[0]=='ok'
+    st=get('/api/new-buffer-state')
+    before=get('/api/ready-list')['items']
+    expected=[r['url'] for r in sorted(rows,key=lambda r:(r['release_time'],r['url']),reverse=True) if r['release_time']>float(cutoff)]
+    assert len(expected)==st['new_buffer']==300,(len(expected),st)
+    assert [x['link'] for x in before[:300]]==expected
+    h.shutdown()
+    h.server_close()
+    try:get('/api/ready-list')
+    except OSError:pass
+    else:raise AssertionError('disconnect')
+    reconnect()
+    start=time.monotonic()
+    result=get('/api/consume-new-buffer',dict(through=st['latest_new_release_time']))
+    elapsed=time.monotonic()-start
+    items=result['items']
+    assert result['consumed_count']==300 and len(items)==500 and result['new_buffer']==0
+    assert [x['link'] for x in items[:300]]==expected and len(set(x['link'] for x in items))==500
+    assert [x['link'] for x in get('/api/ready-list')['items']]==[x['link'] for x in items]
+    assert get('/api/consume-new-buffer',dict(through=st['latest_new_release_time']))['consumed_count']==0
+    log('ack',elapsed=elapsed,count=300,committed=len(items),reconnect=True,duplicateTitles=[k for k,v in collections.Counter(x['title'] for x in items).items() if v>1],sources=collections.Counter(x['source'] for x in items[:300]))
+    checked=[]
+    for x in items[:300]:
+        try:checked.append(inspect_item(x))
+        except Exception:log('article_error',url=x['link'],error=traceback.format_exc())
+        time.sleep(.12)
+    log('bodies',checked=len(checked),totals=list(map(sum,zip(*checked))))
+def reconnect():
+    global h,origin
+    h,origin=httpd(api.Handler)
+def feeds():
+    sites=re.findall(r'\{ name: "([^"]+)", url: "([^"]+)" \}',(api.WEB/'index.js').read_text())
+    assert sites
+    log('registry',count=len(sites))
+    for name,feed in sites:
+        try:
+            with http.urlopen(http.Request(feed,headers={'User-Agent':api.UA}),timeout=10) as f:raw=f.read(4000000)
+            root=ET.fromstring(raw)
+            urls=[]
+            for item in root.iter():
+                if item.tag.split('}')[-1] not in ('item','entry'):continue
+                for link in item.findall('{*}link'):
+                    u=(link.get('href') or link.text or '').strip()
+                    if u.startswith(('https://','http://')) and item.findtext('{*}title'):
+                        urls.append(u)
+                        break
+            assert urls,'no valid entries'
+            with live() as db:
+                states=dict(db.execute('select url,state from articles where url in ('+','.join('?'*len(urls[:40]))+')',urls[:40]))
+            log('feed',site=name,count=len(urls),duplicate=len(urls)-len(set(urls)),urls=urls[:40],states=states)
+        except Exception:log('feed_error',site=name,feed=feed,error=traceback.format_exc())
+        time.sleep(1)
+def browser():
+    local,base=httpd(worker.PreparationHandler)
+    fault=n%6==1 or not list(P(P('active').read_text().strip()).glob('timeout.ok'))
+    if fault:
+        b=worker.Browser(base)
+        try:
+            pid=b.driver_pid
+            proc=b.service.process
+            started=time.monotonic()
+            try:b._operation('local-test','timeout',lambda:b.driver.execute_async_script('setTimeout(arguments[0], 15000)'),1)
+            except Exception as exc:
+                log('webdriver_interrupted',error=traceback.format_exc())
+                assert time.monotonic()-started>=1
+            else:raise AssertionError('timeout not signalled')
+            rc=proc.wait(timeout=8)
+            assert not P('/proc',str(pid)).exists()
+            log('driver_stopped',pid=pid,rc=rc)
+        finally:b.close()
+    b=worker.Browser(base)
+    try:
+        d=b.discover()
+        candidates=d['items']
+        assert candidates
+        log('discovery',count=len(candidates),sites=collections.Counter(x['source'] for x in candidates),stats={k:v for k,v in d.items() if k!='items' and isinstance(v,(int,float))})
+        if fault:(P(P('active').read_text().strip())/'timeout.ok').touch()
+        with store.connect() as c:seen={r[0] for r in c.execute('select url from articles')}
+        fresh=[x for x in candidates if x['link'] not in seen]
+        assert fresh
+        store.discover(fresh[:10],authoritative=False)
+        job=store.next_job()
+        assert job
+        worker._prepare_claimed_job(b,job)
+        get('/api/new-buffer-state')
+        stop=threading.Event()
+        threading.Thread(target=api.standby_release_pump,args=(stop,),daemon=True).start()
+        try:
+            for i in range(12):
+                time.sleep(5)
+                matches=[x for x in get('/api/ready-list')['items'] if x['link']==job['link']]
+                if matches:
+                    log('fresh',url=job['link'],site=job['source'],content=inspect_item(matches[0]))
+                    return
+            raise TimeoutError('not listed')
+        finally:stop.set()
+    finally:b.close()
+stages=(browser,) if P('browser-only').exists() else (check300,feeds,browser)
+P('browser-only').unlink(missing_ok=True)
+for fn in stages:
+    try:fn()
+    except Exception:log('error',stage=fn.__name__,error=traceback.format_exc())
+log('end')
