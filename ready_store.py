@@ -465,7 +465,7 @@ class ReadyStore:
         n=self._clamp_standby_target(value)
         with self.connect() as c:
             c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',('standby_target',json.dumps(n)))
-        self.maintain()
+        self.maintain_if_due(0)
         return n
 
     def standby_count(self):
@@ -1014,7 +1014,16 @@ class ReadyStore:
             raise ValueError('invalid prepared asset path')
         return self.assets / match.group(1)
 
+    @staticmethod
+    def _source_key(source):
+        # Inline images bypass the HTTP cache. Never put megabytes of base64
+        # in a SQLite primary key or in the raw HTTP deletion queue.
+        if source and source.startswith('data:'):
+            return 'inline-sha256:'+hashlib.sha256(source.encode()).hexdigest()
+        return source
+
     def save_asset(self, data, mime, source='', article=''):
+        source=self._source_key(source)
         types = {'image/jpeg':'jpg','image/png':'png','image/gif':'gif','image/webp':'webp',
                  'image/avif':'avif','image/svg+xml':'svg','image/bmp':'bmp'}
         mime = mime.split(';')[0].strip().lower()
@@ -1035,6 +1044,7 @@ class ReadyStore:
         return {'path':public,'mime':mime,'bytes':len(data)}
 
     def known_asset(self, source, article=''):
+        source=self._source_key(source)
         with self.connect() as c:
             row = c.execute('SELECT * FROM asset_sources WHERE url=?', (source,)).fetchone()
             if row and article:
@@ -1049,6 +1059,7 @@ class ReadyStore:
 
     def forget_asset_source(self, source):
         """Forget only the source->asset mapping. Never delete a shared asset here."""
+        source=self._source_key(source)
         with self.connect() as c:
             c.execute('DELETE FROM asset_sources WHERE url=?',(source,))
 
@@ -2206,7 +2217,8 @@ class ReadyStore:
                 except OSError:
                     pass
                 for source in c.execute('SELECT url FROM asset_sources WHERE path=?',(public,)).fetchall():
-                    c.execute('INSERT OR IGNORE INTO raw_gc VALUES (?)',(source['url'],))
+                    if not source['url'].startswith(('data:','inline-sha256:')):
+                        c.execute('INSERT OR IGNORE INTO raw_gc VALUES (?)',(source['url'],))
                 c.execute('DELETE FROM asset_sources WHERE path=?',(public,))
                 c.execute('DELETE FROM asset_files WHERE path=?',(public,))
 

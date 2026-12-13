@@ -151,3 +151,14 @@ class StabilityTests(unittest.TestCase):
         self.assertTrue(self.store.asset_path(public).exists())
         self.store.maintain()
         self.assertFalse(self.store.asset_path(public).exists())
+
+    def test_inline_media_keys_are_bounded_and_never_queued_as_http(self):
+        source='data:image/gif;base64,'+'A'*2000000
+        saved=self.store.save_asset(b'gif','image/gif',source)
+        self.assertEqual(self.store.known_asset(source)['path'],saved['path'])
+        with self.store.connect() as c:
+            self.assertLess(c.execute('SELECT length(url) FROM asset_sources').fetchone()[0],100)
+        self.store.forget_asset_source(source)
+        self.assertIsNone(self.store.known_asset(source))
+        self.store.save_asset(b'gif','image/gif',source)
+        self.assertEqual(self.store.maintain(),[])
