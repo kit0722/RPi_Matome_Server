@@ -1004,6 +1004,12 @@ def run():
                 except Exception as e:
                     stage=e.stage if isinstance(e,PreparationStageError) else '準備ワーカー'
                     raw=e.original if isinstance(e,PreparationStageError) else e
+                    if isinstance(raw,SeleniumDeferred):
+                        STORE.defer_selenium(job)
+                        if browser is not None:
+                            browser.close();browser=None
+                        time.sleep(15)
+                        continue
                     result=STORE.fail(job['link'],str(raw))
                     _log_failure_event('main',job,stage,raw,result)
                     # Discard timed-out async work before the next article.

@@ -176,3 +176,16 @@ class StabilityTests(unittest.TestCase):
         with self.store.connect() as c:
             self.assertEqual([r[0] for r in c.execute('SELECT url FROM topic_history')],['allowed'])
             self.assertEqual([r[0] for r in c.execute('SELECT article FROM asset_claims')],['allowed'])
+
+    def test_selenium_deferral_never_exhausts_article_retries(self):
+        self.seed('https://example.test/defer',state='retry',body=False)
+        with self.store.connect() as c:
+            c.execute("UPDATE articles SET attempts=4,error='prior',retry_at=1")
+        for _ in range(6):
+            job=self.store.next_job()
+            self.store.defer_selenium(job)
+            self.store.defer_selenium(job)
+        with self.store.connect() as c:
+            row=c.execute("SELECT state,attempts,error,retry_at FROM articles").fetchone()
+            self.assertEqual(tuple(row),('retry',4,'prior',1))
+        self.assertEqual(self.store.queue_stats()['retry_due'],1)

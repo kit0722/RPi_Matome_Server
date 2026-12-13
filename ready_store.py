@@ -986,6 +986,16 @@ class ReadyStore:
             c.execute('INSERT OR REPLACE INTO status VALUES (?,?)',(key,json.dumps(version)))
             return changed
 
+    def defer_selenium(self, job):
+        # Capacity deferral is not an extraction failure. Restore the exact
+        # claim only if it is still ours. retry_at and prior errors are intact.
+        previous=job['_queue_state']
+        if previous not in ('pending','retry'):
+            raise ValueError('invalid deferred state')
+        with self.connect() as c:
+            c.execute("UPDATE articles SET state=?,attempts=attempts-1 WHERE url=? AND state='preparing' AND attempts=? AND attempts>0",
+                      (previous,job['link'],job['_attempt_number']))
+
     def fail(self, url, error):
         """Record a failed article preparation and return structured retry metadata.
 
@@ -2142,7 +2152,7 @@ class ReadyStore:
               SUM(CASE WHEN state='retry' THEN 1 ELSE 0 END) retry_total,
               SUM(CASE WHEN state='preparing' THEN 1 ELSE 0 END) preparing,
               SUM(CASE WHEN state='failed' AND retry_at>=? THEN 1 ELSE 0 END) failed
-              FROM articles""",(now,now,now-86400)).fetchone()
+              FROM articles WHERE state IN ('pending','retry','preparing','failed')""",(now,now,now-86400)).fetchone()
         return {k:int(row[k] or 0) for k in ('pending','retry_due','priority_due','retry_total','preparing','failed')}
 
     def maintain(self):
