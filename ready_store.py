@@ -160,6 +160,8 @@ class ReadyStore:
                 CREATE INDEX IF NOT EXISTS queue_due ON articles(state,retry_at,attempts,source_time DESC);
                 CREATE TABLE IF NOT EXISTS status (key TEXT PRIMARY KEY,value TEXT);
                 CREATE TABLE IF NOT EXISTS asset_sources (url TEXT PRIMARY KEY,path TEXT NOT NULL,kind TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS asset_sources_path ON asset_sources(path);
+                CREATE INDEX IF NOT EXISTS article_body_owner ON articles(body_file) WHERE body_file IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS asset_files (path TEXT PRIMARY KEY,size INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS asset_claims (
                   article TEXT NOT NULL,path TEXT NOT NULL,touched REAL NOT NULL,
@@ -1337,6 +1339,8 @@ class ReadyStore:
         except (TypeError,ValueError,OverflowError):
             raise ValueError('invalid through timestamp') from None
         with self.connect() as c:
+            # Leave time for list delivery within the phone's request deadline.
+            c.execute('PRAGMA busy_timeout=3500')
             c.execute('BEGIN IMMEDIATE')
             old=self._buffer_cutoff(c)
             cutoff=float(old or 0)
@@ -2072,7 +2076,7 @@ class ReadyStore:
               SUM(CASE WHEN state='retry' THEN 1 ELSE 0 END) retry_total,
               SUM(CASE WHEN state='preparing' THEN 1 ELSE 0 END) preparing,
               SUM(CASE WHEN state='failed' AND retry_at>=? THEN 1 ELSE 0 END) failed
-              FROM articles""",(now,now,now-86400)).fetchone()
+              FROM articles WHERE state IN ('pending','retry','preparing','failed')""",(now,now,now-86400)).fetchone()
             q={k:int(qrow[k] or 0) for k in ('pending','retry_due','priority_due','retry_total','preparing','failed')}
             cutoff=self._buffer_cutoff(c)
             if cutoff is None:
@@ -2137,6 +2141,11 @@ class ReadyStore:
         """
         now=time.time()
         claim_ttl=2*3600
+        # Enumerate variants once, outside the SQLite writer lock.
+        variants={}
+        for child in self.mobile.iterdir():
+            if re.fullmatch(r'[a-f0-9]{64}_w.*_q.*[.](webp|orig)',child.name):
+                variants.setdefault(child.name[:64],[]).append(child)
         deferred_body_deletions = []
         with self.connect() as c:
             c.execute('BEGIN IMMEDIATE')
@@ -2182,17 +2191,18 @@ class ReadyStore:
             # once they are no longer claimed. This prevents the media cap from filling forever.
             all_assets={r['path'] for r in c.execute('SELECT path FROM asset_files')}
             candidates.update(all_assets-keep)
-            for public in candidates-keep:
+            # Remaining files stay registered for the next maintenance pass.
+            deadline=time.monotonic()+1.5
+            for public in sorted(candidates-keep):
+                if time.monotonic()>=deadline:break
                 try:path=self.asset_path(public)
                 except ValueError:continue
                 source_hash=path.name.split('.',1)[0]
                 # File-system cleanup errors must not roll back article DB state.
                 try:
                     path.unlink(missing_ok=True)
-                    for derived in self.mobile.glob(source_hash+'_w*_q*.webp'):
+                    for derived in variants.get(source_hash,()):
                         derived.unlink(missing_ok=True)
-                    for marker in self.mobile.glob(source_hash+'_w*_q*.orig'):
-                        marker.unlink(missing_ok=True)
                 except OSError:
                     pass
                 for source in c.execute('SELECT url FROM asset_sources WHERE path=?',(public,)).fetchall():
@@ -2201,7 +2211,10 @@ class ReadyStore:
                 c.execute('DELETE FROM asset_files WHERE path=?',(public,))
 
             protected={r['url'] for r in c.execute("SELECT url FROM articles WHERE state IN ('ready','retry','preparing') OR (state='retired' AND view_until>?)",(now,))}
-            protected.update(r['url'] for r in c.execute('SELECT url,path FROM asset_sources') if r['path'] in keep)
+            # Only queued raw URLs need checking. Probe by primary key.
+            protected.update(r['url'] for r in c.execute(
+                'SELECT g.url,s.path FROM raw_gc g CROSS JOIN asset_sources s ON s.url=g.url')
+                if r['path'] in keep)
             gc_urls = [r['url'] for r in c.execute('SELECT url FROM raw_gc') if r['url'] not in protected]
 
         # Only remove a body after its retirement transaction has committed.
@@ -2231,7 +2244,19 @@ class ReadyStore:
             now=time.monotonic()
             if self._maintain_last and now-self._maintain_last < interval:
                 return []
-            result=self.maintain()
+            # Both the viewer and the preparation service run this GC.
+            # Their systemd units restart on failure. Closing the stuck process
+            # releases its SQLite writer and rolls back uncommitted changes.
+            def stalled():
+                print('maintenance stalled: restarting service',flush=True)
+                os._exit(75)
+            watchdog=threading.Timer(180,stalled)
+            watchdog.daemon=True
+            watchdog.start()
+            try:
+                result=self.maintain()
+            finally:
+                watchdog.cancel()
             self._maintain_last=time.monotonic()
             return result
 

@@ -140,3 +140,14 @@ class StabilityTests(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(max_workers=7) as pool:
             tasks=[pool.submit(write)]+[pool.submit(read) for _ in range(6)]
             for task in tasks:task.result(timeout=20)
+
+    def test_maintenance_uses_index_and_defers_unfinished_files(self):
+        public=self.store.save_asset(b'img','image/png','https://example.test/img')['path']
+        with self.store.connect() as c:
+            plan=c.execute('EXPLAIN QUERY PLAN DELETE FROM asset_sources WHERE path=?',(public,)).fetchone()
+            self.assertIn('asset_sources_path',plan[3])
+        with patch('ready_store.time.monotonic',side_effect=[0,2]):
+            self.store.maintain()
+        self.assertTrue(self.store.asset_path(public).exists())
+        self.store.maintain()
+        self.assertFalse(self.store.asset_path(public).exists())

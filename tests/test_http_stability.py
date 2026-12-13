@@ -86,3 +86,18 @@ class HTTPStabilityTests(unittest.TestCase):
                 status,result=self.request('/api/consume-new-buffer','POST',headers={'Content-Length':length})
                 self.assertEqual(status,expected)
                 self.assertFalse(result['ok'])
+
+    def test_busy_acknowledgement_recovers_without_losing_batch(self):
+        with self.store.connect() as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            conn=http.client.HTTPConnection('127.0.0.1',self.http.server_port,timeout=6)
+            self.addCleanup(conn.close)
+            conn.request('POST','/api/consume-new-buffer',body='{"through":1500}')
+            response=conn.getresponse()
+            self.assertEqual(response.status,503)
+            self.assertTrue(json.loads(response.read())['retryable'])
+            self.assertEqual(self.store.new_buffer_status()['new_buffer'],1)
+        status,result=self.request('/api/consume-new-buffer','POST','{"through":1500}')
+        self.assertEqual(status,200)
+        self.assertEqual(result['new_buffer'],0)
+        self.assertEqual(result['items'][0]['link'],self.url)
