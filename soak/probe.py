@@ -125,11 +125,32 @@ def feeds():
             log('feed',site=name,count=len(urls),duplicate=len(urls)-len(set(urls)),urls=urls[:40],states=states)
         except Exception:log('feed_error',site=name,feed=feed,error=traceback.format_exc())
         time.sleep(1)
+def test_browser(base):
+    # Avoid starting a second renderer during production article preparation.
+    group=P('/sys/fs/cgroup/system.slice/rpi-matome-prepare.service/cgroup.procs')
+    for attempt in range(31):
+        try:
+            if len(group.read_text().split())<=1 and worker._available_memory_mb()>=1500:
+                break
+        except OSError:
+            pass
+        if attempt==30:raise worker.SeleniumDeferred('本番ワーカーの空き待ち')
+        time.sleep(3)
+    b=worker.Browser(base)
+    try:
+        # Chromium startup may briefly page out memory. Keep all worker limits.
+        worker.wait_for_selenium_headroom('soak-startup',max_wait=8)
+        time.sleep(1)
+        return b
+    except Exception:
+        b.close()
+        raise
+
 def browser():
     local,base=httpd(worker.PreparationHandler)
     fault=n%6==1 or not list(P(P('active').read_text().strip()).glob('timeout.ok'))
     if fault:
-        b=worker.Browser(base)
+        b=test_browser(base)
         try:
             pid=b.driver_pid
             proc=b.service.process
@@ -144,7 +165,7 @@ def browser():
             assert not P('/proc',str(pid)).exists()
             log('driver_stopped',pid=pid,rc=rc)
         finally:b.close()
-    b=worker.Browser(base)
+    b=test_browser(base)
     try:
         d=b.discover()
         candidates=d['items']
@@ -157,6 +178,8 @@ def browser():
         store.discover(fresh[:10],authoritative=False)
         job=store.next_job()
         assert job
+        worker.wait_for_selenium_headroom('soak-article',max_wait=8)
+        time.sleep(1)
         worker._prepare_claimed_job(b,job)
         get('/api/new-buffer-state')
         stop=threading.Event()
