@@ -1,0 +1,40 @@
+const assert=require('node:assert/strict');
+const {chromium}=require('playwright');
+const path=require('node:path');
+const fs=require('node:fs');
+(async()=>{
+ const b=await chromium.launch({headless:true});
+ try{
+  const page=await b.newPage();
+  await page.route('**/*',async r=>{
+    const u=new URL(r.request().url());
+    if(u.hostname!=='localhost')return r.abort();
+    const f=path.join(__dirname,'../web',path.basename(u.pathname));
+    return fs.existsSync(f)?r.fulfill({path:f}):r.abort();
+  });
+  await page.goto('http://localhost/prepare.html?worker=1&url=https%3A%2F%2Fexample.test%2F123');
+  const result=await page.evaluate(async()=>{
+    const root=document.createElement('div'),warnings=[];
+    document.body.append(root);root.innerHTML='<p>本文とレス</p><span data-instagram-post-url="https://www.instagram.com/p/abc/" data-instagram-post-id="abc"></span><span data-instagram-post-url="https://www.instagram.com/p/def/" data-instagram-post-id="def"></span><a href="https://x.com/i/status/1234567890123456789">post</a>';
+    const one='https://example.test/1.jpg',two='https://example.test/2.jpg',video='https://example.test/movie.mp4';
+    window.fetch=async (url,opts)=>{
+      if(url.startsWith('/api/instagram-resolve'))return Response.json({ok:true,caption:'投稿キャプション',image_url:one,image_urls:[one,two,one],video_url:video});
+      if(url.startsWith('/api/prepare-asset'))return Response.json({path:'/prepared/assets/'+JSON.parse(opts.body).url.split('/').pop()});
+      if(url.startsWith('https://cdn.syndication.twimg.com/'))return Response.json({id_str:'1234567890123456789',text:'Xの本文',mediaDetails:[{type:'photo',media_url_https:one},{type:'photo',media_url_https:two},{type:'video',video_info:{variants:[{url:video,content_type:'video/mp4'}]}}]});
+      throw Error('unexpected URL');
+    };
+    await prepareInstagramPosts(root,warnings);await prepareXPosts(root,warnings);
+    dedupeArticleMedia(root);removeDuplicateVideoMedia(root);deduplicatePreparedVideos(root);
+    const stats=sel=>[...root.querySelectorAll(sel)].map(el=>[el.querySelectorAll('img').length,el.querySelectorAll('video[data-video-source]').length]);
+    const text=root.textContent;
+    contentEl.innerHTML='<div> </div>';
+    let empty=false;
+    try{await prepareSnapshot({title:'empty',finalUrl:requestedUrl})}catch(e){if(!e.message.includes('本文が空'))throw e;empty=e.message.includes('本文が空')}
+    return {ig:stats('.instagram-static-card'),x:stats('.x-static-card'),text,empty,warnings};
+  });
+  assert.deepEqual(result.ig,[[2,1],[2,1]]);assert.deepEqual(result.x,[[2,1]]);
+  assert.match(result.text,/投稿キャプション/);assert.match(result.text,/Xの本文/);
+  assert.equal(result.empty,true);assert.deepEqual(result.warnings,[]);
+  console.log('PASS IG carousel and caption, X photos, video sources, empty snapshot rejection');
+ }finally{await b.close()}
+})().catch(e=>{console.error(e);process.exitCode=1});

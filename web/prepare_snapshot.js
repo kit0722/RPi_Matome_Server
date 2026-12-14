@@ -42,7 +42,7 @@ function preparedYouTubeCard(id) {
   button.append(img,play);card.append(button);return card;
 }
 
-async function prepareInstagramPosts(root) {
+async function prepareInstagramPosts(root,warnings=[]) {
   const articleHasText=cleanText(root?.textContent||'').length >= 160;
   const blocks=[...root.querySelectorAll('[data-instagram-post-url]')];
   const seen=new Set();
@@ -59,13 +59,27 @@ async function prepareInstagramPosts(root) {
       const r=await fetch(`/api/instagram-resolve?url=${encodeURIComponent(postUrl)}`,{cache:'no-store'});
       if(r.ok)resolved=await r.json();
     }catch{}
-    if(resolved?.ok && resolved.image_url){
-      try{
-        const img=document.createElement('img');img.src=await prepareAsset(resolved.image_url);img.alt='Instagram投稿画像';img.loading='lazy';img.decoding='async';
-        if(required)img.dataset.requiredMedia='1';card.append(img);
-      }catch(e){}
+    if(resolved?.ok){
+      if(resolved.caption){
+        const caption=document.createElement('p');caption.textContent=resolved.caption;card.append(caption);
+      }
+      const images=new Set([resolved.image_url,...(Array.isArray(resolved.image_urls)?resolved.image_urls:[])].filter(Boolean));
+      for(const src of images){
+        try{
+          const img=document.createElement('img');img.src=await prepareAsset(src);img.alt='Instagram投稿画像';img.loading='lazy';img.decoding='async';
+          if(required)img.dataset.requiredMedia='1';card.append(img);
+        }catch(e){
+          warnings.push({media_type:'instagram-image',failed_url:postUrl,reason:String(e.message||e),completed:false});
+        }
+      }
+      if(resolved.video_url?.startsWith('https://')){
+        const v=document.createElement('video');v.dataset.videoSource=resolved.video_url;
+        if(resolved.image_url)v.dataset.videoPoster=resolved.image_url;
+        if(required)v.dataset.requiredMedia='1';
+        v.controls=true;v.playsInline=true;card.append(v);
+      }
     }
-    if(!card.querySelector('img')){
+    if(!card.querySelector('img,video')){
       if(required && !articleHasText) throw new Error('レス1のInstagram投稿画像を取得できません');
       const msg=document.createElement('p');msg.className='instagram-static-fallback';msg.textContent='Instagram投稿画像を取得できませんでした';card.append(msg);
     }
@@ -404,7 +418,7 @@ async function prepareSnapshot(info) {
   stripNonArticleChromeBeforePrepare(root);
   stripArticleFooterJunk(root);
   removeFloatingDuplicates(root);
-  await prepareInstagramPosts(root);
+  await prepareInstagramPosts(root,warnings);
   await prepareXPosts(root,warnings);
   cleanupXEmbedDuplicates(root);
   deduplicateYouTubeEmbeds(root);
@@ -563,7 +577,7 @@ async function prepareSnapshot(info) {
     if(originalPoster) { try {poster=await prepareAsset(new URL(originalPoster,info.finalUrl).href);} catch {} }
     const nearby=media.closest('.x-static-card')?.dataset.xStaticUrl || '';
     const ids=[...new Set([...root.querySelectorAll('a[href]')].map(a=>xStatusId(a.href)).filter(Boolean))];
-    const tweetId=media.dataset.tweetId || xStatusId(nearby) || (ids.length===1?ids[0]:'');
+    const tweetId=media.closest('.instagram-static-card')?'':media.dataset.tweetId || xStatusId(nearby) || (ids.length===1?ids[0]:'');
     // An X post link is a usable recovery path even when no direct MP4 variant
     // exists. Non-X required videos with no source still need retrying.
     if(requiredVideo && !url && !tweetId) throw new Error('レス1の動画URLを取得できません');
@@ -597,6 +611,8 @@ async function prepareSnapshot(info) {
   }
   stripArticleFooterJunk(root);
   cleanupXEmbedDuplicates(root);
+  if(!cleanText(root.textContent)&&!root.querySelector('img[src],video,audio,iframe[src],.prepared-video,.youtube-inline-card'))
+    throw new Error('整形後の本文が空です。既存の完成本文を維持して再試行します。');
   const makeNoImageThumb=()=>prepareBlob(new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#eee"/><text x="160" y="96" text-anchor="middle" fill="#777" font-size="24">画像なし</text></svg>'],{type:'image/svg+xml'}));
   let thumb='';
   if (info.thumb) { try { thumb=await prepareAsset(new URL(info.thumb,info.finalUrl).href); } catch {} }
@@ -660,12 +676,15 @@ function preparedVideoKey(raw) {
   } catch { return ''; }
 }
 function deduplicatePreparedVideos(root) {
-  const byKey=new Map();
+  const videoGroups=new Map();
   const score=v=>{
     const rect=v.getBoundingClientRect();
     return Number(v.dataset.originalArea)||((parseFloat(v.getAttribute('width'))||rect.width||0)*(parseFloat(v.getAttribute('height'))||rect.height||0));
   };
   for(const video of [...root.querySelectorAll('video')]) {
+    const post=video.closest('.x-static-card,.instagram-static-card')||root;
+    if(!videoGroups.has(post))videoGroups.set(post,new Map());
+    const byKey=videoGroups.get(post);
     const keys=videoSourceUrls(video).map(preparedVideoKey).filter(Boolean);
     if(!keys.length)continue;
     const previous=keys.map(k=>byKey.get(k)).find(v=>v?.isConnected);

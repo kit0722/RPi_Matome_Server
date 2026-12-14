@@ -1165,8 +1165,11 @@ function removeDuplicateVideoMedia(root=document) {
 
   // 同じ動画が元サイトの小型videoと、こちらで追加した大きいvideoの2つ出た場合は
   // 大きい direct-video-preview を優先して1つだけ残す。
-  const byUrl = new Map();
+  const videoGroups=new Map();
   for (const video of [...root.querySelectorAll('video')]) {
+    const post=video.closest('.x-static-card,.instagram-static-card')||root;
+    if(!videoGroups.has(post))videoGroups.set(post,new Map());
+    const byUrl=videoGroups.get(post);
     const urls = videoSourceUrls(video);
     if (!urls.length) continue;
     const key = urls[0];
@@ -6481,7 +6484,7 @@ function dedupeArticleMedia(root){
   // X cards/blockquote/placeholders: same status id only once. Generated static card wins by DOM order.
   const xseen=new Set();
   const xPreferred=[...root.querySelectorAll('.x-static-card')];
-  const xOthers=[...root.querySelectorAll('[data-tweet-id],blockquote[data-tweet-id],blockquote.twitter-tweet,[data-x-embed-preserve="1"]')].filter(el=>!xPreferred.includes(el));
+  const xOthers=[...root.querySelectorAll('[data-tweet-id],blockquote[data-tweet-id],blockquote.twitter-tweet,[data-x-embed-preserve="1"]')].filter(el=>!el.closest(".x-static-card")&&!el.matches("video,.prepared-video"));
   for(const card of [...xPreferred,...xOthers]){
     // A quoted status can precede the post permalink in the card.
     const href=card.dataset?.xStaticUrl||card.querySelector?.('a[href*="/status/"]')?.href||card.getAttribute?.('cite')||'';
@@ -6503,7 +6506,8 @@ function dedupeArticleMedia(root){
   const seen=new Set(), replyScopes=new WeakMap();
   let nextScope=0;
   const replyKey=img=>{
-    const scope=img.closest?.('[data-required-reply="1"],[data-gossip-reply-unit],.resHtml,.resBody,.t_b,.site-feedback-card');
+    const scope=img.closest?.('.x-static-card,.instagram-static-card,[data-instagram-post-url],.prepared-video,.youtube-inline-card') ||
+      img.closest?.('[data-required-reply="1"],[data-gossip-reply-unit],.resHtml,.resBody,.t_b,.site-feedback-card');
     if(!scope)return 'article';
     if(!replyScopes.has(scope))replyScopes.set(scope,++nextScope);
     return String(replyScopes.get(scope));
@@ -7286,6 +7290,31 @@ async function extractArticle() {
       throw new Error('まとめたニュースの後続レスが整形で消えました。保存せず再準備します。');
   }
   if (!PREPARING) { try { hydrateGenericXEmbeds(contentEl, finalUrl); } catch {} }
+  // A sale article can consist entirely of book descriptions in a single
+  // retailer block. Rebuild only inert text and the site's own cover images.
+  if(PREPARING && isJin115Url(finalUrl) && /セール|全巻/.test(title)){
+    const source=doc.querySelector('#contents > .article > .article_bodymore > blockquote');
+    if(source && cleanText(source.textContent).length>=100 && source.querySelector('a[href*="amazon.co.jp/dp/"]')){
+      const prose=[...source.querySelectorAll('b')].map(el=>cleanText(el.textContent)).sort((a,b)=>b.length-a.length)[0]||'';
+      if(prose.length>=60&&!cleanText(contentEl.textContent).includes(prose.slice(0,45))){
+      const body=document.createElement('div');body.dataset.requiredReply='1';
+      const copy=node=>{
+        if(node.nodeType===3){body.append(document.createTextNode(node.textContent));return;}
+        if(node.nodeType!==1||node.matches('script,style,iframe,noscript,button,form'))return;
+        if(node.matches('br,hr')){body.append(document.createElement('br'));return;}
+        if(node.matches('img')){
+          const src=node.getAttribute('src')||'';
+          if(src.startsWith('https://livedoor.blogimg.jp/jin115/imgs/')){
+            const img=document.createElement('img');img.src=src;img.alt=node.alt;body.append(img);
+          }
+          return;
+        }
+        for(const child of node.childNodes)copy(child);
+      };
+      copy(source);contentEl.prepend(body);
+      }
+    }
+  }
   if (PREPARING) return await prepareSnapshot({title,finalUrl,date,
     thumb:metaContent(doc,['meta[property="og:image"]','meta[name="twitter:image"]'])});
   initHoverGifs(contentEl);

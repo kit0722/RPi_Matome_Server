@@ -39,12 +39,12 @@ DOWNLOAD_LOCKS = [threading.Lock() for _ in range(64)]
 # persist it through the normal local prepared-asset cache.
 INSTAGRAM_RESOLVED = {}
 INSTAGRAM_RESOLVE_LOCK = threading.RLock()
-INSTAGRAM_POST_LOCKS = {}
+INSTAGRAM_POST_LOCKS = [threading.Lock() for _ in range(64)]
 _ORIGINAL_INSTAGRAM_RESOLVER = server.resolve_instagram_post
 
 def _instagram_lock(post_id):
     with INSTAGRAM_RESOLVE_LOCK:
-        return INSTAGRAM_POST_LOCKS.setdefault(post_id, threading.Lock())
+        return INSTAGRAM_POST_LOCKS[hash(post_id) % len(INSTAGRAM_POST_LOCKS)]
 
 def _worker_instagram_resolver(raw_url):
     info=server.instagram_post_info(raw_url)
@@ -52,7 +52,7 @@ def _worker_instagram_resolver(raw_url):
         raise ValueError('bad instagram url')
     with INSTAGRAM_RESOLVE_LOCK:
         cached=INSTAGRAM_RESOLVED.get(info['id'])
-    if cached and cached.get('ok') and cached.get('image_url'):
+    if cached and cached.get('ok') and time.monotonic() < cached.get('expires', 0):
         return dict(cached)
     # Do not block article preparation on Instagram network access.  If the
     # optional prefetch did not resolve the image, publish a post descriptor and
@@ -96,15 +96,17 @@ def _prime_instagram_for_job(browser, article_url):
         with _instagram_lock(info['id']):
             with INSTAGRAM_RESOLVE_LOCK:
                 cached=INSTAGRAM_RESOLVED.get(info['id'])
-            if cached and cached.get('ok') and cached.get('image_url'):
+            if cached and cached.get('ok') and time.monotonic() < cached.get('expires', 0):
                 continue
             try:
                 resolved=browser.resolve_instagram(post_url)
             except Exception as e:
                 resolved={'ok':False,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'error':str(e)}
-            if resolved and resolved.get('ok') and resolved.get('image_url'):
+            if resolved and resolved.get('ok') and (resolved.get('image_url') or resolved.get('video_url')):
                 with INSTAGRAM_RESOLVE_LOCK:
-                    INSTAGRAM_RESOLVED[info['id']]=resolved
+                    if len(INSTAGRAM_RESOLVED)>=256:
+                        INSTAGRAM_RESOLVED.pop(next(iter(INSTAGRAM_RESOLVED)),None)
+                    INSTAGRAM_RESOLVED[info['id']]=dict(resolved,expires=time.monotonic()+300)
 
 
 def background_upstream(url, timeout=30, referer='', cancel_event=None):
@@ -693,9 +695,20 @@ class Browser:
         if not info:raise ValueError('bad instagram url')
         last='Instagram投稿画像を取得できません'
         js="""
-          const preferred=['a.EmbeddedMedia > img.EmbeddedMediaImage','img.EmbeddedMediaImage','article img[src]','main img[src]'];
-          for(const sel of preferred){const img=document.querySelector(sel);const src=img&&(img.currentSrc||img.src||img.getAttribute('src'));if(src&&/^https?:/i.test(src)&&!/profile|avatar/i.test(String(img.className||'')+' '+src)) return src;}
-          const meta=document.querySelector('meta[property="og:image"],meta[name="twitter:image"],meta[name="twitter:image:src"]');return meta?.content||'';
+          const urls=new Set();
+          for(const img of document.querySelectorAll('img.EmbeddedMediaImage,.EmbeddedMedia img,article img[src]')){
+            const src=img.currentSrc||img.src;
+            if(!src||!src.startsWith('https://')||img.closest('header,nav,aside')||
+               /profile|avatar|s150x150/i.test(img.className+' '+src))continue;
+            urls.add(src);
+          }
+          const video=document.querySelector('.EmbeddedMedia video,article video,video.EmbeddedMediaVideo');
+          const source=video?.currentSrc||video?.src||video?.querySelector('source')?.src||'';
+          const meta=document.querySelector('meta[property="og:image"],meta[name="twitter:image"],meta[name="twitter:image:src"]');
+          const fallback=video?.poster||meta?.content||document.querySelector('main img:not(header img)')?.src;
+          if(!urls.size&&fallback?.startsWith('https://')&&!/profile|avatar|s150x150/i.test(fallback))urls.add(fallback);
+          return {image_urls:[...urls].slice(0,20),video_url:source.startsWith('https://')?source:'',
+            caption:document.querySelector('.Caption')?.innerText?.trim()||''};
         """
         def work():
             nonlocal last
@@ -705,8 +718,8 @@ class Browser:
                     deadline=time.monotonic()+8
                     while time.monotonic()<deadline:
                         value=self.driver.execute_script(js)
-                        if value and str(value).startswith(('http://','https://')):
-                            return {'ok':True,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'image_url':str(value)}
+                        if isinstance(value,dict) and (value.get('image_urls') or value.get('video_url')):
+                            return {'ok':True,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'image_url':next(iter(value['image_urls']),''),**value}
                         time.sleep(.25)
                 except Exception as e:last=str(e)
             return {'ok':False,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'error':last}
