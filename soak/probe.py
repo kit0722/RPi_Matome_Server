@@ -24,6 +24,10 @@ def get(path,data=None):
         a=json.load(f)
         assert a.get('ok',True),a.get('error')
         return a
+health=get('/api/health')
+log('tested_build',version=health.get('version'),build=health.get('build'),
+    sha256={name:hashlib.sha256((source/name).read_bytes()).hexdigest()
+            for name in ('server.py','ready_store.py','prepare_worker.py','web/index.js')})
 def live():
     return closing(sqlite3.connect((source/'cache/prepared/ready.sqlite3').as_uri()+'?mode=ro',uri=True,timeout=6))
 def inspect_item(x):
