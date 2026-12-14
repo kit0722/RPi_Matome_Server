@@ -4193,16 +4193,26 @@ function restoreJin115NestedPosts(root, doc, base){
     next=a;
   }
   // Match only footer teasers whose source points to a related story or shop.
-  const promos=new Set();
+  const promos=new Set(),related=new Set();
   for(const font of source.querySelectorAll(':scope > font')){
     const label=cleanText(font.textContent);
     if(!label.startsWith('↓'))continue;
     let next=font.nextElementSibling;
     while(next?.matches('br'))next=next.nextElementSibling;
+    if(next?.matches('a[href*="jin115.com/archives/"]'))related.add(next.href);
     if(next?.matches('a[href*="jin115.com/archives/"]')||next?.matches('table')&&next.querySelector('a[href*="amazon.co.jp"]'))promos.add(label);
   }
   for(const font of root.querySelectorAll('font')){
     if(promos.has(cleanText(font.textContent))&&!font.querySelector('img,a,video,iframe,blockquote')&&!font.closest('.x-static-card,[data-x-embed-preserve]'))font.remove();
+  }
+  for(const link of root.querySelectorAll('a[href]')){
+    if(related.has(link.href)&&!link.closest('.x-static-card,[data-x-embed-preserve]')&&!link.querySelector('img,video,iframe'))link.remove();
+  }
+  for(const tail of root.querySelectorAll('.jin-reaction-tail')){
+    if(tail.querySelector('img,video,iframe,blockquote,a,.prepared-video,.x-static-card,.instagram-static-card'))continue;
+    const normalized=e=>cleanText(e.textContent).replace(/\s+/g,'');
+    const text=normalized(tail);
+    if(text.length>60&&[...root.children].some(e=>e!==tail&&!e.contains(tail)&&normalized(e).includes(text)))tail.remove();
   }
   return [...ids.keys()];
 }
