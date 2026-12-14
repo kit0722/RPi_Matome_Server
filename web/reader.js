@@ -917,6 +917,13 @@ function expandDirectImageLinks(root=document) {
     img.alt = 'リンク先画像';
     a.insertAdjacentElement('afterend', img);
     if (a.closest('[data-required-reply="1"]')) img.dataset.requiredMedia='1';
+    // The snapshot pass validates and decodes these files. Starting every GIF
+    // here as well loads the entire thread into the worker's renderer at once.
+    if (PREPARING && isGossip1Url(requestedUrl) && /^https?:\/\/i\.imgur\.com\//i.test(previewUrl)) {
+      img.dataset.src = previewUrl;
+      img.loading = 'lazy';
+      continue;
+    }
     pending.push(loadPreviewWithFallback(img, href).then(ok => {
       if (!ok) {
         if (PREPARING && img.dataset.requiredMedia==='1') {

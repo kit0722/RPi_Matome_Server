@@ -70,6 +70,16 @@ const fs=require('node:fs');
   assert.deepEqual(result.ig,[[2,1],[2,1]]);assert.deepEqual(result.x,[[2,1]]);
   assert.match(result.text,/投稿キャプション/);assert.match(result.text,/Xの本文/);
   assert.equal(result.empty,true);assert.deepEqual(result.warnings,[]);
+  await page.goto('http://localhost/prepare.html?worker=1&url=http%3A%2F%2Fgossip1.net%2Farticle%2F123.html');
+  const deferred=await page.evaluate(async()=>{
+    const urls=Array.from({length:24},(_,i)=>'https://i.imgur.com/example'+i+'.gif');
+    contentEl.innerHTML=urls.map(u=>'<div data-gossip-reply-unit><a href="'+u+'">'+u+'</a></div>').join('');
+    await expandDirectImageLinks(contentEl);
+    dedupeArticleMedia(contentEl);
+    const images=[...contentEl.querySelectorAll('img')];
+    return [images.length,images.every((img,i)=>!img.hasAttribute('src')&&animationCandidates(img).includes(urls[i]))];
+  });
+  assert.deepEqual(deferred,[24,true]);
   console.log('PASS IG carousel and caption, X photos, video sources, empty snapshot rejection');
  }finally{await b.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
