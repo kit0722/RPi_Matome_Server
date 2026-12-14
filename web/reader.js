@@ -6479,7 +6479,11 @@ function preparedEditorialBody(doc,base){
   }
   if(mediaHost(base)==='nwknews.jp'){
     const body=doc.querySelector('.article-body-inner');
-    if(body?.querySelector('.article-body-more h2[id^="nwk"]')){
+    // In the indexed story format, 01 and 02 are table-of-contents
+    // entries. Treat them as chapters only when both targets exist.
+    const stories=body?.querySelector('#nwkindex a[href="#nwks1"]') &&
+      body.querySelector('#nwks1') && body.querySelector('#nwks2');
+    if(stories || body?.querySelector('.article-body-more h2[id^="nwk"]')){
       const box=body.cloneNode(true);
       for(const ad of box.querySelectorAll('.google-user-ad,#ad2'))ad.remove();
       return sanitize(box,base);
