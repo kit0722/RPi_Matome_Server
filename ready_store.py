@@ -578,7 +578,7 @@ class ReadyStore:
                 placeholders=','.join('?' for _ in active_urls)
                 c.execute(f"UPDATE articles SET state='evicted',error='最新待機枠の対象外' "
                           f"WHERE state IN ('pending','retry','failed') "
-                          f"AND (body_file IS NULL OR ready_time IS NULL) AND url NOT IN ({placeholders})", active_urls)
+                          f"AND (body_file IS NULL OR ready_time IS NULL) AND NOT (ready_time IS NOT NULL AND release_time>0 AND view_until>strftime('%s','now')) AND url NOT IN ({placeholders})", active_urls)
                 c.execute("DELETE FROM asset_claims WHERE EXISTS (SELECT 1 FROM articles a WHERE a.url=asset_claims.article AND a.state='evicted')")
         self.set_status('last_discovery', int(time.time()*1000))
         return len(latest)
@@ -1136,7 +1136,8 @@ class ReadyStore:
             # - A rebuild of an article that was already completed keeps its original
             #   ready_time, so manual/quality reprepare does not make an old read article
             #   jump back to the top.
-            was_completed = bool(previous['body_file'] and previous['ready_time'])
+            restoring = bool(not previous['body_file'] and previous['ready_time'] and previous['release_time'] and previous['revision'])
+            was_completed = restoring or bool(previous['body_file'] and previous['ready_time'])
             publish_time = previous['ready_time'] if was_completed else now
             marker=self._buffer_cutoff(c)
             # Only the viewer-active release pump rotates a full 300.
@@ -1169,6 +1170,12 @@ class ReadyStore:
             # The DB transaction is the only publication point, AFTER files are durable.
             c.execute("UPDATE articles SET state='ready',ready_time=?,release_time=?,body_file=?,assets=?,title=?,thumb=?,error=NULL,attempts=0,retry_at=0,schema_version=?,revision=? WHERE url=?",
                       (publish_time, release_time, name, json.dumps(sorted(assets)),snapshot['title'],snapshot['thumb'],SCHEMA,revision,url))
+            if restoring:
+                # Keep the restored snapshot out of the new buffer and standby inventory.
+                c.execute("UPDATE articles SET state='retired' WHERE url=?",(url,))
+                c.execute("DELETE FROM raw_gc WHERE url=?",(url,))
+                c.execute("DELETE FROM asset_claims WHERE article=?",(url,))
+                return publish_time
             try:
                 self._topic_upsert_history(c,url,json.loads(previous['item']),float(previous['source_time'] or 0))
             except Exception:
@@ -1186,6 +1193,34 @@ class ReadyStore:
                     newest=c.execute("SELECT MAX(release_time) t FROM articles WHERE body_file IS NOT NULL AND ready_time IS NOT NULL AND release_time>0 AND state IN ('ready','retry','preparing')").fetchone()['t']
                     if newest:c.execute('INSERT OR REPLACE INTO status VALUES (?,?)',('new_buffer_cutoff',json.dumps(float(newest))))
         return publish_time
+
+    def recover_published(self, url, allowed, manual=False):
+        """Restore a previously released, expired list entry, never an arbitrary URL."""
+        with self.connect() as c:
+            c.execute('PRAGMA busy_timeout=350')
+            c.execute('BEGIN IMMEDIATE')
+            row=c.execute("SELECT * FROM articles WHERE url=?",(url,)).fetchone()
+            if not row or not row['ready_time'] or not row['revision'] or not row['release_time'] or (row['error'] or '').startswith('許可サイト外'):
+                return 'unavailable'
+            item=json.loads(row['item'])
+            if item.get('link')!=url or item.get('source') not in allowed:
+                return 'unavailable'
+            if row['body_file']:
+                if row['state'] in ('ready','retired','retry','preparing'):
+                    c.execute("UPDATE articles SET view_until=MAX(view_until,?) WHERE url=?",(time.time()+3600,url))
+                    return 'leased'
+                return 'unavailable'
+            if row['state'] in ('retry','preparing'):
+                return 'preparing'
+            if row['state']=='failed' and not manual:
+                return 'failed'
+            if row['state'] not in ('failed','evicted'):
+                return 'unavailable'
+            if c.execute("SELECT COUNT(*) FROM articles WHERE state IN ('retry','preparing') AND ready_time IS NOT NULL AND body_file IS NULL").fetchone()[0]>=24:
+                return 'busy'
+            c.execute("""UPDATE articles SET state='retry',attempts=0,retry_at=0,
+                view_until=MAX(view_until,?),error='優先再抽出:一覧の保存期限切れ' WHERE url=?""",(time.time()+24*3600,url))
+            return 'preparing'
 
     def reprepare(self, url):
         """Queue one already-published article for extraction rebuild without changing its ready_time."""
