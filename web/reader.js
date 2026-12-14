@@ -7439,7 +7439,12 @@ async function extractArticle() {
     const source=doc.querySelector('#contents > .article > .article_bodymore > blockquote');
     if(source && cleanText(source.textContent).length>=100 && (source.querySelector('a[href*="amazon.co.jp/dp/"]')||(/返礼品まとめ/.test(title)&&source.textContent.includes('ふるさと納税')))){
       const prose=[...source.querySelectorAll('b')].map(el=>cleanText(el.textContent)).sort((a,b)=>b.length-a.length)[0]||'';
-      if((prose.length>=60&&!cleanText(contentEl.textContent).includes(prose.slice(0,45)))||(/返礼品まとめ/.test(title)&&!cleanText(contentEl.textContent))){
+      const heading=cleanText(source.querySelector('b')?.textContent||'');
+      const missingBookList=/セール|全巻/.test(title)&&heading.length>=8&&
+        source.querySelector('a[href*="amazon.co.jp/amz-books/"]')&&
+        source.querySelectorAll('a[href*="amazon.co.jp/dp/"]').length>=3&&
+        !cleanText(contentEl.textContent).includes(heading);
+      if(missingBookList||(prose.length>=60&&!cleanText(contentEl.textContent).includes(prose.slice(0,45)))||(/返礼品まとめ/.test(title)&&!cleanText(contentEl.textContent))){
       const body=document.createElement('div');body.dataset.requiredReply='1';
       const copy=node=>{
         if(node.nodeType===3){body.append(document.createTextNode(node.textContent));return;}
@@ -7448,7 +7453,14 @@ async function extractArticle() {
         if(node.matches('img')){
           const src=node.getAttribute('src')||'';
           if(src.startsWith('https://livedoor.blogimg.jp/jin115/imgs/')){
-            const img=document.createElement('img');img.src=src;img.alt=node.alt;body.append(img);
+            const img=document.createElement('img');img.src=src;img.alt=node.alt;
+            if(missingBookList){
+              // Keep the original accessible label without treating the article's own cover as an ad.
+              if(node.alt)img.setAttribute('aria-label',node.alt);
+              img.alt='作品一覧の画像';
+              img.dataset.requiredMedia='1';
+            }
+            body.append(img);
           }
           return;
         }
