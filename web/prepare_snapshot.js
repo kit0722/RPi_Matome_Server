@@ -22,6 +22,9 @@ async function prepareAsset(raw, kind='image') {
       preparedAssets.add(data.path);
       return data.path;
     })();
+    // Encoded GIFs can occupy hundreds of MB across one long article.
+    // Only retain reusable network URLs in the preparation request map.
+    if(url.startsWith('data:') && url.length>262144)return request;
     // Rejected promises must not permanently poison the same candidate URL.
     request.catch(()=>{ if (preparedRequests.get(url)===request) preparedRequests.delete(url); });
     preparedRequests.set(url,request);
@@ -535,7 +538,8 @@ async function prepareSnapshot(info) {
         if (!blob.type.startsWith('image/')) throw new Error('画像ではない応答です');
         if (await isAnimatedImageBlob(blob)) {
           const poster=await prepareBlob(await firstFrameBlob(blob));
-          const animated=await prepareBlob(await forceGifInfiniteLoop(blob));
+          const looped=await forceGifInfiniteLoop(blob);
+          const animated=looped===blob ? local : await prepareBlob(looped);
           chosen={local,poster,animated,animatedImage:true};
         } else {
           const probe=new Image();probe.src=local;await probe.decode();

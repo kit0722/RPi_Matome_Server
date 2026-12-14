@@ -15,6 +15,11 @@ const fs=require('node:fs');
   await page.goto('http://localhost/prepare.html?worker=1&url=https%3A%2F%2Fexample.test%2F123');
   const result=await page.evaluate(async()=>{
     const root=document.createElement('div'),warnings=[];
+    const gif=n=>new Blob(['GIF89a',new Uint8Array(7),new Uint8Array([33,255,11]),'NETSCAPE2.0',new Uint8Array([3,1,n,0,0,59])],{type:'image/gif'});
+    const looping=gif(0),once=gif(1);
+    if(await forceGifInfiniteLoop(looping)!==looping)throw Error('unchanged GIF should reuse its asset');
+    const converted=await forceGifInfiniteLoop(once);
+    if(converted===once || new Uint8Array(await converted.arrayBuffer())[29]!==0)throw Error('finite loop conversion');
     const fixture=new DOMParser().parseFromString('<article id="contents"><div class="article"><p>記事本文</p></div><div id="comment"><div id="comment_list"><dl><dt>1 名前：読者</dt><dd>コメント1</dd><dt>2 名前：読者</dt><dd>コメント2</dd></dl></div></div></article>','text/html');
     if(prepareRawFirstReply(fixture,fixture.body,'https://jin115.com/archives/123.html'))throw Error('site comment restored as article');
     const embedded=id=>'<blockquote class="twitter-tweet" data-x-embed-preserve="1">投稿'+id+'<a href="https://x.com/i/status/'+id+'">X</a></blockquote>';

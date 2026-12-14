@@ -304,6 +304,7 @@ function forceGifInfiniteLoop(blob) {
       if (app !== "NETSCAPE2.0" && app !== "ANIMEXTS1.0") continue;
       const p = i + 14;
       if (b[p] === 0x03 && b[p+1] === 0x01) {
+        if (PREPARING && b[p+2] === 0 && b[p+3] === 0) return blob;
         b[p+2] = 0x00;
         b[p+3] = 0x00;
         return new Blob([b], {type: blob.type || "image/gif"});
