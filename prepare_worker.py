@@ -100,7 +100,13 @@ def _prime_instagram_for_job(browser, article_url):
                 continue
             try:
                 resolved=browser.resolve_instagram(post_url)
+            except SeleniumDeferred:
+                raise
             except Exception as e:
+                if browser._closed:
+                    _selenium_log('INSTAGRAM_PREFETCH_INTERRUPTED',article=article_url,
+                                  session=browser.session_id,error=str(e)[:200])
+                    break
                 resolved={'ok':False,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'error':str(e)}
             if resolved and resolved.get('ok') and (resolved.get('image_url') or resolved.get('video_url')):
                 with INSTAGRAM_RESOLVE_LOCK:
@@ -733,6 +739,7 @@ class Browser:
         return self.run(path,'return await extractArticle();',str(item.get('link') or 'article'))
 
     def should_recycle(self):
+        if self._closed:return True
         max_ops=max(1,int(server.CFG.get('selenium_recycle_after_operations',6) or 6))
         max_age=max(30,float(server.CFG.get('selenium_recycle_after_seconds',240) or 240))
         return self.operations>=max_ops or time.monotonic()-self.created_at>=max_age
@@ -900,13 +907,25 @@ def _log_retry_success(job):
     print('RESCUE_SUCCESS '+json.dumps(payload,ensure_ascii=False,separators=(',',':')),flush=True)
 
 
+def _snapshot_after_instagram(browser,job):
+    _prime_instagram_for_job(browser,job['link'])
+    if not browser._closed:
+        return browser.prepare(job)
+    # Optional Instagram prefetch can retire the session on timeout. The old
+    # lease is released; render the article once without repeating prefetch.
+    replacement=Browser(browser.origin)
+    try:
+        return replacement.prepare(job)
+    finally:
+        replacement.close()
+
+
 def _prepare_claimed_job(browser, job):
     if job.get('_force_article_refresh'):
         try: server.invalidate_cache(job['link'])
         except Exception: pass
-    _prime_instagram_for_job(browser,job['link'])
     try:
-        snapshot=browser.prepare(job)
+        snapshot=_snapshot_after_instagram(browser,job)
     except Exception as e:
         raise PreparationStageError('記事抽出・メディア準備',e) from e
     try:
