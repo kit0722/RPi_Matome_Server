@@ -494,7 +494,17 @@ async function prepareSnapshot(info) {
   // Resolve actual media once, before publication, keeping every nonduplicate image.
   // Old Livedoor/2ch themes often put the real GIF in href/data-original/srcset while src is only
   // a placeholder. Try all known media candidates and keep the first decodable one.
-  for (const img of root.querySelectorAll('img')) {
+  const snapshotImages=[...root.querySelectorAll('img')];
+  for (const [index,img] of snapshotImages.entries()) {
+    // Overlap only the next deferred download with this one. prepareAsset
+    // shares pending requests. Decode, fallback and publication stay ordered.
+    const next=snapshotImages[index+1];
+    if (isGossip1Url(info.finalUrl||requestedUrl) &&
+        img.matches('.direct-image-preview[data-src]') &&
+        next?.matches('.direct-image-preview[data-src]') &&
+        /^https?:\/\/i\.imgur\.com\//i.test(next.dataset.src)) {
+      prepareAsset(next.dataset.src).catch(()=>{});
+    }
     const candidates = typeof animationCandidates === 'function' ? animationCandidates(img) : [
       img.dataset.hoverGifSrc, linkedGifUrl(img), img.getAttribute('data-src'),
       img.getAttribute('data-original'), img.getAttribute('data-lazy-src'), img.getAttribute('src')

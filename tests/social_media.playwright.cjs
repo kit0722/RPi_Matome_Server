@@ -80,6 +80,21 @@ const fs=require('node:fs');
     return [images.length,images.every((img,i)=>!img.hasAttribute('src')&&animationCandidates(img).includes(urls[i]))];
   });
   assert.deepEqual(deferred,[24,true]);
+  let active=0,peak=0,requests=0;
+  await page.route('**/api/prepare-asset',async r=>{
+    const id=++requests;
+    peak=Math.max(peak,++active);
+    await new Promise(resolve=>setTimeout(resolve,30));
+    active--;
+    await r.fulfill({json:{path:'/prepared/assets/'+id+'.svg'}});
+  });
+  await page.route('**/prepared/assets/*',r=>r.fulfill({contentType:'image/svg+xml',
+    body:'<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120"></svg>'}));
+  const saved=await page.evaluate(async()=>{
+    await prepareSnapshot({title:'test',finalUrl:requestedUrl});
+    return contentEl.querySelectorAll('img[src^="/prepared/assets/"]').length;
+  });
+  assert.deepEqual([saved,requests,peak],[24,24,2]);
   console.log('PASS IG carousel and caption, X photos, video sources, empty snapshot rejection');
  }finally{await b.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

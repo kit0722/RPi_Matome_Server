@@ -1407,16 +1407,16 @@ class ReadyStore:
             c.execute('BEGIN')
             cutoff=self._buffer_cutoff(c)
             if cutoff is None:
-                rows=c.execute("""SELECT * FROM articles
+                rows=c.execute("""SELECT url,release_time,view_until,body_file,item,revision,ready_time,source_time,thumb,title FROM articles
                   WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
                     AND release_time>0 AND state IN ('ready','retry','preparing')
                   ORDER BY release_time DESC,url LIMIT ?""",(VIEW_SCHEMA_MIN,MAX_BODY_CACHE)).fetchall()
             else:
-                fresh=c.execute("""SELECT * FROM articles
+                fresh=c.execute("""SELECT url,release_time,view_until,body_file,item,revision,ready_time,source_time,thumb,title FROM articles
                   WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
                     AND release_time>? AND state IN ('ready','retry','preparing')
                   ORDER BY release_time DESC,url LIMIT ?""",(VIEW_SCHEMA_MIN,cutoff,MAX_NEW_BUFFER)).fetchall()
-                base=c.execute("""SELECT * FROM articles
+                base=c.execute("""SELECT url,release_time,view_until,body_file,item,revision,ready_time,source_time,thumb,title FROM articles
                   WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
                     AND release_time>0 AND release_time<=? AND state IN ('ready','retry','preparing')
                   ORDER BY release_time DESC,url LIMIT ?""",(VIEW_SCHEMA_MIN,cutoff,MAX_BODY_CACHE)).fetchall()
@@ -2103,8 +2103,8 @@ class ReadyStore:
               SUM(CASE WHEN state='retry' AND retry_at<=? AND (error='表示品質チェックによる優先再抽出' OR error LIKE '優先再抽出:%') THEN 1 ELSE 0 END) priority_due,
               SUM(CASE WHEN state='retry' THEN 1 ELSE 0 END) retry_total,
               SUM(CASE WHEN state='preparing' THEN 1 ELSE 0 END) preparing,
-              SUM(CASE WHEN state='failed' AND retry_at>=? THEN 1 ELSE 0 END) failed
-              FROM articles WHERE state IN ('pending','retry','preparing','failed')""",(now,now,now-86400)).fetchone()
+              (SELECT COUNT(*) FROM articles WHERE state='failed' AND retry_at>=?) failed
+              FROM articles WHERE state IN ('pending','retry','preparing')""",(now,now,now-86400)).fetchone()
             q={k:int(qrow[k] or 0) for k in ('pending','retry_due','priority_due','retry_total','preparing','failed')}
             cutoff=self._buffer_cutoff(c)
             if cutoff is None:
@@ -2156,8 +2156,8 @@ class ReadyStore:
               SUM(CASE WHEN state='retry' AND retry_at<=? AND (error='表示品質チェックによる優先再抽出' OR error LIKE '優先再抽出:%') THEN 1 ELSE 0 END) priority_due,
               SUM(CASE WHEN state='retry' THEN 1 ELSE 0 END) retry_total,
               SUM(CASE WHEN state='preparing' THEN 1 ELSE 0 END) preparing,
-              SUM(CASE WHEN state='failed' AND retry_at>=? THEN 1 ELSE 0 END) failed
-              FROM articles WHERE state IN ('pending','retry','preparing','failed')""",(now,now,now-86400)).fetchone()
+              (SELECT COUNT(*) FROM articles WHERE state='failed' AND retry_at>=?) failed
+              FROM articles WHERE state IN ('pending','retry','preparing')""",(now,now,now-86400)).fetchone()
         return {k:int(row[k] or 0) for k in ('pending','retry_due','priority_due','retry_total','preparing','failed')}
 
     def maintain(self):
