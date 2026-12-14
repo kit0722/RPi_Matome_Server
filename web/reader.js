@@ -3028,9 +3028,12 @@ function removeSitePromoCluster(container, markerRe){
     const t=clean(el.textContent); if(!t||t.length>160||!markerRe.test(t)) return false;
     return ![...el.children].some(ch=>{const ct=clean(ch.textContent);return ct&&ct.length<t.length&&markerRe.test(ct);});
   });
+  const protectedMedia='[data-required-reply="1"],[data-required-media="1"],.prepared-video,video,.x-static-card,[data-x-embed-preserve="1"]';
   for(const marker of markers){
+    if(marker.matches(protectedMedia)||marker.querySelector(protectedMedia))continue;
     let best=null,cur=marker;
     for(let depth=0;cur&&cur!==container&&depth<6;depth++,cur=cur.parentElement){
+      if(cur.matches(protectedMedia)||cur.querySelector(protectedMedia))break;
       const links=cur.querySelectorAll?.('a[href]')?.length||0;
       const replies=replySignalCount(cur);
       const len=clean(cur.textContent).length;
@@ -5049,7 +5052,21 @@ function protectImgurEmbeds(root, base='') {
 // Remember source reply boundaries even after sanitize removes CSS classes.
 // Keep the marker out of serialized HTML and never trust one from the page.
 const replySourceLinks = new WeakSet();
+function stripInlineAffiliateCards(clone) {
+  for (const a of clone.querySelectorAll('a[href^="https://al.fanza.co.jp/"]')) {
+    const quote=a.closest('blockquote.res_quote');
+    if (quote && quote.querySelectorAll('a').length===1 &&
+        /^https?:\/\/video\.dmm\.co\.jp\//i.test(cleanText(a.textContent)) &&
+        !quote.querySelector('video,iframe,img') && quote.children.length===1 &&
+        quote.firstElementChild.tagName==='B' && cleanText(quote.textContent)===cleanText(quote.firstElementChild.textContent))
+      quote.remove();
+  }
+  for (const a of clone.querySelectorAll('a[href^="https://www.dlsite.com/maniax/dlaf/"],a[href^="https://dlaf.jp/maniax/dlaf/"]')) {
+    if (a.querySelector('img') && !cleanText(a.textContent) && !a.querySelector('video,iframe')) a.remove();
+  }
+}
 function retainReplySources(clone, base) {
+  stripInlineAffiliateCards(clone);
   for (const a of clone.querySelectorAll(':is(.t_b,.res-body,.res_body,.resbody,.res_text,.res-text,.resbody_text,.resBody,.body_text) a[href]')) {
     let u;
     try { u = new URL(a.getAttribute('href'), base); } catch { continue; }
@@ -6138,7 +6155,8 @@ function rawReplyMarkerNumber(el, allowStandalone=false) {
   let m=t.match(/^(?:>>\s*)?(\d{1,5})(?:\s*[：:](?!\d)|\s+名前\s*[：:])/);
   if(m) return Number(m[1]);
   if(allowStandalone){
-    m=t.match(/^(?:>>\s*)?(\d{1,5})\s*$/);
+    // A bare >>1 is a citation inside a reply, never a stand-alone header.
+    m=t.match(/^(\d{1,5})\s*$/);
     if(m) return Number(m[1]);
   }
   return null;
@@ -6292,6 +6310,7 @@ function sanitizeRequiredFirstReply(raw, baseUrl) {
   const clone=raw.cloneNode(true);
   clone.dataset.rawFirstReply='1';
   clone.dataset.requiredReply='1';
+  stripInlineAffiliateCards(clone);
 
   // Reply #1 is semantic content. Convert known embeds before any generic cleanup,
   // then perform only a minimal safety cleanup here. Do NOT run the normal
@@ -6464,7 +6483,8 @@ function dedupeArticleMedia(root){
   const xPreferred=[...root.querySelectorAll('.x-static-card')];
   const xOthers=[...root.querySelectorAll('[data-tweet-id],blockquote[data-tweet-id],blockquote.twitter-tweet,[data-x-embed-preserve="1"]')].filter(el=>!xPreferred.includes(el));
   for(const card of [...xPreferred,...xOthers]){
-    const href=card.querySelector?.('a[href*="/status/"]')?.href||card.getAttribute?.('cite')||'';
+    // A quoted status can precede the post permalink in the card.
+    const href=card.dataset?.xStaticUrl||card.querySelector?.('a[href*="/status/"]')?.href||card.getAttribute?.('cite')||'';
     const m=String(href).match(/\/status\/(\d+)/);const id=card.dataset?.tweetId||m?.[1]||'';
     if(!id)continue;if(xseen.has(id)){card.remove();continue;}xseen.add(id);
   }
