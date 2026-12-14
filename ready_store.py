@@ -178,6 +178,11 @@ class ReadyStore:
                     WHERE state IN ('evicted','retired') AND substr(error,1,6)='許可サイト外';
                 CREATE INDEX IF NOT EXISTS ready_order ON articles(state,ready_time DESC);
                 CREATE INDEX IF NOT EXISTS queue_due ON articles(state,retry_at,attempts,source_time DESC);
+                CREATE TABLE IF NOT EXISTS retention_heads (
+                  owner TEXT PRIMARY KEY, generation INTEGER NOT NULL, digest TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS article_owners (
+                  owner TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY(owner,url));
+                CREATE INDEX IF NOT EXISTS retained_url ON article_owners(url);
                 CREATE TABLE IF NOT EXISTS status (key TEXT PRIMARY KEY,value TEXT);
                 CREATE TABLE IF NOT EXISTS asset_sources (url TEXT PRIMARY KEY,path TEXT NOT NULL,kind TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS asset_sources_path ON asset_sources(path);
@@ -218,6 +223,12 @@ class ReadyStore:
                 c.execute("""UPDATE articles SET release_time=COALESCE(ready_time,0)
                              WHERE body_file IS NOT NULL AND ready_time IS NOT NULL""")
                 release_added = True
+            # Old clients supplied no device ID. Preserve existing long list leases
+            # on upgrade until those URLs are claimed by a durable viewer snapshot.
+            if c.execute("INSERT OR IGNORE INTO status VALUES ('retention_migrated','true')").rowcount:
+                c.execute("""INSERT OR IGNORE INTO article_owners SELECT 'upgrade',url FROM articles
+                    WHERE state IN ('ready','retired','retry','preparing') AND body_file IS NOT NULL
+                    AND (view_until>? OR (state='retired' AND view_until>0))""",(time.time()+600,))
             c.execute('CREATE INDEX IF NOT EXISTS articles_release_order ON articles(release_time DESC,url)')
             c.execute("""CREATE INDEX IF NOT EXISTS articles_standby_ready
               ON articles(source_time DESC,ready_time DESC,url)
@@ -578,7 +589,7 @@ class ReadyStore:
                 placeholders=','.join('?' for _ in active_urls)
                 c.execute(f"UPDATE articles SET state='evicted',error='最新待機枠の対象外' "
                           f"WHERE state IN ('pending','retry','failed') "
-                          f"AND (body_file IS NULL OR ready_time IS NULL) AND NOT (ready_time IS NOT NULL AND release_time>0 AND view_until>strftime('%s','now')) AND url NOT IN ({placeholders})", active_urls)
+                          f"AND (body_file IS NULL OR ready_time IS NULL) AND NOT (ready_time IS NOT NULL AND release_time>0 AND (view_until>strftime('%s','now') OR url IN (SELECT url FROM article_owners))) AND url NOT IN ({placeholders})", active_urls)
                 c.execute("DELETE FROM asset_claims WHERE EXISTS (SELECT 1 FROM articles a WHERE a.url=asset_claims.article AND a.state='evicted')")
         self.set_status('last_discovery', int(time.time()*1000))
         return len(latest)
@@ -1219,7 +1230,7 @@ class ReadyStore:
             if c.execute("SELECT COUNT(*) FROM articles WHERE state IN ('retry','preparing') AND ready_time IS NOT NULL AND body_file IS NULL").fetchone()[0]>=24:
                 return 'busy'
             c.execute("""UPDATE articles SET state='retry',attempts=0,retry_at=0,
-                view_until=MAX(view_until,?),error='優先再抽出:一覧の保存期限切れ' WHERE url=?""",(time.time()+24*3600,url))
+                view_until=MAX(view_until,?),error='優先再抽出:一覧の保存期限切れ' WHERE url=?""",(time.time()+600,url))
             return 'preparing'
 
     def reprepare(self, url):
@@ -1612,7 +1623,7 @@ class ReadyStore:
         with self.connect() as c:
             row=c.execute("""SELECT url,ready_time,body_file,assets,revision FROM articles WHERE url=?
               AND schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
-              AND (state='ready' OR state IN ('retry','preparing') OR (state='retired' AND view_until>?))""",(url,VIEW_SCHEMA_MIN,time.time())).fetchone()
+              AND (state='ready' OR state IN ('retry','preparing') OR (state='retired' AND (view_until>? OR url IN (SELECT url FROM article_owners))))""",(url,VIEW_SCHEMA_MIN,time.time())).fetchone()
             if not row:return None
             try:assets=[a for a in json.loads(row['assets'] or '[]') if ASSET_RE.fullmatch(str(a or ''))]
             except Exception:assets=[]
@@ -1653,7 +1664,7 @@ class ReadyStore:
         with self.connect() as c:
             row=c.execute("""SELECT body_file FROM articles WHERE url=?
               AND body_file IS NOT NULL AND ready_time IS NOT NULL
-              AND (state='ready' OR state IN ('retry','preparing') OR (state='retired' AND view_until>?))
+              AND (state='ready' OR state IN ('retry','preparing') OR (state='retired' AND (view_until>? OR url IN (SELECT url FROM article_owners))))
               AND schema_version>=?""", (url,time.time(),VIEW_SCHEMA_MIN)).fetchone()
         if not row:
             return None
@@ -1698,52 +1709,34 @@ class ReadyStore:
         finally:
             if c is not None:c.close()
 
-    def lease_many(self, urls, seconds=12*3600):
-        """Protect the exact frozen list a viewer is reading through.
-
-        Mobile intentionally restores the same list after returning from an article.
-        Without this lease, that frozen list can outlive the server's rolling latest
-        window and point at bodies already garbage-collected.
-        """
-        clean=[];seen=set()
-        for raw in urls or []:
-            url=str(raw or '').strip()
-            if not url.startswith(('http://','https://')) or url in seen:
-                continue
-            seen.add(url);clean.append(url)
-            if len(clean)>=500:break
-        if not clean:return {'requested':0,'protected':0}
-        now=time.time();lease_until=now+max(1800,min(24*3600,int(seconds or 12*3600)))
-        protected=0
-        c=None
-        try:
-            c=sqlite3.connect(self.db, timeout=0.25)
-            c.row_factory=sqlite3.Row
-            c.execute('PRAGMA synchronous=NORMAL')
+    def lease_many(self, urls, *, owner='legacy', generation=None, saved=None):
+        """Atomically replace one device's complete references. No time-based expiry."""
+        if saved is None and generation is None:saved=[]
+        if (not isinstance(owner,str) or not re.fullmatch(r'[A-Za-z0-9:_-]{1,96}',owner)
+                or not isinstance(urls,list) or not 1<=len(urls)<=800
+                or not isinstance(saved,list) or len(saved)>30000
+                or (generation is not None and (type(generation) is not int or not 0<generation<2**63))):
+            raise ValueError('invalid retention snapshot')
+        if any(not isinstance(u,str) or not u.startswith(('https://','http://')) or len(u)>8192 for u in urls+saved):
+            raise ValueError('invalid article URL')
+        wanted=set(urls+saved)
+        digest=hashlib.sha256(json.dumps(sorted(wanted)).encode()).hexdigest()
+        with self.connect() as c:
+            c.execute('PRAGMA busy_timeout=1500')
             c.execute('BEGIN IMMEDIATE')
-            for off in range(0,len(clean),300):
-                chunk=clean[off:off+300]
-                marks=','.join('?' for _ in chunk)
-                rows=c.execute(f"""SELECT url FROM articles
-                  WHERE url IN ({marks}) AND body_file IS NOT NULL AND ready_time IS NOT NULL
-                    AND state IN ('ready','retry','preparing','retired')""",chunk).fetchall()
-                valid=[r['url'] for r in rows]
-                if not valid:continue
-                valid_marks=','.join('?' for _ in valid)
-                c.execute(f"""UPDATE articles SET view_until=MAX(view_until,?)
-                  WHERE url IN ({valid_marks})""",[lease_until,*valid])
-                protected+=len(valid)
-            c.commit()
-            return {'requested':len(clean),'protected':protected,'lease_until':lease_until}
-        except sqlite3.OperationalError:
-            try:
-                if c is not None:c.rollback()
-            except Exception:
-                pass
-            return {'requested':len(clean),'protected':0,'busy':True}
-        finally:
-            if c is not None:c.close()
-
+            previous=c.execute('SELECT * FROM retention_heads WHERE owner=?',(owner,)).fetchone()
+            if previous and generation is not None and generation<=previous['generation']:
+                if generation!=previous['generation'] or digest!=previous['digest']:
+                    raise ValueError('outdated retention snapshot')
+            if not previous or previous['digest']!=digest:
+                old={r[0] for r in c.execute('SELECT url FROM article_owners WHERE owner=?',(owner,))}
+                c.executemany('DELETE FROM article_owners WHERE owner=? AND url=?',((owner,u) for u in old-wanted))
+                c.executemany('INSERT OR IGNORE INTO article_owners VALUES (?,?)',((owner,u) for u in wanted-old))
+                c.execute("DELETE FROM article_owners WHERE owner='upgrade' AND url IN (SELECT url FROM article_owners WHERE owner=?)",(owner,))
+            c.execute('INSERT OR REPLACE INTO retention_heads VALUES (?,?,?)',(owner,generation or 0,digest))
+            count=c.execute("""SELECT COUNT(*) FROM article_owners o JOIN articles a ON a.url=o.url
+                WHERE o.owner=? AND a.body_file IS NOT NULL AND a.ready_time IS NOT NULL""",(owner,)).fetchone()[0]
+        return {'requested':len(wanted),'protected':count,'generation':generation}
 
     def migrate_v0117_targeted_policy(self, version=217):
         """Rebuild VIPPERな俺 after title-anchored body-root fallback fix."""
@@ -2254,11 +2247,11 @@ class ReadyStore:
             retired=[r for r in rows if r['url'] not in keep_urls]
             for row in retired:
                 c.execute("UPDATE articles SET state='retired' WHERE url=?",(row['url'],))
-            expired=c.execute("SELECT * FROM articles WHERE state='retired' AND view_until<=?",(now,)).fetchall()
+            expired=c.execute("SELECT * FROM articles WHERE state='retired' AND view_until<=? AND url NOT IN (SELECT url FROM article_owners)",(now,)).fetchall()
 
             keep=set()
             # Rebuilds retain their previous snapshot/assets until the replacement commits.
-            for row in c.execute("SELECT assets FROM articles WHERE state IN ('ready','retry','preparing') OR (state='retired' AND view_until>?)",(now,)):
+            for row in c.execute("SELECT assets FROM articles WHERE state IN ('ready','retry','preparing') OR (state='retired' AND (view_until>? OR url IN (SELECT url FROM article_owners)))",(now,)):
                 keep.update(json.loads(row['assets'] or '[]'))
             # Newly downloaded assets are not yet in articles.assets, so protect explicit claims.
             keep.update(r['path'] for r in c.execute('SELECT path FROM asset_claims WHERE touched>=?',(now-claim_ttl,)))
@@ -2295,7 +2288,7 @@ class ReadyStore:
                 c.execute('DELETE FROM asset_sources WHERE path=?',(public,))
                 c.execute('DELETE FROM asset_files WHERE path=?',(public,))
 
-            protected={r['url'] for r in c.execute("SELECT url FROM articles WHERE state IN ('ready','retry','preparing') OR (state='retired' AND view_until>?)",(now,))}
+            protected={r['url'] for r in c.execute("SELECT url FROM articles WHERE state IN ('ready','retry','preparing') OR (state='retired' AND (view_until>? OR url IN (SELECT url FROM article_owners)))",(now,))}
             # Only queued raw URLs need checking. Probe by primary key.
             protected.update(r['url'] for r in c.execute(
                 'SELECT g.url,s.path FROM raw_gc g CROSS JOIN asset_sources s ON s.url=g.url')

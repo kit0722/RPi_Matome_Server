@@ -138,7 +138,7 @@ def standby_release_pump(stop_event):
 
 LEGACY_CLEANUP_LOCK = threading.RLock()
 LEGACY_CLEANUP_STATE = {"running":False,"last_run":0.0,"result":{"removed":0,"freed_bytes":0}}
-UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.290"
+UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.291"
 IMAGE_EXT_RE = re.compile(r"\.(?:jpe?g|png|gif|webp|avif|bmp)(?:$|[?#])", re.I)
 FEED_HINT_RE = re.compile(r"(?:\.rdf(?:$|[?#])|/feed/?(?:$|[?#])|[?&](?:xml|feed)(?:=|&|$)|new-soku\.net/new\.php|2chub\.sekaiwatch\.jp|matomeant\.com|owata-net\.com|ikioi\.jp)", re.I)
 
@@ -750,7 +750,7 @@ def resolve_instagram_post(raw_url):
     return {'ok':False,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'error':last_error}
 
 class Handler(SimpleHTTPRequestHandler):
-    server_version = "RPiMatome/0.1.290"
+    server_version = "RPiMatome/0.1.291"
     protocol_version = "HTTP/1.1"
     def translate_path(self, path):
         # Static files are always under web/.
@@ -931,7 +931,7 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception: return self._json({"ok":False,"error":"bad name"},400)
             if data is None: return self._json({"ok":False,"error":"not found"},404)
             return self._json({"ok":True,"data":data})
-        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.290","build":290,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH})
+        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.291","build":291,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH})
         return super().do_GET()
     def do_HEAD(self):
         u=urllib.parse.urlparse(self.path)
@@ -978,7 +978,19 @@ class Handler(SimpleHTTPRequestHandler):
         if u.path == "/api/ready-lease-batch":
             mark_viewer_active()
             urls=data.get("urls") if isinstance(data.get("urls"),list) else []
-            return self._json({"ok":True,**READY.lease_many(urls,seconds=24*3600)})
+            try:
+                if 'owner' in data or 'generation' in data or 'saved' in data:
+                    if not (isinstance(data.get('owner'),str) and re.fullmatch('[0-9a-fA-F-]{36}',data['owner'])
+                            and type(data.get('generation')) is int and isinstance(data.get('saved'),list)
+                            and data.get('total')==len(urls) and data.get('savedCount')==len(data['saved'])):
+                        raise ValueError('incomplete retention snapshot')
+                    result=READY.lease_many(urls,owner='app:'+data['owner'],generation=data['generation'],saved=data['saved'])
+                else:
+                    peer=hashlib.sha256(self.client_address[0].encode()).hexdigest()
+                    result=READY.lease_many(urls,owner='legacy:'+peer)
+                return self._json({"ok":True,**result})
+            except ValueError as e:return self._json({"ok":False,"error":str(e)},400)
+            except sqlite3.OperationalError:return self._json({"ok":False,"error":"busy"},503)
         if u.path == "/api/standby-settings":
             try:n=int(data.get("standby_articles"))
             except Exception:return self._json({"ok":False,"error":"bad standby_articles"},400)
@@ -1209,7 +1221,7 @@ class Handler(SimpleHTTPRequestHandler):
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("--host",default="0.0.0.0"); ap.add_argument("--port",type=int,default=int(CFG["port"])); args=ap.parse_args()
     httpd=ThreadingHTTPServer((args.host,args.port),Handler)
-    print(f"RPi Matome Server v0.1.290  http://{args.host}:{args.port}/")
+    print(f"RPi Matome Server v0.1.291  http://{args.host}:{args.port}/")
     print(f"cache: text {CFG['text_retention_days']}d / image {CFG['image_retention_days']}d / max {CFG['max_cache_gb']}GB")
     stop_release=threading.Event()
     release_thread=threading.Thread(target=standby_release_pump, args=(stop_release,),
