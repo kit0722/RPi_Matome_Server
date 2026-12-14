@@ -1,5 +1,7 @@
 """Durable publication gate. Only validated, complete local snapshots are visible."""
 import hashlib
+import html
+import urllib.parse
 import json
 import os
 import re
@@ -14,6 +16,22 @@ from pathlib import Path
 
 SCHEMA = 33
 VIEW_SCHEMA_MIN = 33
+
+
+def restore_image_fallbacks(markup):
+    """A worker's ephemeral loopback proxy cannot be opened on the viewer."""
+    if 'prepared-image-fallback' not in markup:
+        return markup
+    def restore(match):
+        try:
+            raw=urllib.parse.unquote_plus(html.unescape(match[2]))
+            url=urllib.parse.urlsplit(raw)
+            if url.scheme in ('http','https') and url.hostname and not url.username and not url.password:
+                return match[1]+html.escape(raw,quote=True)+'"'
+        except ValueError:
+            pass
+        return match[1]+'#"'
+    return re.sub(r'(<a class="prepared-image-fallback" href=")http://127\.0\.0\.1:\d+/api/proxy\?url=([^"&]*)"',restore,markup)
 # v0.1.231: 500 committed + 300 visible new + configurable hidden standby.
 MAX_BODY_CACHE = 500
 MAX_NEW_BUFFER = 300
@@ -1080,6 +1098,7 @@ class ReadyStore:
             raise ValueError('incomplete snapshot')
         if not snapshot.get('html') or not snapshot.get('title'):
             raise ValueError('empty extracted article')
+        snapshot=dict(snapshot,html=restore_image_fallbacks(snapshot['html']))
         assets = set(snapshot.get('assets') or [])
         if snapshot.get('thumb') not in assets:
             raise ValueError('thumbnail not prepared')
@@ -1613,6 +1632,8 @@ class ReadyStore:
                     self._article_cache.move_to_end(key)
                     return cached
             value=json.loads(path.read_text(encoding='utf-8'))
+            if value.get('html'):
+                value['html']=restore_image_fallbacks(value['html'])
             with self._article_cache_lock:
                 # One URL always uses one body filename; discard older generations of it.
                 for old_key in [k for k in self._article_cache if k[0]==row['body_file'] and k!=key]:

@@ -61,6 +61,20 @@ class HTTPStabilityTests(unittest.TestCase):
         self.assertEqual(status,200)
         self.assertEqual(body['article']['html'],'<p>body</p>')
 
+    def test_worker_image_fallback_legacy_snapshot(self):
+        file=self.store.bodies/(hashlib.sha256(self.url.encode()).hexdigest()+'.json')
+        old=json.loads(file.read_text())
+        proxy='http://127.0.0.1:38911/api/proxy?url='
+        anchor='<a class="prepared-image-fallback" href="{}">open</a>'
+        ordinary='<a href="'+proxy+'example">other</a>'
+        src='https://img.example.test/a.gif?a=1&b=%20'
+        old['html']=anchor.format(proxy+self.module.urllib.parse.quote(src,safe=''))+ordinary+anchor.format(proxy+'javascript%3Aalert(1)')
+        file.write_text(json.dumps(old))
+        status,body=self.request('/api/ready-article?url='+self.module.urllib.parse.quote(self.url,safe=''))
+        self.assertEqual(status,200)
+        self.assertEqual(body['article']['html'],anchor.format(src.replace('&','&amp;'))+ordinary+anchor.format('#'))
+        self.assertEqual(json.loads(file.read_text()),old)
+
     def test_bad_json_and_non_objects_do_not_consume_buffer(self):
         for body in ['{broken','[]','null','42','"text"']:
             with self.subTest(body=body):
