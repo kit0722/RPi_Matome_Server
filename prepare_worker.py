@@ -775,7 +775,7 @@ MOBILE_QUEUED=set()
 def _mobile_builder():
     while True:
         public=MOBILE_QUEUE.get()
-        try:server.build_mobile_variant(public,wait=True)
+        try:server.build_mobile_variant(public,wait=True,thumbnail=True)
         except Exception:pass
         finally:
             with MOBILE_QUEUE_LOCK:MOBILE_QUEUED.discard(public)

@@ -138,7 +138,7 @@ def standby_release_pump(stop_event):
 
 LEGACY_CLEANUP_LOCK = threading.RLock()
 LEGACY_CLEANUP_STATE = {"running":False,"last_run":0.0,"result":{"removed":0,"freed_bytes":0}}
-UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.291"
+UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.292"
 IMAGE_EXT_RE = re.compile(r"\.(?:jpe?g|png|gif|webp|avif|bmp)(?:$|[?#])", re.I)
 FEED_HINT_RE = re.compile(r"(?:\.rdf(?:$|[?#])|/feed/?(?:$|[?#])|[?&](?:xml|feed)(?:=|&|$)|new-soku\.net/new\.php|2chub\.sekaiwatch\.jp|matomeant\.com|owata-net\.com|ikioi\.jp)", re.I)
 
@@ -650,14 +650,16 @@ def mobile_image_profile():
     return (max(320,min(1600,int(CFG.get("mobile_image_max_width",720) or 720))),
             max(35,min(92,int(CFG.get("mobile_image_quality",55) or 55))))
 
-def build_mobile_variant(public, wait=True):
+THUMB_PROFILE=(828,74)
+
+def build_mobile_variant(public, wait=True, thumbnail=False):
     try:
         original=READY.asset_path(public);original_size=original.stat().st_size
     except (ValueError,OSError):return None
     suffix=original.suffix.lower()
-    if suffix in (".gif",".svg") or original_size<12*1024:return None
-    width,quality=mobile_image_profile();source_hash=original.name.split('.',1)[0]
-    cache=MOBILE_IMAGE_DIR/f"{source_hash}_w{width}_q{quality}.webp";skip=cache.with_suffix('.orig')
+    if not thumbnail and (suffix in (".gif",".svg") or original_size<12*1024):return None
+    width,quality=THUMB_PROFILE if thumbnail else mobile_image_profile();source_hash=original.name.split('.',1)[0]
+    cache=MOBILE_IMAGE_DIR/f"{source_hash}_w{width}_q{quality}{'t1' if thumbnail else ''}.webp";skip=cache.with_suffix('.orig')
     if cache.is_file() or skip.is_file():return cache if cache.is_file() else None
     acquired=MOBILE_IMAGE_GATE.acquire(timeout=30 if wait else 0)
     if not acquired:return None
@@ -668,20 +670,23 @@ def build_mobile_variant(public, wait=True):
             try:
                 from PIL import Image,ImageOps
                 with Image.open(original) as image:
-                    if getattr(image,"is_animated",False):skip.write_text('animated',encoding='ascii');return None
+                    if not thumbnail and getattr(image,"is_animated",False):skip.write_text('animated',encoding='ascii');return None
                     image=ImageOps.exif_transpose(image)
+                    if thumbnail and image.mode not in ("RGB","RGBA"):
+                        image=image.convert("RGBA" if "transparency" in image.info else "RGB")
                     if image.width>width:
                         ratio=width/float(image.width);height=max(1,round(image.height*ratio))
                         image=image.resize((width,height),Image.Resampling.LANCZOS)
                     if image.mode not in ("RGB","RGBA"):
                         image=image.convert("RGBA" if "transparency" in image.info else "RGB")
                     out=io.BytesIO();image.save(out,"WEBP",quality=quality,method=4);body=out.getvalue()
-                    if not body or len(body)>=original_size:skip.write_text('not-smaller',encoding='ascii');return None
+                    if not thumbnail and (not body or len(body)>=original_size):skip.write_text('not-smaller',encoding='ascii');return None
                     tmp=cache.with_name(cache.name+'.'+uuid.uuid4().hex+'.tmp')
                     try:tmp.write_bytes(body);os.replace(tmp,cache)
                     finally:tmp.unlink(missing_ok=True)
                     return cache
             except Exception:
+                if thumbnail:return None
                 try:skip.write_text('unsupported',encoding='ascii')
                 except Exception:pass
                 return None
@@ -750,7 +755,7 @@ def resolve_instagram_post(raw_url):
     return {'ok':False,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'error':last_error}
 
 class Handler(SimpleHTTPRequestHandler):
-    server_version = "RPiMatome/0.1.291"
+    server_version = "RPiMatome/0.1.292"
     protocol_version = "HTTP/1.1"
     def translate_path(self, path):
         # Static files are always under web/.
@@ -931,7 +936,7 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception: return self._json({"ok":False,"error":"bad name"},400)
             if data is None: return self._json({"ok":False,"error":"not found"},404)
             return self._json({"ok":True,"data":data})
-        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.291","build":291,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH})
+        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.292","build":292,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH})
         return super().do_GET()
     def do_HEAD(self):
         u=urllib.parse.urlparse(self.path)
@@ -1033,12 +1038,16 @@ class Handler(SimpleHTTPRequestHandler):
         q=urllib.parse.parse_qs(u.query);public=(q.get("src") or [""])[0]
         try:original=READY.asset_path(public);original_size=original.stat().st_size
         except (ValueError,OSError):return self._json({"error":"mobile image source unavailable"},404)
-        if not bool(CFG.get("mobile_image_enabled",True)):return self.prepared_asset(public)
-        cache=build_mobile_variant(public,wait=True)
-        if not cache or not cache.is_file():return self.prepared_asset(public)
+        thumbnail=q.get("thumb")==["1"]
+        def unavailable():
+            if thumbnail:return self._json({"error":"static thumbnail unavailable"},503)
+            return self.prepared_asset(public)
+        if not thumbnail and not bool(CFG.get("mobile_image_enabled",True)):return unavailable()
+        cache=build_mobile_variant(public,wait=True,thumbnail=thumbnail)
+        if not cache or not cache.is_file():return unavailable()
         try:size=cache.stat().st_size
-        except OSError:return self.prepared_asset(public)
-        width,quality=mobile_image_profile()
+        except OSError:return unavailable()
+        width,quality=THUMB_PROFILE if thumbnail else mobile_image_profile()
         self.send_response(200);self.send_header("Content-Type","image/webp");self.send_header("Content-Length",str(size))
         self.send_header("Cache-Control","public, max-age=31536000, immutable")
         self.send_header("X-Original-Bytes",str(original_size));self.send_header("X-Mobile-Bytes",str(size))
@@ -1221,7 +1230,7 @@ class Handler(SimpleHTTPRequestHandler):
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("--host",default="0.0.0.0"); ap.add_argument("--port",type=int,default=int(CFG["port"])); args=ap.parse_args()
     httpd=ThreadingHTTPServer((args.host,args.port),Handler)
-    print(f"RPi Matome Server v0.1.291  http://{args.host}:{args.port}/")
+    print(f"RPi Matome Server v0.1.292  http://{args.host}:{args.port}/")
     print(f"cache: text {CFG['text_retention_days']}d / image {CFG['image_retention_days']}d / max {CFG['max_cache_gb']}GB")
     stop_release=threading.Event()
     release_thread=threading.Thread(target=standby_release_pump, args=(stop_release,),
