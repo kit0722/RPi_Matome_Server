@@ -6220,11 +6220,11 @@ function firstReplySlice(scope, allowIsolatedStandalone=false) {
   return {first,next,standalone:set.standalone,markers:set.markers};
 }
 
-function rawFirstReplyBundle(doc, preferredScope=null) {
+function rawFirstReplyBundle(doc, preferredScope=null,articleOnly=false) {
   if(!doc?.body) return null;
   const scopes=[];
   if(preferredScope?.querySelectorAll) scopes.push(preferredScope);
-  if(!scopes.includes(doc.body)) scopes.push(doc.body);
+  if(!articleOnly&&!scopes.includes(doc.body)) scopes.push(doc.body);
   for(const scope of scopes){
     const slice=firstReplySlice(scope); if(!slice) continue;
     const {first,next,standalone}=slice;
@@ -6379,7 +6379,9 @@ function sanitizeRequiredFirstReply(raw, baseUrl) {
 }
 
 function prepareRawFirstReply(doc, preferredScope, baseUrl) {
-  const raw=rawFirstReplyBundle(doc,preferredScope);
+  // The numbered #comment list is a sibling of the article on Jin115.
+  const jin=isJin115Url(baseUrl);
+  const raw=rawFirstReplyBundle(doc,jin?doc.querySelector('#contents > .article'):preferredScope,jin);
   if(!raw) return null;
   return sanitizeRequiredFirstReply(raw,baseUrl);
 }
@@ -7292,11 +7294,11 @@ async function extractArticle() {
   if (!PREPARING) { try { hydrateGenericXEmbeds(contentEl, finalUrl); } catch {} }
   // A sale article can consist entirely of book descriptions in a single
   // retailer block. Rebuild only inert text and the site's own cover images.
-  if(PREPARING && isJin115Url(finalUrl) && /セール|全巻/.test(title)){
+  if(PREPARING && isJin115Url(finalUrl) && /セール|全巻|返礼品まとめ/.test(title)){
     const source=doc.querySelector('#contents > .article > .article_bodymore > blockquote');
-    if(source && cleanText(source.textContent).length>=100 && source.querySelector('a[href*="amazon.co.jp/dp/"]')){
+    if(source && cleanText(source.textContent).length>=100 && (source.querySelector('a[href*="amazon.co.jp/dp/"]')||(/返礼品まとめ/.test(title)&&source.textContent.includes('ふるさと納税')))){
       const prose=[...source.querySelectorAll('b')].map(el=>cleanText(el.textContent)).sort((a,b)=>b.length-a.length)[0]||'';
-      if(prose.length>=60&&!cleanText(contentEl.textContent).includes(prose.slice(0,45))){
+      if((prose.length>=60&&!cleanText(contentEl.textContent).includes(prose.slice(0,45)))||(/返礼品まとめ/.test(title)&&!cleanText(contentEl.textContent))){
       const body=document.createElement('div');body.dataset.requiredReply='1';
       const copy=node=>{
         if(node.nodeType===3){body.append(document.createTextNode(node.textContent));return;}

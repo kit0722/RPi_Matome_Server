@@ -15,6 +15,8 @@ const fs=require('node:fs');
   await page.goto('http://localhost/prepare.html?worker=1&url=https%3A%2F%2Fexample.test%2F123');
   const result=await page.evaluate(async()=>{
     const root=document.createElement('div'),warnings=[];
+    const fixture=new DOMParser().parseFromString('<article id="contents"><div class="article"><p>記事本文</p></div><div id="comment"><div id="comment_list"><dl><dt>1 名前：読者</dt><dd>コメント1</dd><dt>2 名前：読者</dt><dd>コメント2</dd></dl></div></div></article>','text/html');
+    if(prepareRawFirstReply(fixture,fixture.body,'https://jin115.com/archives/123.html'))throw Error('site comment restored as article');
     document.body.append(root);root.innerHTML='<p>本文とレス</p><span data-instagram-post-url="https://www.instagram.com/p/abc/" data-instagram-post-id="abc"></span><span data-instagram-post-url="https://www.instagram.com/p/def/" data-instagram-post-id="def"></span><a href="https://x.com/i/status/1234567890123456789">post</a>';
     const one='https://example.test/1.jpg',two='https://example.test/2.jpg',video='https://example.test/movie.mp4';
     window.fetch=async (url,opts)=>{
