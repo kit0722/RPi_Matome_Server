@@ -13,7 +13,7 @@ class PreviewTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
             ctx=dict(globals(), READY=SimpleNamespace(asset_path=lambda p:root/p),MOBILE_IMAGE_DIR=root,
-                     MOBILE_IMAGE_GATE=threading.Semaphore(),MOBILE_IMAGE_LOCKS=[threading.Lock()],THUMB_PROFILE=(828,74))
+                     MOBILE_IMAGE_GATE=threading.Semaphore(),MOBILE_IMAGE_LOCKS=[threading.Lock()],THUMB_PROFILE=(800,78))
             src.body=[x for x in src.body if getattr(x,"name","")=="build_mobile_variant"]
             exec(compile(src,"server.py","exec"),ctx)
             build=ctx["build_mobile_variant"]
@@ -23,7 +23,7 @@ class PreviewTest(unittest.TestCase):
             p=build(key,thumbnail=True)
             ts=p.stat().st_mtime_ns
             with Image.open(p) as im:
-                self.assertEqual((im.format,im.size,im.n_frames),("WEBP",(828,414),1))
+                self.assertEqual((im.format,im.size,im.n_frames),("WEBP",(800,400),1))
                 self.assertGreater(im.getpixel((10,10))[0],230)
             self.assertEqual(build(key,thumbnail=True).stat().st_mtime_ns,ts)
             bad="b"*64+".jpg"
