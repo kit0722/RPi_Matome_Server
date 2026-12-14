@@ -15,6 +15,10 @@ const fs=require('node:fs');
   await page.goto('http://localhost/prepare.html?worker=1&url=https%3A%2F%2Fexample.test%2F123');
   const result=await page.evaluate(async()=>{
     const root=document.createElement('div'),warnings=[];
+    const sample=document.createElement('div');
+    sample.innerHTML='<header><a aria-label="おーるじゃんる トップページ"><img alt="おーるじゃんる"></a></header><div><a data-remodal-target="searchbox">検索</a><a data-remodal-target="spnavi">メニュー</a></div><main><article><header><p><a href="/archives/category/test">国内ニュース</a><time datetime="2026-12-14">2026.12.14</time>おーるじゃんる</p><figure><img alt="記事写真" src="/prepared/assets/1.png"></figure></header><section><div data-required-reply="1">1: 本文の検索とメニュー</div><p>末尾のレス</p></section></article></main>';
+    trimAllJungleHeader(sample);
+    if(sample.querySelector('time,[data-remodal-target],img[alt="おーるじゃんる"]')||!sample.querySelector('figure img')||!sample.textContent.includes('本文の検索とメニュー'))throw Error('article header cleanup');
     const imgurClip=document.createElement('div');
     imgurClip.innerHTML='<a href="https://imgur.com/abc123.mp4?x=1">movie</a>';
     await expandImgurLinks(imgurClip);

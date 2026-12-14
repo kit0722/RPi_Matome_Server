@@ -421,6 +421,29 @@ function inheritQualityReplyInk(root,url){
   }
 }
 
+// Only remove the site's own navigation before the first article. Keep the
+// article header itself: it can contain a featured photo or a caption.
+function trimAllJungleHeader(root){
+  const article=root.querySelector('main > article');
+  if(!article||!article.querySelector(':scope > section'))return;
+  const info=article.querySelector(':scope > header > p');
+  if(info?.querySelector('time[datetime]')&&info.querySelector('a[href*="/archives/category/"]')&&
+     info.textContent.trim().endsWith('おーるじゃんる')&&!info.querySelector('img,video,iframe,picture,blockquote')){
+    info.remove();
+  }
+  for(const el of root.querySelectorAll('header a[aria-label="おーるじゃんる トップページ"],a[data-remodal-target="searchbox"],a[data-remodal-target="spnavi"]')){
+    if(el.closest('article')||!(el.compareDocumentPosition(article)&Node.DOCUMENT_POSITION_FOLLOWING))continue;
+    const name=el.dataset.remodalTarget;
+    if(name ? el.textContent.trim()!==(name==='searchbox'?'検索':'メニュー') :
+       !el.querySelector('img[alt="おーるじゃんる"]'))continue;
+    let parent=el.parentElement;
+    el.remove();
+    while(parent&&parent!==root&&!parent.children.length&&!parent.textContent.trim()){
+      const next=parent.parentElement;parent.remove();parent=next;
+    }
+  }
+}
+
 async function prepareSnapshot(info) {
   const root=contentEl;
   const requiredExpected=root.querySelectorAll('img[data-required-media="1"]').length;
@@ -432,6 +455,7 @@ async function prepareSnapshot(info) {
   }
   stripNonArticleChromeBeforePrepare(root);
   if(mediaHost(info.finalUrl)==='crx7601.com'){
+    trimAllJungleHeader(root);
     // Inert related-link templates contain remote thumbnails outside the asset walk.
     for(const t of root.querySelectorAll('template')){
       if(t.content.querySelector('.oj-mobile-recirculation,.oj-sp-c-links'))t.remove();
