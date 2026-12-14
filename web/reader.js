@@ -7001,6 +7001,11 @@ function make1000mgBodyBundle(doc,title='',base=''){
   for(const root of roots){
     let blocks=[...root.querySelectorAll(selectors)].filter(el=>
       !el.closest('aside,nav,footer,#comments,.comment-list,.commentlist,.related,.recommend'));
+    // 1000mg puts the introduction beside the thumbnail, outside entry-content.
+    const lead=root.querySelector(':scope > .article-outer-3 > .pc_smn > .pc_smn_right');
+    if(lead && root.matches('article.hentry') && blocks.some(el=>el.matches('.entry-content')) &&
+       !blocks.some(el=>el.contains(lead)||cleanText(el.textContent).includes(cleanText(lead.textContent))))
+      blocks.unshift(lead);
     blocks=blocks.filter(el=>!blocks.some(other=>other!==el&&other.contains(el)));
     if(!blocks.length && titleNode && root.contains(titleNode) &&
        root!==doc.body && root.matches?.('article,[id^="post-"],.post,.entry,.single-post,.single-article,.article-box,.article_box,.post-box,.post_box'))
