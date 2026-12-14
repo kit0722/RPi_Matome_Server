@@ -4160,6 +4160,53 @@ function findReactionInsertPoint(container) {
   return null;
 }
 
+// A Jin article may nest several official tweets inside one editorial quote.
+// Each permalink must have its own replacement target, never the outer quote.
+function restoreJin115NestedPosts(root, doc, base){
+  if(!isJin115Url(base))return;
+  const source=doc.querySelector('#contents > .article > .article_bodymore');
+  if(!source)return;
+  const groups=[...source.querySelectorAll('blockquote:not(.twitter-tweet)')].filter(el=>el.querySelectorAll('blockquote.twitter-tweet').length>1);
+  if(!groups.length)return;
+  const ids=new Map();
+  for(const group of groups)for(const post of group.querySelectorAll('blockquote.twitter-tweet')){
+    const link=[...post.querySelectorAll('a[href*="/status/"]')].pop();
+    const id=link?.href.match(/\/status\/(\d+)/)?.[1];
+    if(id&&isXStatusHref(link.href,base))ids.set(id,link.href);
+  }
+  if(ids.size<2)return;
+  for(const el of root.querySelectorAll('blockquote[data-x-embed-preserve]')){
+    if(el.querySelector('blockquote[data-x-embed-preserve]'))el.removeAttribute('data-x-embed-preserve');
+  }
+  const anchors=new Map();
+  for(const el of root.querySelectorAll('.x-static-card[data-x-static-url],a[href*="/status/"]')){
+    const id=(el.dataset.xStaticUrl||el.href||'').match(/\/status\/(\d+)/)?.[1];
+    if(ids.has(id)&&!anchors.has(id))anchors.set(id,el.closest('.x-static-card,[data-x-embed-preserve]')||el);
+  }
+  let next=null;
+  for(const [id,href] of [...ids].reverse()){
+    if(anchors.has(id)){next=anchors.get(id);continue;}
+    const a=document.createElement('a');a.href=href;
+    const original=[...source.querySelectorAll('blockquote.twitter-tweet')].find(el=>[...el.querySelectorAll('a')].some(link=>link.href===href));
+    a.textContent=cleanText(original?.textContent||'')||'Xで投稿を開く';
+    if(next)next.before(a);else if(root.querySelector('.jin-reaction-tail'))root.querySelector('.jin-reaction-tail').before(a);else root.append(a);
+    next=a;
+  }
+  // Match only footer teasers whose source points to a related story or shop.
+  const promos=new Set();
+  for(const font of source.querySelectorAll(':scope > font')){
+    const label=cleanText(font.textContent);
+    if(!label.startsWith('↓'))continue;
+    let next=font.nextElementSibling;
+    while(next?.matches('br'))next=next.nextElementSibling;
+    if(next?.matches('a[href*="jin115.com/archives/"]')||next?.matches('table')&&next.querySelector('a[href*="amazon.co.jp"]'))promos.add(label);
+  }
+  for(const font of root.querySelectorAll('font')){
+    if(promos.has(cleanText(font.textContent))&&!font.querySelector('img,a,video,iframe,blockquote')&&!font.closest('.x-static-card,[data-x-embed-preserve]'))font.remove();
+  }
+  return [...ids.keys()];
+}
+
 async function restoreJin115XPosts(container, rawRoot, base) {
   if (!container || !rawRoot || !isJin115Url(base)) return;
 
@@ -7317,7 +7364,8 @@ async function extractArticle() {
       }
     }
   }
-  if (PREPARING) return await prepareSnapshot({title,finalUrl,date,
+  const jinPostIds=PREPARING&&restoreJin115NestedPosts(contentEl,doc,finalUrl);
+  if (PREPARING) return await prepareSnapshot({title,finalUrl,date,jinPostIds,
     thumb:metaContent(doc,['meta[property="og:image"]','meta[name="twitter:image"]'])});
   initHoverGifs(contentEl);
   for (const img of contentEl.querySelectorAll("img")) {
