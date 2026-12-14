@@ -1,0 +1,8 @@
+[Unit]
+Description=Resume Matome endurance testing after delayed HDD mounting
+After=local-fs.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+ExecStart=/bin/sh -ec 'until /usr/bin/mountpoint -q /mnt/kit-hdd; do sleep 30; done; if test -f /mnt/kit-hdd/MatomeSoak/active; then /usr/bin/systemctl --no-block start matome-soak.service; fi'

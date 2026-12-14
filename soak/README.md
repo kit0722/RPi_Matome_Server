@@ -4,6 +4,8 @@
 
 ## 再実行
 
+起動時のHDD接続が遅れた場合、matome-soak-resume.timer が起動後3分に補助サービスを一度起動する。マウントを30秒間隔で確認し、接続後に active がある場合のみ matome-soak.service を起動する。稼働中の検査は再起動しない。起動直後に手動停止する場合は補助タイマーと補助サービスも停止する。
+
 初回設置済みの matome-soak.service を使用する。完了後に新しい英数字IDで実行する。
 
     cd /mnt/kit-hdd/MatomeSoak

@@ -1,0 +1,10 @@
+[Unit]
+Description=Check for an interrupted Matome test once after boot
+
+[Timer]
+OnBootSec=3min
+AccuracySec=5s
+Unit=matome-soak-resume.service
+
+[Install]
+WantedBy=timers.target
