@@ -790,6 +790,7 @@ function initHoverGifs(root=document) {
 function isImgurPageUrl(raw) {
   try {
     const u = new URL(raw);
+    if (PREPARING && isDirectVideoUrl(u.href,location.href)) return false;
     const h = u.hostname.toLowerCase().replace(/^www\./, "");
     return h === "imgur.com" && !/\.(?:jpg|jpeg|png|gif|webp|avif)(?:$|[?#])/i.test(u.pathname + u.search);
   } catch { return false; }

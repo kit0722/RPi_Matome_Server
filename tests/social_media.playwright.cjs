@@ -15,6 +15,13 @@ const fs=require('node:fs');
   await page.goto('http://localhost/prepare.html?worker=1&url=https%3A%2F%2Fexample.test%2F123');
   const result=await page.evaluate(async()=>{
     const root=document.createElement('div'),warnings=[];
+    const imgurClip=document.createElement('div');
+    imgurClip.innerHTML='<a href="https://imgur.com/abc123.mp4?x=1">movie</a>';
+    await expandImgurLinks(imgurClip);
+    expandDirectVideoLinks(imgurClip);
+    if(!isImgurPageUrl('https://imgur.com/abc123') ||
+       imgurClip.querySelectorAll('video[data-video-source]').length!==1 ||
+       imgurClip.querySelector('img'))throw Error('Imgur imgurClip routed as a still image');
     const gif=n=>new Blob(['GIF89a',new Uint8Array(7),new Uint8Array([33,255,11]),'NETSCAPE2.0',new Uint8Array([3,1,n,0,0,59])],{type:'image/gif'});
     const looping=gif(0),once=gif(1);
     if(await forceGifInfiniteLoop(looping)!==looping)throw Error('unchanged GIF should reuse its asset');
