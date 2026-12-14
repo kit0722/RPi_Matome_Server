@@ -1,6 +1,6 @@
 {
-  "version": "0.1.270",
-  "build": 270,
+  "version": "0.1.271",
+  "build": 271,
   "update_mode": "repository-source",
   "branch": "main",
   "repository": "kit0722/RPi_Matome_Server",

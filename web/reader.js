@@ -5046,8 +5046,45 @@ function protectImgurEmbeds(root, base='') {
   }
 }
 
+// Remember source reply boundaries even after sanitize removes CSS classes.
+// Keep the marker out of serialized HTML and never trust one from the page.
+const replySourceLinks = new WeakSet();
+function retainReplySources(clone, base) {
+  for (const a of clone.querySelectorAll(':is(.t_b,.res-body,.res_body,.resbody,.res_text,.res-text,.resbody_text,.resBody,.body_text) a[href]')) {
+    let u;
+    try { u = new URL(a.getAttribute('href'), base); } catch { continue; }
+    if (!/^https?:$/.test(u.protocol)) continue;
+    const host=u.hostname.replace(/^www\./,'');
+    const ad = host==='al.fanza.co.jp' || host==='dlaf.jp' ||
+      (host==='dlsite.com' && /\/(?:affiliate|dlaf)\//.test(u.pathname)) ||
+      (host==='amazon.co.jp' && a.name==='amazletlink');
+    if (ad && !a.querySelector('video,iframe')) {
+      const label=a.parentElement;
+      if (label.tagName==='U' && label.children.length===1 &&
+          /^おすすめ[：:]クリックで動画閲覧$/.test(cleanText(label.textContent))) label.remove();
+      else a.remove();
+      continue;
+    }
+    if (host==='link.amazon' && /^https?:\/\/(?:www\.)?amazon\.co\.jp\//i.test(cleanText(a.textContent))) {
+      const body=a.closest('.t_b');
+      if (body && body.textContent.replace(/https?:\/\/\S+/g,'').trim().length>=8)
+        body.dataset.requiredReply='1';
+    }
+    if (!isAffiliateAdUrl(u.href,base) && !/^(?:関連記事|おすすめ|こちらも|あわせて読みたい)/.test(cleanText(a.textContent)))
+      replySourceLinks.add(a);
+  }
+}
+
 function sanitize(root, base) {
   const clone = root.cloneNode(true);
+  retainReplySources(clone,base);
+  if (new URL(base,location.href).hostname==='ideal2ch.livedoor.biz') {
+    const walker=document.createTreeWalker(clone,NodeFilter.SHOW_TEXT);
+    for (let n=walker.nextNode();n;n=walker.nextNode()) {
+      if (n.textContent.trim()==='スポンサードリンク' && !n.parentElement.closest('.t_b,.t_h'))
+        n.textContent='';
+    }
+  }
 
   // ラビット速報のカテゴリ別アーカイブは #sub / #extra にあり、
   // CSSを外すと本文より目立ってしまうため、このサイトだけ明示的に除去する。
@@ -5432,7 +5469,7 @@ function removeMidArticleExternalCards(container, baseUrl="") {
   if (!container) return;
   // 本文の最初/途中に挟まる外部ニュース・別記事カードを除去。
   // 記事末尾にまとまっているものはユーザー要望により残す。
-  const anchors = [...container.querySelectorAll("a[href]")].filter(a => isLikelyExternalArticleLink(a, baseUrl));
+  const anchors = [...container.querySelectorAll("a[href]")].filter(a => !replySourceLinks.has(a) && isLikelyExternalArticleLink(a, baseUrl));
   for (const a of anchors) {
     if (!container.contains(a)) continue;
     if (isRabbitSokuhoUrl(baseUrl) && a.closest('blockquote.twitter-tweet,[data-x-embed-preserve="1"]')) continue;
@@ -5505,7 +5542,7 @@ function removeMidArticleLinkModules(container, baseUrl="") {
       if (el.querySelector("pre,video,iframe[src*='youtube.com'],iframe[src*='youtube-nocookie.com'],iframe[src*='twitter.com'],iframe[src*='x.com'],[data-x-embed-preserve='1'],.x-static-card,.x-static-section,[data-instagram-preserve='1'],[data-instagram-post-url],.instagram-static-card")) continue;
 
       const links=[...el.querySelectorAll("a[href]")].filter(a=>isLikelyArticleOrPromoLink(a, baseUrl));
-      if (!links.length || links.length>8) continue;
+      if (!links.length || links.length>8 || links.some(a=>replySourceLinks.has(a))) continue;
       const text=cleanText(el.textContent||"");
       if (!text || text.length>1800) continue;
       const linkText=links.reduce((n,a)=>n+cleanText(a.textContent||"").length,0);
@@ -7063,11 +7100,15 @@ async function extractArticle() {
   const site1000mgRoot=is1000mgUrl(finalUrl)?make1000mgBodyBundle(doc,title,finalUrl):null;
   if(PREPARING && is1000mgUrl(finalUrl)&&!site1000mgRoot)
     throw new Error('1000mgの記事本文を見つけられません。サイト紹介文では完成にしません。');
-  const root = site1000mgRoot || matometaRoot || vipperRoot || itaiRoot || itsokuRoot || esuteruRoot || gossipRoot || hamusokuRoot || fesokuRoot || nanjPrideRoot || ushiRoot || worldRoot || alfRoot || konoRoot || rabbitRoot || jinRoot || titleRoot || pickArticleRoot(doc);
+  const maniaRoot = /^(?:www\.)?iphone-mania\.jp$/.test(new URL(finalUrl).hostname)
+    ? doc.querySelector('main article .post_content:not(.p-blogParts)') : null;
+  const waraRoot = new URL(finalUrl).hostname==='waranote.livedoor.biz' && doc.querySelectorAll('.article-body-inner .t_b').length===1
+    ? doc.querySelector('.article-body-inner:has(.t_b)') : null;
+  const root = site1000mgRoot || waraRoot || maniaRoot || matometaRoot || vipperRoot || itaiRoot || itsokuRoot || esuteruRoot || gossipRoot || hamusokuRoot || fesokuRoot || nanjPrideRoot || ushiRoot || worldRoot || alfRoot || konoRoot || rabbitRoot || jinRoot || titleRoot || pickArticleRoot(doc);
   // When a site exposes explicit reply blocks, do not fall back to a generic page-wide
   // candidate after we have found them.  That fallback was what reintroduced sidebars,
   // Amazon and livedoor Blog chrome on some Konoyubi/World-Fusigi articles.
-  const lockedSiteRoot = !!(site1000mgRoot?.dataset?.site1000mgBody || matometaRoot?.dataset?.matometanewsBodyBundle || vipperRoot?.dataset?.vipperOreBodyBundle || itaiRoot?.dataset?.itaiNewsBodyBundle || itsokuRoot?.dataset?.itsokuBodyBundle || esuteruRoot?.dataset?.esuteruBodyBundle || gossipRoot?.dataset?.gossip1BodyBundle || hamusokuRoot?.dataset?.replyDenseSiteBundle || fesokuRoot?.dataset?.replyDenseSiteBundle || nanjPrideRoot?.dataset?.replyDenseSiteBundle || konoRoot?.dataset?.konoyubiReplies || ushiRoot?.dataset?.livedoorThreadBundle || worldRoot?.dataset?.livedoorThreadBundle || (isRabbitSokuhoUrl(finalUrl) && rabbitRoot) || alfBundleRoot?.dataset?.alfalfalfaBodyBundle || (isJin115Url(finalUrl) && !!jinRoot));
+  const lockedSiteRoot = !!(site1000mgRoot?.dataset?.site1000mgBody || waraRoot || maniaRoot || matometaRoot?.dataset?.matometanewsBodyBundle || vipperRoot?.dataset?.vipperOreBodyBundle || itaiRoot?.dataset?.itaiNewsBodyBundle || itsokuRoot?.dataset?.itsokuBodyBundle || esuteruRoot?.dataset?.esuteruBodyBundle || gossipRoot?.dataset?.gossip1BodyBundle || hamusokuRoot?.dataset?.replyDenseSiteBundle || fesokuRoot?.dataset?.replyDenseSiteBundle || nanjPrideRoot?.dataset?.replyDenseSiteBundle || konoRoot?.dataset?.konoyubiReplies || ushiRoot?.dataset?.livedoorThreadBundle || worldRoot?.dataset?.livedoorThreadBundle || (isRabbitSokuhoUrl(finalUrl) && rabbitRoot) || alfBundleRoot?.dataset?.alfalfalfaBodyBundle || (isJin115Url(finalUrl) && !!jinRoot));
   let best = lockedSiteRoot ? prepareCandidate(root, finalUrl, title) : chooseBestPreparedContent(
     doc, finalUrl, title, root,
     !!(site1000mgRoot || matometaRoot || vipperRoot || itaiRoot || itsokuRoot || esuteruRoot || gossipRoot || hamusokuRoot || fesokuRoot || nanjPrideRoot || ushiRoot || worldRoot || alfRoot || konoRoot || rabbitRoot || jinRoot),
