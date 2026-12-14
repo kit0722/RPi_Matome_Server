@@ -23,6 +23,12 @@ const fs=require('node:fs');
     const nested=document.createElement('div');nested.innerHTML='<blockquote data-x-embed-preserve="1">残す説明'+embedded(ids[1])+'</blockquote>';
     restoreJin115NestedPosts(nested,original,'https://jin115.com/archives/123.html');
     if(nested.firstChild.hasAttribute('data-x-embed-preserve')||nested.querySelectorAll('a').length!==2||!nested.textContent.includes('残す説明'))throw Error('nested X');
+    const ink=document.createElement('div');
+    ink.innerHTML='<font color="black"><b>レス14</b></font><font color="purple">保持</font><div style="background:white"><font color="black">紙</font></div>';
+    inheritQualityReplyInk(ink,'https://jin115.com/archives/1.html');
+    if(ink.querySelectorAll('font[color]').length!==3)throw Error('unrelated theme changed');
+    inheritQualityReplyInk(ink,'https://news4vip.livedoor.biz/archives/1.html');
+    if(ink.firstChild.hasAttribute('color')||ink.querySelectorAll('font[color]').length!==2||ink.textContent!=='レス14保持紙')throw Error('reply ink');
     document.body.append(root);root.innerHTML='<p>本文とレス</p><span data-instagram-post-url="https://www.instagram.com/p/abc/" data-instagram-post-id="abc"></span><span data-instagram-post-url="https://www.instagram.com/p/def/" data-instagram-post-id="def"></span><a href="https://x.com/i/status/1234567890123456789">post</a>';
     const one='https://example.test/1.jpg',two='https://example.test/2.jpg',video='https://example.test/movie.mp4';
     window.fetch=async (url,opts)=>{

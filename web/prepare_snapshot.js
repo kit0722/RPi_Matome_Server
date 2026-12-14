@@ -406,6 +406,18 @@ function stripNonArticleChromeBeforePrepare(root){
   }
 }
 
+// Legacy readers honor <font color=black> even on their dark surface.
+// Inherit the device theme only for plain text on transparent reply panels.
+function inheritQualityReplyInk(root,url){
+  if(!isNews4vipQualityUrl(url))return;
+  for(const font of root.querySelectorAll('font[color]')){
+    if(!/^(black|#000|#000000)$/i.test(font.getAttribute('color').trim()))continue;
+    if(font.closest('a,table,pre,code,button,[bgcolor],[style*="background" i],.x-static-card,.instagram-static-card'))continue;
+    if(font.querySelector('[bgcolor],[style*="background" i]'))continue;
+    font.removeAttribute('color');
+  }
+}
+
 async function prepareSnapshot(info) {
   const root=contentEl;
   const requiredExpected=root.querySelectorAll('img[data-required-media="1"]').length;
@@ -617,6 +629,7 @@ async function prepareSnapshot(info) {
     const found=new Set([...root.querySelectorAll('.x-static-card[data-x-static-url],.x-fallback-card a[href]')].map(e=>xStatusId(e.dataset.xStaticUrl||e.href)));
     if(info.jinPostIds.some(id=>!found.has(id)))throw new Error('JINの複数X投稿が整形中に失われました');
   }
+  inheritQualityReplyInk(root,info.finalUrl);
   const makeNoImageThumb=()=>prepareBlob(new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#eee"/><text x="160" y="96" text-anchor="middle" fill="#777" font-size="24">画像なし</text></svg>'],{type:'image/svg+xml'}));
   let thumb='';
   if (info.thumb) { try { thumb=await prepareAsset(new URL(info.thumb,info.finalUrl).href); } catch {} }
