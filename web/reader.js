@@ -7398,8 +7398,14 @@ async function extractArticle() {
     // Digital Thread may jump from 1 directly to 12, with no bare 2.
     const explicit=mediaHost(finalUrl)==='digital-thread.com' && doc.querySelector('.th-continue')
       ? contentEl.querySelector('[data-raw-first-reply="1"][data-required-reply="1"]') : null;
-    if(!explicit && firstReplyNeedsRestore(contentEl,protectedRawFirst))
-      replacePreparedFirstReply(contentEl,protectedRawFirst.cloneNode(true));
+    if(!explicit && firstReplyNeedsRestore(contentEl,protectedRawFirst)){
+      const restored=protectedRawFirst.cloneNode(true);
+      replacePreparedFirstReply(contentEl,restored);
+      // A restored reply contains the original anchors again. Restore their
+      // deferred previews too, before snapshot validation and publication.
+      if(isGossip1Url(finalUrl) && restored.isConnected)
+        await expandDirectImageLinks(restored);
+    }
     const source=firstReplyStats(protectedRawFirst);
     const final=firstReplyStats(explicit||contentEl);
     if(!final.present || (source.images>0 && final.images===0 && !final.x) ||

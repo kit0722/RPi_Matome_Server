@@ -106,6 +106,13 @@ const fs=require('node:fs');
     return contentEl.querySelectorAll('img[src^="/prepared/assets/"]').length;
   });
   assert.deepEqual([saved,requests,peak],[24,24,2]);
+  const movie=await page.evaluate(async()=>{
+    contentEl.innerHTML='<p>本文</p><a href="https://imgur.com/test123.mp4">動画</a>';
+    expandDirectVideoLinks(contentEl);
+    const snapshot=await prepareSnapshot({title:'movie',finalUrl:requestedUrl});
+    return snapshot.videos.map(v=>v.urls);
+  });
+  assert.deepEqual(movie,[['https://imgur.com/test123.mp4','https://i.imgur.com/test123.mp4']]);
   console.log('PASS IG carousel and caption, X photos, video sources, empty snapshot rejection');
  }finally{await b.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

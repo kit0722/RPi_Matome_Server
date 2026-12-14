@@ -602,6 +602,11 @@ async function prepareSnapshot(info) {
   for (const media of [...root.querySelectorAll('video,audio')]) {
     const sources=videoSourceUrls(media);
     const url=sources[0] || '';
+    // The Imgur share URL can return HTML instead of redirecting to the MP4.
+    if(/^https:\/\/(?:www\.)?imgur\.com\/[a-zA-Z0-9]+\.mp4(?:[?#]|$)/i.test(url)){
+      const file=url.replace(/^https:\/\/(?:www\.)?imgur\.com\//i,'https://i.imgur.com/');
+      if(!sources.includes(file))sources.push(file);
+    }
     const requiredVideo=media.dataset.requiredMedia==='1' || !!media.closest('[data-required-reply="1"]');
     const key=preparedVideoKey(url) || (media.dataset.tweetId?('tweet:'+media.dataset.tweetId+':'+(media.dataset.mediaId||'video')):'unknown:'+preparedVideos.length);
     let poster='';
