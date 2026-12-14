@@ -32,6 +32,13 @@ const fs=require('node:fs');
       for(let j=0;j<2;j++)restoreArticleTweets(body,doc,'https://'+host+'/archives/123.html');
       if(body.querySelectorAll('a').length!==2||!body.querySelector('a').href.endsWith(ids[0])||!body.textContent.includes('説明')||body.querySelector('blockquote').hasAttribute('data-x-embed-preserve'))throw Error('article posts');
     }
+    const clip='https://video.twimg.com/amplify_video/123/vid/abc.mp4';
+    const v=document.createElement('video');
+    v.dataset.videoSource='https://jump5.ch/?'+clip;
+    if(videoSourceUrls(v)[0]!==clip)throw Error('X jump page');
+    const summary=new DOMParser().parseFromString('<article class="main_article"><div class="article_body"><div class="weekly-access-ranking"><a href="/a">一位</a><a href="/b">二位</a></div></div></article>','text/html');
+    if(preparedEditorialBody(summary,'https://alfalfalfa.com/articles/1.html')?.textContent!=='一位二位')throw Error('ranking body');
+    if(preparedEditorialBody(summary,'https://example.com/'))throw Error('unrelated summary');
     const ink=document.createElement('div');
     ink.innerHTML='<font color="black"><b>レス14</b></font><font color="purple">保持</font><div style="background:white"><font color="black">紙</font></div>';
     inheritQualityReplyInk(ink,'https://jin115.com/archives/1.html');

@@ -428,6 +428,12 @@ async function prepareSnapshot(info) {
     el.removeAttribute('data-media-warning');el.removeAttribute('data-failed-url');
   }
   stripNonArticleChromeBeforePrepare(root);
+  if(mediaHost(info.finalUrl)==='crx7601.com'){
+    // Inert related-link templates contain remote thumbnails outside the asset walk.
+    for(const t of root.querySelectorAll('template')){
+      if(t.content.querySelector('.oj-mobile-recirculation,.oj-sp-c-links'))t.remove();
+    }
+  }
   stripArticleFooterJunk(root);
   removeFloatingDuplicates(root);
   await prepareInstagramPosts(root,warnings);

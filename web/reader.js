@@ -1148,7 +1148,10 @@ function protectDirectVideoLinks(root, base='') {
 function videoSourceUrls(video) {
   const out = [];
   const add = (u) => {
-    const n = normalizedMediaUrl(u);
+    let n = normalizedMediaUrl(u);
+    // The jump page is HTML. Use only its explicit X MP4 destination.
+    if(PREPARING && /^https?:\/\/jump5\.ch\/\?https:\/\/video\.twimg\.com\/(?:amplify_video|ext_tw_video|tweet_video)\/[^#\s]+\.mp4(?:\?|$)/i.test(n))
+      n=n.slice(n.indexOf('?')+1);
     if (!/^https?:\/\//i.test(n)) return; // blob:/data: URLs die when the prepared page closes.
     if (n && !out.includes(n)) out.push(n);
   };
@@ -6454,6 +6457,39 @@ function sanitizeRequiredFirstReply(raw, baseUrl) {
   return clone;
 }
 
+function preparedEditorialBody(doc,base){
+  if(!PREPARING)return null;
+  if(isAlfalfalfaUrl(base)){
+    const summary=doc.querySelector('article.main_article .article_body > :is(.weekly-access-ranking,.hot-comment-ranking,[class^="daily-pv-summary-"])');
+    if(summary && summary.querySelectorAll('a[href]').length>=2){
+      // This article is itself a ranking, unlike sidebar rankings.
+      const box=document.createElement('div');
+      box.append(...summary.cloneNode(true).childNodes);
+      for(const el of box.querySelectorAll('[class*="ranking"]'))el.removeAttribute('class');
+      return sanitize(box,base);
+    }
+  }
+  if(mediaHost(base)==='nwknews.jp'){
+    const body=doc.querySelector('.article-body-inner');
+    if(body?.querySelector('.article-body-more h2[id^="nwk"]')){
+      const box=body.cloneNode(true);
+      for(const ad of box.querySelectorAll('.google-user-ad,#ad2'))ad.remove();
+      return sanitize(box,base);
+    }
+  }
+  if(mediaHost(base)==='openworldnews.net'){
+    const intro=doc.querySelector('article > section#introtext');
+    const main=intro?.parentElement.querySelector(':scope > section#maintext');
+    if(intro && main && cleanText(main.textContent).length>=80){
+      const box=document.createElement('div');
+      box.append(intro.cloneNode(true),main.cloneNode(true));
+      for(const ad of box.querySelectorAll('.amz-2col,.ad-pc,#ad_rs'))ad.remove();
+      return sanitize(box,base);
+    }
+  }
+  return null;
+}
+
 function prepareRawFirstReply(doc, preferredScope, baseUrl) {
   // The numbered #comment list is a sibling of the article on Jin115.
   const jin=isJin115Url(baseUrl);
@@ -7228,6 +7264,8 @@ async function extractArticle() {
       if (second && (simpleReplyCount(second) > bestSimple || cleanText(second.textContent).length > cleanText(best?.textContent).length*2)) best=second;
     }
   }
+  const editorial=preparedEditorialBody(doc,finalUrl);
+  if(editorial)best=editorial;
   if (!best) throw new Error("本文を見つけられませんでした。");
 
   // Once the complete source thread was found, never mark a reply-1-only
@@ -7255,7 +7293,7 @@ async function extractArticle() {
   // Reconstruct it from the raw DOM so Instagram/X/video/image/quote/URL survive together.
   let protectedRawFirst=null;
   try {
-    protectedRawFirst=prepareRawFirstReply(doc,titleRoot||doc.body,finalUrl);
+    if(!editorial)protectedRawFirst=prepareRawFirstReply(doc,titleRoot||doc.body,finalUrl);
     if(protectedRawFirst && firstReplyNeedsRestore(best,protectedRawFirst))
       replacePreparedFirstReply(best,protectedRawFirst.cloneNode(true));
   } catch (error) {
@@ -7344,10 +7382,13 @@ async function extractArticle() {
   // Run the reply-1 integrity check AFTER page stitching, expansion and dedupe.
   // Those late steps may remove media that was present at candidate-selection time.
   if(PREPARING && protectedRawFirst){
-    if(firstReplyNeedsRestore(contentEl,protectedRawFirst))
+    // Digital Thread may jump from 1 directly to 12, with no bare 2.
+    const explicit=mediaHost(finalUrl)==='digital-thread.com' && doc.querySelector('.th-continue')
+      ? contentEl.querySelector('[data-raw-first-reply="1"][data-required-reply="1"]') : null;
+    if(!explicit && firstReplyNeedsRestore(contentEl,protectedRawFirst))
       replacePreparedFirstReply(contentEl,protectedRawFirst.cloneNode(true));
     const source=firstReplyStats(protectedRawFirst);
-    const final=firstReplyStats(contentEl);
+    const final=firstReplyStats(explicit||contentEl);
     if(!final.present || (source.images>0 && final.images===0 && !final.x) ||
        (source.video && !final.video) || (source.x && !final.x))
       throw new Error('レス1の本文・画像・動画が失われました。再準備します。');
