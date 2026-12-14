@@ -23,6 +23,15 @@ const fs=require('node:fs');
     const nested=document.createElement('div');nested.innerHTML='<blockquote data-x-embed-preserve="1">残す説明'+embedded(ids[1])+'</blockquote>';
     restoreJin115NestedPosts(nested,original,'https://jin115.com/archives/123.html');
     if(nested.firstChild.hasAttribute('data-x-embed-preserve')||nested.querySelectorAll('a').length!==2||!nested.textContent.includes('残す説明'))throw Error('nested X');
+    for(const [host,cls] of [['hamusoku.com','article-body-inner'],['lifehack2ch.livedoor.biz','blogbody']]){
+      const doc=new DOMParser().parseFromString('<div class="'+cls+'">'+ids.map(embedded).join('')+'<aside>'+embedded('1111111111111111111')+'</aside></div>','text/html');
+      const body=document.createElement('div');
+      body.innerHTML='<blockquote data-x-embed-preserve="1">説明'+embedded(ids[1])+'</blockquote>';
+      restoreArticleTweets(body,doc,'https://example.org/');
+      if(body.querySelectorAll('a').length!==1)throw Error('unrelated site');
+      for(let j=0;j<2;j++)restoreArticleTweets(body,doc,'https://'+host+'/archives/123.html');
+      if(body.querySelectorAll('a').length!==2||!body.querySelector('a').href.endsWith(ids[0])||!body.textContent.includes('説明')||body.querySelector('blockquote').hasAttribute('data-x-embed-preserve'))throw Error('article posts');
+    }
     const ink=document.createElement('div');
     ink.innerHTML='<font color="black"><b>レス14</b></font><font color="purple">保持</font><div style="background:white"><font color="black">紙</font></div>';
     inheritQualityReplyInk(ink,'https://jin115.com/archives/1.html');

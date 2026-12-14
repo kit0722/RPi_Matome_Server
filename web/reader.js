@@ -4160,21 +4160,7 @@ function findReactionInsertPoint(container) {
   return null;
 }
 
-// A Jin article may nest several official tweets inside one editorial quote.
-// Each permalink must have its own replacement target, never the outer quote.
-function restoreJin115NestedPosts(root, doc, base){
-  if(!isJin115Url(base))return;
-  const source=doc.querySelector('#contents > .article > .article_bodymore');
-  if(!source)return;
-  const groups=[...source.querySelectorAll('blockquote:not(.twitter-tweet)')].filter(el=>el.querySelectorAll('blockquote.twitter-tweet').length>1);
-  if(!groups.length)return;
-  const ids=new Map();
-  for(const group of groups)for(const post of group.querySelectorAll('blockquote.twitter-tweet')){
-    const link=[...post.querySelectorAll('a[href*="/status/"]')].pop();
-    const id=link?.href.match(/\/status\/(\d+)/)?.[1];
-    if(id&&isXStatusHref(link.href,base))ids.set(id,link.href);
-  }
-  if(ids.size<2)return;
+function restoreMissingTweetLinks(root,source,ids){
   for(const el of root.querySelectorAll('blockquote[data-x-embed-preserve]')){
     if(el.querySelector('blockquote[data-x-embed-preserve]'))el.removeAttribute('data-x-embed-preserve');
   }
@@ -4192,6 +4178,39 @@ function restoreJin115NestedPosts(root, doc, base){
     if(next)next.before(a);else if(root.querySelector('.jin-reaction-tail'))root.querySelector('.jin-reaction-tail').before(a);else root.append(a);
     next=a;
   }
+}
+
+function restoreArticleTweets(root,doc,base){
+  const selector=isHamusokuUrl(base)?'.article-body-inner':
+    mediaHost(base)==='lifehack2ch.livedoor.biz'?'.blogbody':'';
+  if(!selector)return;
+  const source=doc.querySelector(selector);
+  if(!source)return;
+  const ids=new Map();
+  for(const post of source.querySelectorAll('blockquote.twitter-tweet')){
+    if(post.closest('aside,footer,nav,#comment_list,.related-articles,.adsbygoogle'))continue;
+    const link=[...post.querySelectorAll('a[href]')].filter(a=>isXStatusHref(a.href,base)).pop();
+    if(link)ids.set(xStatusId(link.href),link.href);
+  }
+  if(ids.size)restoreMissingTweetLinks(root,source,ids);
+}
+
+// A Jin article may nest several official tweets inside one editorial quote.
+// Each permalink must have its own replacement target, never the outer quote.
+function restoreJin115NestedPosts(root, doc, base){
+  if(!isJin115Url(base))return;
+  const source=doc.querySelector('#contents > .article > .article_bodymore');
+  if(!source)return;
+  const groups=[...source.querySelectorAll('blockquote:not(.twitter-tweet)')].filter(el=>el.querySelectorAll('blockquote.twitter-tweet').length>1);
+  if(!groups.length)return;
+  const ids=new Map();
+  for(const group of groups)for(const post of group.querySelectorAll('blockquote.twitter-tweet')){
+    const link=[...post.querySelectorAll('a[href*="/status/"]')].pop();
+    const id=link?.href.match(/\/status\/(\d+)/)?.[1];
+    if(id&&isXStatusHref(link.href,base))ids.set(id,link.href);
+  }
+  if(ids.size<2)return;
+  restoreMissingTweetLinks(root,source,ids);
   // Match only footer teasers whose source points to a related story or shop.
   const promos=new Set(),related=new Set();
   for(const font of source.querySelectorAll(':scope > font')){
@@ -7374,6 +7393,7 @@ async function extractArticle() {
       }
     }
   }
+  if(PREPARING)restoreArticleTweets(contentEl,doc,finalUrl);
   const jinPostIds=PREPARING&&restoreJin115NestedPosts(contentEl,doc,finalUrl);
   if (PREPARING) return await prepareSnapshot({title,finalUrl,date,jinPostIds,
     thumb:metaContent(doc,['meta[property="og:image"]','meta[name="twitter:image"]'])});
