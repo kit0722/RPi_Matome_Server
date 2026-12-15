@@ -103,6 +103,15 @@ def check300():
 def reconnect():
     global h,origin
     h,origin=httpd(api.Handler)
+def feed_key(raw):
+    # Match web/index.js canonicalUrl for article paths and tracking fields.
+    p=url.urlsplit(raw)
+    path=p.path.rstrip('/') or '/'
+    query='&'.join(part for part in p.query.split('&') if not re.match(
+        r'^(utm_|fbclid$|gclid$|yclid$|ref$|referrer$)',
+        url.unquote_plus(part.partition('=')[0]),re.I))
+    return url.urlunsplit((p.scheme,p.netloc,path,query,''))
+
 def feeds():
     sites=re.findall(r'\{ name: "([^"]+)", url: "([^"]+)" \}',(api.WEB/'index.js').read_text())
     assert sites
@@ -117,7 +126,7 @@ def feeds():
                 for link in item.findall('{*}link'):
                     u=(link.get('href') or link.text or '').strip()
                     if u.startswith(('https://','http://')) and item.findtext('{*}title'):
-                        urls.append(u)
+                        urls.append(feed_key(u))
                         break
             assert urls,'no valid entries'
             with live() as db:
