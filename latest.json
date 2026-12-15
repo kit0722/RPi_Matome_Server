@@ -1,8 +1,8 @@
 {
-  "version": "0.1.294",
-  "build": 294,
+  "version": "0.1.295",
+  "build": 295,
   "update_mode": "repository-source",
   "branch": "main",
   "repository": "kit0722/RPi_Matome_Server",
-  "updated_at": "2026-12-14"
+  "updated_at": "2026-12-15"
 }
