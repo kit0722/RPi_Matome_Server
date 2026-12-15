@@ -32,9 +32,9 @@ def restore_image_fallbacks(markup):
             pass
         return match[1]+'#"'
     return re.sub(r'(<a class="prepared-image-fallback" href=")http://127\.0\.0\.1:\d+/api/proxy\?url=([^"&]*)"',restore,markup)
-# v0.1.231: 500 committed + 300 visible new + configurable hidden standby.
+# v0.1.231: 500 committed + 500 visible new + configurable hidden standby.
 MAX_BODY_CACHE = 500
-MAX_NEW_BUFFER = 300
+MAX_NEW_BUFFER = 500
 # Swap one completed batch without exposing a partially filled buffer.
 FULL_BUFFER_SWAP_BATCH = 20
 FULL_BUFFER_SWAP_INTERVAL_SECONDS = 30
@@ -255,7 +255,7 @@ class ReadyStore:
                 if row and row['t']:
                     c.execute('INSERT INTO status(key,value) VALUES (?,?)',('new_buffer_cutoff',json.dumps(float(row['t']))))
                     marker=c.execute("SELECT value FROM status WHERE key='new_buffer_cutoff'").fetchone()
-            # One-time migration: preserve at most 300 currently-visible new rows.
+            # One-time migration: preserve at most 500 currently-visible new rows.
             # Older excess rows become hidden standby, never deleted.
             if release_added and marker is not None:
                 try:
@@ -1154,7 +1154,7 @@ class ReadyStore:
             was_completed = restoring or bool(previous['body_file'] and previous['ready_time'])
             publish_time = previous['ready_time'] if was_completed else now
             marker=self._buffer_cutoff(c)
-            # Only the viewer-active release pump rotates a full 300.
+            # Only the viewer-active release pump rotates a full 500.
             if was_completed:
                 # Keep hidden standby (0) hidden through reprepare.
                 previous_release=previous['release_time']
@@ -1263,9 +1263,9 @@ class ReadyStore:
     def _slide_full_new_buffer(self, c):
         """Atomically replace 20 oldest new rows with 20 completed standby rows.
 
-        There is never a published 280-row intermediate state. Only the active
+        There is never a published 480-row intermediate state. Only the active
         release pump calls this, at most once per 30s; insufficient ready stock
-        leaves the original 300 untouched.
+        leaves the original 500 untouched.
         """
         cutoff = self._buffer_cutoff(c)
         if cutoff is None:
@@ -1306,7 +1306,7 @@ class ReadyStore:
         if last and now_ms-last<FULL_BUFFER_SWAP_INTERVAL_SECONDS*1000:
             return 0
         # All updates use the release_waiting BEGIN IMMEDIATE transaction.
-        # Other readers see the old or new 300, not the intermediate 280.
+        # Other readers see the old or new 500, not the intermediate 480.
         newest = float(oldest[-1]['release_time'])
         released_at=max(time.time(),newest+0.001)
         c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',
@@ -1335,13 +1335,13 @@ class ReadyStore:
                 (VIEW_SCHEMA_MIN,cutoff)).fetchone()[0] or 0)
 
     def new_buffer_status(self):
-        """Small read-only 5-second poll; avoids sending 500-800 article rows."""
+        """Small read-only 5-second poll; avoids sending 500-1000 article rows."""
         with self.connect() as c:
             c.execute('BEGIN')
             raw_cutoff=self._buffer_cutoff(c)
             cutoff=float(raw_cutoff or 0)
             # A fresh server has no committed 500-item cutoff yet. Treat its
-            # initial visible articles as the base list, not as 300 new ones.
+            # initial visible articles as the base list, not as 500 new ones.
             if raw_cutoff is None:
                 count=0
                 latest=0.0
@@ -1364,6 +1364,7 @@ class ReadyStore:
         return {
             'ok':True,
             'new_buffer':min(MAX_NEW_BUFFER,count),
+            'new_max':MAX_NEW_BUFFER,
             'new_buffer_cutoff':cutoff,
             'latest_new_release_time':latest,
             'standby_ready':standby,
@@ -1546,7 +1547,7 @@ class ReadyStore:
         """Return ready articles in priority order, including hidden standby if requested.
 
         scope=all is used by the native iPhone Wi-Fi archive:
-        1) newest unconsumed buffer (up to 300)
+        1) newest unconsumed buffer (up to 500)
         2) committed visible list (500)
         3) private standby stock (configured 500..3000).
         This endpoint is read-only: downloading standby must not publish it.
@@ -1724,7 +1725,7 @@ class ReadyStore:
         """Atomically replace one device's complete references. No time-based expiry."""
         if saved is None and generation is None:saved=[]
         if (not isinstance(owner,str) or not re.fullmatch(r'[A-Za-z0-9:_-]{1,96}',owner)
-                or not isinstance(urls,list) or not 1<=len(urls)<=800
+                or not isinstance(urls,list) or not 1<=len(urls)<=MAX_BODY_CACHE+MAX_NEW_BUFFER
                 or not isinstance(saved,list) or len(saved)>30000
                 or (generation is not None and (type(generation) is not int or not 0<generation<2**63))):
             raise ValueError('invalid retention snapshot')
@@ -2245,7 +2246,7 @@ class ReadyStore:
             if cutoff is None:
                 keep_urls={r['url'] for r in c.execute("SELECT url FROM articles WHERE state='ready' AND release_time>0 ORDER BY release_time DESC LIMIT ?",(MAX_BODY_CACHE,))}
             else:
-                # Never allow more than 300 released-but-unconsumed rows. Migration/races
+                # Never allow more than 500 released-but-unconsumed rows. Migration/races
                 # demote older excess rows back into hidden standby instead of deleting them.
                 excess=c.execute("""SELECT url FROM articles WHERE state='ready' AND release_time>?
                                     ORDER BY release_time DESC,url LIMIT -1 OFFSET ?""",(cutoff,MAX_NEW_BUFFER)).fetchall()

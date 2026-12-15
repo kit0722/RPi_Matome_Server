@@ -4,7 +4,7 @@ const NEW_SOKU = "https://new-soku.net/new.php";
 const HUB_2CH = "https://2chub.sekaiwatch.jp/";
 const MATOMEANT = "https://matomeant.com/";
 const OWATA = "https://owata-net.com/";
-const MAX_ITEMS = 3800;
+const MAX_ITEMS = 4000;
 const DISPLAY_ITEMS = 100;
 const FETCH_TIMEOUT_MS = 3200;
 const FEED_CONCURRENCY = 4;
@@ -1995,9 +1995,9 @@ function showNewBadge(count=0) {
   newBadge.hidden = false;
   newBadge.dataset.mode = "new";
   newBadge.classList.remove("update-state");
-  const maxed = Number(count) >= 300;
-  newBadge.textContent = maxed ? "新着MAX 300件" : (count > 0 ? `新着あり ${count}件` : "新着あり");
-  newBadge.title = maxed ? "新着300件。待機記事は裏で保持しています" : "新着記事を表示";
+  const maxed = Number(count) >= 500;
+  newBadge.textContent = maxed ? "新着MAX 500件" : (count > 0 ? `新着あり ${count}件` : "新着あり");
+  newBadge.title = maxed ? "新着500件。待機記事は裏で保持しています" : "新着記事を表示";
   window.__matomeForceHeaderBadge?.();
   newBadge.style.setProperty("background", maxed ? "#ef6c00" : "#e53935", "important");
   newBadge.style.setProperty("color", "#fff", "important");
@@ -2061,7 +2061,7 @@ function applyPeerCommittedList(items, cutoff) {
   return true;
 }
 
-// Poll tiny state metadata; download the 500-800 titles only on tap or peer commit.
+// Poll tiny state metadata; download the 500-1000 titles only on tap or peer commit.
 // Bound the entire JSON read, including response-body delivery. iOS may
 // suspend an outstanding fetch across device lock; never hold UI guards forever.
 const liveRequests = new Set();
@@ -2126,7 +2126,7 @@ async function checkForNewOnly(applyIfFound=false, syncPeerState=false) {
         rememberServerBufferCutoff(freshCutoff);
       }
     }
-    const count=Math.min(300,Math.max(0,Number(live?.new_buffer||0)));
+    const count=Math.min(500,Math.max(0,Number(live?.new_buffer||0)));
     pendingFreshItems=null;
     pendingFreshPreparation=live;
     latestNewCount=count;
@@ -2159,7 +2159,7 @@ async function fetchReadyList() {
   const n=result.items.filter(x=>x.ready).length;
   const legacy=result.items.length-n;
   const completedBodyCount=Math.min(500, Number(prep.active_ready||n||0));
-  const newBufferCount=Math.min(300, Number(prep.new_buffer||0));
+  const newBufferCount=Math.min(500, Number(prep.new_buffer||0));
   updatedEl.textContent=`完成 ${completedBodyCount}件 ／ 新着 ${newBufferCount}件${legacy?`＋過去キャッシュ ${legacy}件`:""} ／ 初期準備 ${prep.initial_ready||0}/${prep.initial_total||500}件`;
   if (prep.worker?.state==='error') updatedEl.textContent+=' ／ 準備処理停止: '+prep.worker.error;
   else if (prep.worker?.heartbeat && Date.now()-prep.worker.heartbeat>360000) updatedEl.textContent+=' ／ 準備処理の応答を確認してください';
@@ -2673,7 +2673,7 @@ async function releaseStandbyTick(){
     if(d?.ok!==false){
       delay=Math.max(5000,Math.min(30000,Number(d?.next_interval_seconds||5)*1000));
       if(d?.released && !newBufferCommitInFlight){
-        const count=Math.min(300,Math.max(0,Number(d?.new_buffer||0)));
+        const count=Math.min(500,Math.max(0,Number(d?.new_buffer||0)));
         pendingFreshItems=null;
         pendingFreshPreparation=null;
         if(count>0){latestNewCount=count;showNewBadge(count);}

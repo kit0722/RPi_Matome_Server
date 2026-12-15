@@ -44,37 +44,37 @@ class AtomicFullBufferSwapTests(unittest.TestCase):
                 ORDER BY release_time DESC LIMIT 500""", (cutoff,))]
             return count, base
 
-    def test_config_has_20_in_swap_and_300_visible(self):
+    def test_config_has_20_in_swap_and_500_visible(self):
         self.assertEqual(FULL_BUFFER_SWAP_BATCH, 20)
         self.assertEqual(FULL_BUFFER_SWAP_INTERVAL_SECONDS, 30)
-        self.assertEqual(MAX_NEW_BUFFER, 300)
+        self.assertEqual(MAX_NEW_BUFFER, 500)
 
     def test_20_old_to_base_and_20_standby_to_new_one_transaction(self):
         self.seed("base", 1000, 1500)
-        self.seed("new", 1500, 1800)
+        self.seed("new", 1500, 2000)
         self.seed("standby", 2000, 3000, hidden=True)
         result = self.store.release_waiting()
         new_count, base = self.counts()
         self.assertEqual(result["slid_count"], 20)
         self.assertEqual(result["released_count"], 20)
-        self.assertEqual((new_count, result["new_buffer"]), (300, 300))
+        self.assertEqual((new_count, result["new_buffer"]), (500, 500))
         self.assertIn("https://example.org/new/1500", base)
         self.assertNotIn("https://example.org/base/1000", base)
         self.assertIn("https://example.org/base/1020", base)
         self.assertEqual(self.store.new_buffer_status()["standby_ready"], 980)
 
-    def test_partial_stock_never_reduces_300(self):
-        self.seed("new", 1500, 1800)
+    def test_partial_stock_never_reduces_500(self):
+        self.seed("new", 1500, 2000)
         self.seed("standby", 2000, 2999, hidden=True)
         self.assertEqual(self.store.release_waiting()["slid_count"], 0)
-        self.assertEqual(self.counts()[0], 300)
+        self.assertEqual(self.counts()[0], 500)
         self.seed("standby", 2999, 3000, hidden=True)
         self.assertEqual(self.store.release_waiting()["slid_count"], 20)
-        self.assertEqual(self.counts()[0], 300)
+        self.assertEqual(self.counts()[0], 500)
 
     def test_configured_reserve_must_refill_before_each_swap(self):
         self.store.set_standby_target(1500)
-        self.seed("new", 1500, 1800)
+        self.seed("new", 1500, 2000)
         self.seed("standby", 2000, 3499, hidden=True)
         self.assertFalse(self.store.new_buffer_status()["auto_slide_eligible"])
         self.assertEqual(self.store.release_waiting()["slid_count"], 0)
@@ -86,43 +86,51 @@ class AtomicFullBufferSwapTests(unittest.TestCase):
         self.assertEqual(self.store.release_waiting()["slid_count"], 0)
         self.assertEqual(self.store.new_buffer_status()["standby_ready"], 1480)
         self.assertTrue(self.store.new_buffer_status()["auto_slide_waiting_for_standby"])
-        self.assertEqual(self.counts()[0], 300)
+        self.assertEqual(self.counts()[0], 500)
 
     def test_unfinished_articles_do_not_count_as_swap_stock(self):
-        self.seed("new", 1500, 1800)
+        self.seed("new", 1500, 2000)
         self.seed("standby", 2000, 3000, hidden=True)
         with self.store.connect() as c:
             c.execute("UPDATE articles SET state='retry' WHERE url=?",
                       ("https://example.org/standby/2000",))
         result = self.store.release_waiting()
         self.assertEqual(result["slid_count"], 0)
-        self.assertEqual(self.counts()[0], 300)
+        self.assertEqual(self.counts()[0], 500)
+
+    def test_old_cap_is_not_full_even_with_a_full_reserve(self):
+        self.store.set_standby_target(1500)
+        self.seed("new", 1500, 1800)
+        self.seed("standby", 2000, 3500, hidden=True)
+        self.assertFalse(self.store.new_buffer_status()["auto_slide_eligible"])
+        r=self.store.release_waiting()
+        self.assertEqual((r["new_buffer"],r["slid_count"],r["standby"]), (302,0,1498))
 
     def test_last_slot_fills_first_then_swaps_on_later_tick(self):
-        self.seed("new", 1500, 1799)
+        self.seed("new", 1500, 1999)
         self.seed("standby", 2000, 3000, hidden=True)
         first = self.store.release_waiting()
         self.assertEqual(first["released_count"], 1)
         self.assertEqual(first["slid_count"], 0)
-        self.assertEqual(first["new_buffer"], 300)
+        self.assertEqual(first["new_buffer"], 500)
         # 999 standby bodies remain, so next tick waits.
         second = self.store.release_waiting()
         self.assertEqual(second["slid_count"], 0)
-        self.assertEqual(second["new_buffer"], 300)
+        self.assertEqual(second["new_buffer"], 500)
 
     def test_full_buffer_waits_without_stock_and_manual_ack_still_works(self):
-        self.seed("new", 1500, 1800)
+        self.seed("new", 1500, 2000)
         self.assertEqual(self.store.release_waiting()["slid_count"], 0)
         state = self.store.new_buffer_status()
         self.assertTrue(state["auto_slide_waiting_for_standby"])
         self.assertFalse(state["auto_slide_eligible"])
-        committed = self.store.consume_new_buffer(through=1799)
-        self.assertEqual(committed["consumed_count"], 300)
+        committed = self.store.consume_new_buffer(through=1999)
+        self.assertEqual(committed["consumed_count"], 500)
         self.assertEqual(committed["new_buffer"], 0)
 
     def test_read_history_and_view_lease_survive_20_swap(self):
         self.seed("base", 1000, 1500)
-        self.seed("new", 1500, 1800)
+        self.seed("new", 1500, 2000)
         self.seed("standby", 2000, 3000, hidden=True)
         viewed = "https://example.org/base/1000"
         with self.store.connect() as c:
