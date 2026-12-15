@@ -486,11 +486,14 @@ class ReadyStore:
             n=DEFAULT_STANDBY
         return min(STANDBY_CHOICES,key=lambda x:abs(x-n))
 
+    def _standby_target(self, c):
+        row=c.execute("SELECT value FROM status WHERE key='standby_target'").fetchone()
+        try:return self._clamp_standby_target(json.loads(row['value'])) if row else DEFAULT_STANDBY
+        except (ValueError, TypeError):return DEFAULT_STANDBY
+
     def standby_target(self):
         with self.connect() as c:
-            row=c.execute("SELECT value FROM status WHERE key='standby_target'").fetchone()
-            try:return self._clamp_standby_target(json.loads(row['value'])) if row else DEFAULT_STANDBY
-            except Exception:return DEFAULT_STANDBY
+            return self._standby_target(c)
 
     def set_standby_target(self, value):
         n=self._clamp_standby_target(value)
@@ -1279,6 +1282,14 @@ class ReadyStore:
         if boundary<=cutoff or float(oldest[batch]['release_time'])<=boundary:
             # Never advance a timestamp cutoff across a tied batch boundary.
             return 0
+        # The batch size is not the trigger. Check the configured reserve
+        # and only immediately publishable rows in this same transaction.
+        target = self._standby_target(c)
+        stock = c.execute("""SELECT COUNT(*) FROM articles
+          WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
+            AND release_time<=0 AND state='ready'""", (VIEW_SCHEMA_MIN,)).fetchone()[0]
+        if stock < target:
+            return 0
         standby = c.execute("""SELECT url FROM articles
           WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
             AND release_time<=0 AND state='ready'
@@ -1358,8 +1369,8 @@ class ReadyStore:
             'standby_ready':standby,
             'standby_target':target,
             'standby_full':standby>=target,
-            'auto_slide_eligible':count>=MAX_NEW_BUFFER and standby>=FULL_BUFFER_SWAP_BATCH,
-            'auto_slide_waiting_for_standby':count>=MAX_NEW_BUFFER and standby<FULL_BUFFER_SWAP_BATCH,
+            'auto_slide_eligible':count==MAX_NEW_BUFFER and standby>=target,
+            'auto_slide_waiting_for_standby':count==MAX_NEW_BUFFER and standby<target,
             'full_buffer_swap_batch':FULL_BUFFER_SWAP_BATCH,
         }
 

@@ -52,7 +52,7 @@ class AtomicFullBufferSwapTests(unittest.TestCase):
     def test_20_old_to_base_and_20_standby_to_new_one_transaction(self):
         self.seed("base", 1000, 1500)
         self.seed("new", 1500, 1800)
-        self.seed("standby", 2000, 2020, hidden=True)
+        self.seed("standby", 2000, 3000, hidden=True)
         result = self.store.release_waiting()
         new_count, base = self.counts()
         self.assertEqual(result["slid_count"], 20)
@@ -61,27 +61,36 @@ class AtomicFullBufferSwapTests(unittest.TestCase):
         self.assertIn("https://example.org/new/1500", base)
         self.assertNotIn("https://example.org/base/1000", base)
         self.assertIn("https://example.org/base/1020", base)
-        self.assertEqual(self.store.new_buffer_status()["standby_ready"], 0)
+        self.assertEqual(self.store.new_buffer_status()["standby_ready"], 980)
 
     def test_partial_stock_never_reduces_300(self):
         self.seed("new", 1500, 1800)
-        self.seed("standby", 2000, 2019, hidden=True)
+        self.seed("standby", 2000, 2999, hidden=True)
         self.assertEqual(self.store.release_waiting()["slid_count"], 0)
         self.assertEqual(self.counts()[0], 300)
-        self.seed("standby", 2019, 2020, hidden=True)
+        self.seed("standby", 2999, 3000, hidden=True)
         self.assertEqual(self.store.release_waiting()["slid_count"], 20)
         self.assertEqual(self.counts()[0], 300)
 
-    def test_configured_standby_target_does_not_delay_ready_swap(self):
-        self.store.set_standby_target(3000)
+    def test_configured_reserve_must_refill_before_each_swap(self):
+        self.store.set_standby_target(1500)
         self.seed("new", 1500, 1800)
-        self.seed("standby", 2000, 2020, hidden=True)
+        self.seed("standby", 2000, 3499, hidden=True)
+        self.assertFalse(self.store.new_buffer_status()["auto_slide_eligible"])
+        self.assertEqual(self.store.release_waiting()["slid_count"], 0)
+        self.seed("standby", 3499, 3500, hidden=True)
+        self.assertTrue(self.store.new_buffer_status()["auto_slide_eligible"])
         self.assertEqual(self.store.release_waiting()["slid_count"], 20)
+        with self.store.connect() as c:
+            c.execute("UPDATE status SET value='0' WHERE key='auto_slide_last_ms'")
+        self.assertEqual(self.store.release_waiting()["slid_count"], 0)
+        self.assertEqual(self.store.new_buffer_status()["standby_ready"], 1480)
+        self.assertTrue(self.store.new_buffer_status()["auto_slide_waiting_for_standby"])
         self.assertEqual(self.counts()[0], 300)
 
     def test_unfinished_articles_do_not_count_as_swap_stock(self):
         self.seed("new", 1500, 1800)
-        self.seed("standby", 2000, 2020, hidden=True)
+        self.seed("standby", 2000, 3000, hidden=True)
         with self.store.connect() as c:
             c.execute("UPDATE articles SET state='retry' WHERE url=?",
                       ("https://example.org/standby/2000",))
@@ -91,12 +100,12 @@ class AtomicFullBufferSwapTests(unittest.TestCase):
 
     def test_last_slot_fills_first_then_swaps_on_later_tick(self):
         self.seed("new", 1500, 1799)
-        self.seed("standby", 2000, 2020, hidden=True)
+        self.seed("standby", 2000, 3000, hidden=True)
         first = self.store.release_waiting()
         self.assertEqual(first["released_count"], 1)
         self.assertEqual(first["slid_count"], 0)
         self.assertEqual(first["new_buffer"], 300)
-        # Nineteen standby bodies remain, so next tick waits.
+        # 999 standby bodies remain, so next tick waits.
         second = self.store.release_waiting()
         self.assertEqual(second["slid_count"], 0)
         self.assertEqual(second["new_buffer"], 300)
@@ -114,7 +123,7 @@ class AtomicFullBufferSwapTests(unittest.TestCase):
     def test_read_history_and_view_lease_survive_20_swap(self):
         self.seed("base", 1000, 1500)
         self.seed("new", 1500, 1800)
-        self.seed("standby", 2000, 2020, hidden=True)
+        self.seed("standby", 2000, 3000, hidden=True)
         viewed = "https://example.org/base/1000"
         with self.store.connect() as c:
             c.execute("INSERT INTO shared_reads(url,read_at) VALUES (?,?)", (viewed, time.time()))
