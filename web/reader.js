@@ -6292,6 +6292,11 @@ function minimalReplyBlock(marker, boundary) {
   return block;
 }
 function firstReplySlice(scope, allowIsolatedStandalone=false) {
+  // Ryusoku often skips reply 2. The numbered wrapper contains exactly one post.
+  if(typeof requestedUrl==='string' && mediaHost(requestedUrl)==='ryusoku.com'){
+    const first=scope?.querySelector?.('div[data-num="1"][data-id]');
+    if(first)return {first,next:null,standalone:true,markers:[first]};
+  }
   const set=firstReplyMarkerSet(scope,!allowIsolatedStandalone);
   const first=set.first;if(!first)return null;
   const i=set.markers.indexOf(first);
