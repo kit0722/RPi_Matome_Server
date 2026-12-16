@@ -364,7 +364,9 @@ class PreparationHandler(server.Handler):
                 length=int(self.headers.get('Content-Length') or 0)
                 if length<=0 or length>MAX_MEDIA*2:raise ValueError('invalid asset request size')
                 data=json.loads(self.rfile.read(length))
+                started=time.monotonic()
                 result=cache_media(str(data.get('url') or ''),str(data.get('kind') or 'image'),str(data.get('article') or ''))
+                _selenium_log('STOCK_TIMING',stage='asset',elapsed=round(time.monotonic()-started,3))
                 return self._json(result)
             except Exception as e:
                 return self._json({'error':str(e)},422)
@@ -570,6 +572,17 @@ def _selenium_pressure():
     return (not reasons),reasons,metrics
 
 
+def _operation_headroom(article):
+    ok,reasons,metrics=_selenium_pressure()
+    # A driver launch may briefly write swap. Do no work until a fresh
+    # sample clears every existing limit. Other pressure retires immediately.
+    if not ok and reasons==['active-swapout']:
+        _selenium_log('SELENIUM_SETTLE',article=article,**metrics)
+        time.sleep(1.1)
+        return _selenium_pressure()
+    return ok,reasons,metrics
+
+
 def wait_for_selenium_headroom(article='', max_wait=None):
     if max_wait is None:max_wait=float(server.CFG.get('selenium_load_wait_seconds',45) or 45)
     deadline=time.monotonic()+max(0.0,float(max_wait));last_log=0.0
@@ -657,7 +670,7 @@ class Browser:
         _kill_owned_session_processes(self.driver_pid or int(getattr(getattr(self.service,'process',None),'pid',0) or 0),self.user_data_dir,self.session_id,'hard-timeout:'+operation)
 
     def _operation(self, article, operation, fn, hard_timeout):
-        ok,reasons,metrics=_selenium_pressure()
+        ok,reasons,metrics=_operation_headroom(article)
         if not ok:
             _selenium_log('SELENIUM_WAIT',article=article,operation=operation,reason='+'.join(reasons),**metrics)
             # Do not hold an idle Chromium while the Pi is already under pressure.
@@ -929,9 +942,11 @@ def _prepare_claimed_job(browser, job):
     except Exception as e:
         raise PreparationStageError('記事抽出・メディア準備',e) from e
     try:
+        started=time.monotonic()
         STORE.publish(job['link'],snapshot)
     except Exception as e:
         raise PreparationStageError('完成キャッシュ保存・検証',e) from e
+    _selenium_log('STOCK_TIMING',stage='publish',elapsed=round(time.monotonic()-started,3))
     for warning in (snapshot.get('warnings') or []):
         payload={'url':str(job.get('link') or ''),'source':str(job.get('source') or ''),'article_completed':True}
         if isinstance(warning,dict): payload.update(warning)
@@ -995,27 +1010,35 @@ def run():
         while True:
             STORE.set_status('worker',{'state':'running','renderer_ready':True,'renderer_mode':'on-demand-single','heartbeat':int(time.time()*1000),'article_concurrency':1,'network_concurrency':max(1,min(2,int(server.CFG.get('upstream_workers',2) or 2))),'selenium_active':SELENIUM_ACTIVE_COUNT})
             try:
+                fetching=False
                 if time.time()>=next_discovery:
                     if browser is None:browser=Browser(origin)
                     STORE.set_status('worker',{'state':'running','renderer_ready':True,'renderer_mode':'on-demand-single','heartbeat':int(time.time()*1000),'article_concurrency':1,'network_concurrency':max(1,min(2,int(server.CFG.get('upstream_workers',2) or 2))),'selenium_active':SELENIUM_ACTIVE_COUNT})
                     STORE.set_status('activity','新着候補を収集中（未完成記事は非公開）')
+                    fetching=True
                     discovery=browser.discover()
+                    db_started=time.monotonic()
                     items=list((discovery or {}).get('items') or [])
                     if not items:raise RuntimeError('取得元から記事候補を取得できませんでした')
+                    fetching=False
                     core_ok=int((discovery or {}).get('coreOk') or 0);core_total=int((discovery or {}).get('coreTotal') or 0)
                     feed_ok=int((discovery or {}).get('feedOk') or 0);feed_total=int((discovery or {}).get('feedTotal') or 0)
                     authoritative=bool(core_total and feed_total and core_ok==core_total and feed_ok==feed_total)
                     STORE.discover(items,authoritative=authoritative)
                     STORE.set_status('discovery_health',{'authoritative':authoritative,'core_ok':core_ok,'core_total':core_total,'feed_ok':feed_ok,'feed_total':feed_total})
                     STORE.filter_unpublished_sources(allowed_sources)
+                    _selenium_log('STOCK_TIMING',stage='discovery-db',elapsed=round(time.monotonic()-db_started,3))
                     next_discovery=time.time()+max(60,int(server.CFG.get('prepare_discovery_seconds',60)))
                 if time.time()>=next_audit:
-                    STORE.audit();maintain_completed();next_audit=time.time()+60
+                    started=time.monotonic()
+                    STORE.audit()
+                    audited=time.monotonic()
+                    maintain_completed()
+                    _selenium_log('STOCK_TIMING',stage='audit',elapsed=round(audited-started,3),gc=round(time.monotonic()-audited,3))
+                    next_audit=time.time()+60
                 # v0.1.153 stability policy: article DOM rendering is always one Selenium
                 # session at a time. HTTP/media requests remain independent and can use two
                 # upstream slots, but backlog never creates another Chromedriver/Chromium.
-                qstats=STORE.queue_stats()
-                backlog=qstats['pending'] + qstats['retry_due']
                 job=STORE.next_job()
                 if job is None:
                     STORE.set_status('activity','完成済み記事を公開中・次の候補取得待ち')
@@ -1056,9 +1079,18 @@ def run():
                     try:browser.close()
                     except Exception:pass
                     browser=None
-                time.sleep(15)
-                # Discovery failures do not permanently prevent retries of existing candidates.
-                next_discovery=time.time()+60
+                # A local capacity deferral before discovery made no network
+                # request. Recheck after cooldown, without the extra feed interval.
+                # A real fetch error keeps its backoff but does not stall ready jobs.
+                if isinstance(e,SeleniumDeferred):
+                    time.sleep(15)
+                    next_discovery=time.time()+5  # allow a queued article first
+                elif fetching:
+                    next_discovery=time.time()+75
+                    time.sleep(1)
+                else:
+                    time.sleep(15)
+                    next_discovery=time.time()+60
     finally:
         if browser is not None:browser.close()
         httpd.shutdown()

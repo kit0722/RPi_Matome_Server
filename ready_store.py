@@ -147,6 +147,12 @@ RETRY_MAX_SECONDS = 300
 ASSET_RE = re.compile(r"^/prepared/assets/([a-f0-9]{64}\.[a-z0-9]{1,8})$")
 
 
+def _nonempty_file(path):
+    import stat
+    info=path.stat()
+    return stat.S_ISREG(info.st_mode) and info.st_size>0
+
+
 class ReadyStore:
     def __init__(self, cache):
         self.root = Path(cache) / 'prepared'
@@ -578,6 +584,8 @@ class ReadyStore:
                     state=CASE WHEN articles.state='evicted' AND articles.error IN ('最新300件の対象外','最新500件の対象外','最新待機枠の対象外') THEN 'pending' ELSE articles.state END,
                     retry_at=CASE WHEN articles.state='evicted' AND articles.error IN ('最新300件の対象外','最新500件の対象外','最新待機枠の対象外') THEN 0 ELSE articles.retry_at END,
                     error=CASE WHEN articles.state='evicted' AND articles.error IN ('最新300件の対象外','最新500件の対象外','最新待機枠の対象外') THEN NULL ELSE articles.error END
+                  WHERE articles.item IS NOT excluded.item OR articles.source_time IS NOT excluded.source_time
+                     OR (articles.state='evicted' AND articles.error IN ('最新300件の対象外','最新500件の対象外','最新待機枠の対象外'))
                 ''', (url, json.dumps(item, ensure_ascii=False), ts))
             now_ms=time.time()*1000.0
             c.execute('DELETE FROM topic_history WHERE source_time<?',(now_ms-TOPIC_OBSERVE_WINDOW_MS,))
@@ -2129,7 +2137,7 @@ class ReadyStore:
                 assets=json.loads(row['assets'] or '[]')
                 if not isinstance(assets,list):raise ValueError('assets is not a list')
                 paths=[self.bodies / row['body_file']]+[self.asset_path(a) for a in assets]
-                broken=any(not p.is_file() or not p.stat().st_size for p in paths)
+                broken=any(not _nonempty_file(p) for p in paths)
             except (OSError,ValueError,TypeError,json.JSONDecodeError):
                 broken=True
             if broken:
