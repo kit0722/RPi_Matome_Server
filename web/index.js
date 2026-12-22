@@ -761,7 +761,9 @@ function htmlImage(raw, base) {
 }
 
 function parseFeed(xml, cfg, finalUrl) {
-  const doc = new DOMParser().parseFromString(xml, "text/xml");
+  // Some RDF feeds prepend a line break before the XML declaration.
+  // Keep strict XML parsing and reject non-whitespace prefixes.
+  const doc = new DOMParser().parseFromString(xml.trimStart(), "text/xml");
   if (doc.querySelector("parsererror")) return [];
   const nodes = [...doc.querySelectorAll("item, entry")];
   const items = [];
