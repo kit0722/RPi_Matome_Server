@@ -138,7 +138,7 @@ def standby_release_pump(stop_event):
 
 LEGACY_CLEANUP_LOCK = threading.RLock()
 LEGACY_CLEANUP_STATE = {"running":False,"last_run":0.0,"result":{"removed":0,"freed_bytes":0}}
-UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.299"
+UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.300"
 IMAGE_EXT_RE = re.compile(r"\.(?:jpe?g|png|gif|webp|avif|bmp)(?:$|[?#])", re.I)
 FEED_HINT_RE = re.compile(r"(?:\.rdf(?:$|[?#])|/feed/?(?:$|[?#])|[?&](?:xml|feed)(?:=|&|$)|new-soku\.net/new\.php|2chub\.sekaiwatch\.jp|matomeant\.com|owata-net\.com|ikioi\.jp)", re.I)
 
@@ -759,7 +759,7 @@ def resolve_instagram_post(raw_url):
     return {'ok':False,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'error':last_error}
 
 class Handler(SimpleHTTPRequestHandler):
-    server_version = "RPiMatome/0.1.299"
+    server_version = "RPiMatome/0.1.300"
     protocol_version = "HTTP/1.1"
     def translate_path(self, path):
         # Static files are always under web/.
@@ -825,6 +825,9 @@ class Handler(SimpleHTTPRequestHandler):
             cache_info=READY.app_cache_info(url) if article else None
             if not article or not cache_info:
                 return self._json({"ok":False,"error":"completed article unavailable"},404)
+            if article.get('revision') and article['revision'] != cache_info.get('revision'):
+                MAINTENANCE.submit(READY.reconcile_revision,url,cache_info.get('revision'))
+                return self._json({"ok":False,"error":"revision changed"},409)
             if requested_rev and requested_rev != cache_info.get('revision'):
                 return self._json({"ok":False,"error":"revision changed","revision":cache_info.get('revision')},409)
             for asset in cache_info.get('assets') or []:
@@ -880,6 +883,8 @@ class Handler(SimpleHTTPRequestHandler):
             rev=(urllib.parse.parse_qs(u.query).get("rev") or [""])[0]
             # A stale revision URL must never be cached as immutable content for that revision.
             stale_rev=bool(article and rev and rev!=str(article.get("revision") or ""))
+            if stale_rev and article.get('revision'):
+                MAINTENANCE.submit(READY.reconcile_revision,url,rev)
             cc=("no-store" if stale_rev else "private, max-age=86400, immutable" if article and rev else "private, max-age=120" if article else "no-store")
             return self._json({"ok":bool(article),"article":article,"mobile_image":mobile_image,**({"recovery":recovery} if recovery and not article else {})},200 if article else 409,cc)
         if u.path == "/api/ready-lease":
@@ -940,7 +945,7 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception: return self._json({"ok":False,"error":"bad name"},400)
             if data is None: return self._json({"ok":False,"error":"not found"},404)
             return self._json({"ok":True,"data":data})
-        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.299","build":299,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH,"new_max":MAX_NEW_BUFFER})
+        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.300","build":300,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH,"new_max":MAX_NEW_BUFFER})
         return super().do_GET()
     def do_HEAD(self):
         u=urllib.parse.urlparse(self.path)
@@ -1234,7 +1239,7 @@ class Handler(SimpleHTTPRequestHandler):
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("--host",default="0.0.0.0"); ap.add_argument("--port",type=int,default=int(CFG["port"])); args=ap.parse_args()
     httpd=ThreadingHTTPServer((args.host,args.port),Handler)
-    print(f"RPi Matome Server v0.1.299  http://{args.host}:{args.port}/")
+    print(f"RPi Matome Server v0.1.300  http://{args.host}:{args.port}/")
     print(f"cache: text {CFG['text_retention_days']}d / image {CFG['image_retention_days']}d / max {CFG['max_cache_gb']}GB")
     stop_release=threading.Event()
     release_thread=threading.Thread(target=standby_release_pump, args=(stop_release,),

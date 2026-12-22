@@ -1115,6 +1115,45 @@ class ReadyStore:
         with self.connect() as c:
             c.execute('DELETE FROM asset_sources WHERE url=?',(source,))
 
+    @staticmethod
+    def _snapshot_revision(snapshot, assets):
+        revision_seed = json.dumps({
+            'title': snapshot.get('title') or '',
+            'html': snapshot.get('html') or '',
+            'assets': sorted(assets),
+            'videos': snapshot.get('videos') or [],
+            'site_feedback': snapshot.get('site_feedback') or []
+        }, ensure_ascii=False, sort_keys=True, separators=(',',':')).encode('utf-8')
+        return hashlib.sha256(revision_seed).hexdigest()[:20]
+
+    def reconcile_revision(self, url, expected):
+        """Repair a stale DB index only for the exact, verified durable body."""
+        with self.connect() as c:
+            c.execute('PRAGMA busy_timeout=350')
+            c.execute('BEGIN IMMEDIATE')
+            row=c.execute("SELECT * FROM articles WHERE url=? AND state='ready' AND revision=?",
+                          (url,expected)).fetchone()
+            name=hashlib.sha256(url.encode()).hexdigest()+'.json'
+            if not row or row['body_file']!=name:
+                return False
+            path=self.bodies / name
+            try:
+                stamp=path.stat()
+                body=json.loads(path.read_text(encoding='utf-8'))
+                assets=set(body.get('assets') or [])
+                if (body.get('url')!=url or body.get('title')!=row['title'] or
+                    body.get('schema')!=SCHEMA or not body.get('complete') or not body.get('html') or
+                    body.get('thumb') not in assets or body.get('revision')==expected or
+                    self._snapshot_revision(body,assets)!=body.get('revision') or
+                    any(not ASSET_RE.fullmatch(a) or self.asset_path(a).stat().st_size<=0 for a in assets) or
+                    stamp!=path.stat()):
+                    return False
+            except (OSError,ValueError,TypeError,AttributeError):
+                return False
+            c.execute("UPDATE articles SET revision=?,assets=?,thumb=? WHERE url=? AND revision=?",
+                      (body['revision'],json.dumps(sorted(assets)),body['thumb'],url,expected))
+            return True
+
     def publish(self, url, snapshot):
         if snapshot.get('schema') != SCHEMA or not snapshot.get('complete'):
             raise ValueError('incomplete snapshot')
@@ -1143,6 +1182,7 @@ class ReadyStore:
                 raise ValueError('missing asset: '+asset)
         now = time.time()*1000
         with self.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
             previous = c.execute('SELECT * FROM articles WHERE url=?', (url,)).fetchone()
             if not previous:
                 raise ValueError('unknown candidate')
@@ -1178,14 +1218,7 @@ class ReadyStore:
                 # five-second release pump (up to two prepared articles per tick).
                 # Previously completed articles retain their release_time above.
                 release_time=0.0
-            revision_seed = json.dumps({
-                'title': snapshot.get('title') or '',
-                'html': snapshot.get('html') or '',
-                'assets': sorted(assets),
-                'videos': snapshot.get('videos') or [],
-                'site_feedback': snapshot.get('site_feedback') or []
-            }, ensure_ascii=False, sort_keys=True, separators=(',',':')).encode('utf-8')
-            revision = hashlib.sha256(revision_seed).hexdigest()[:20]
+            revision = self._snapshot_revision(snapshot, assets)
             snapshot = dict(snapshot, source_time=previous['source_time'], ready_time=publish_time, url=url, revision=revision)
             name = hashlib.sha256(url.encode()).hexdigest()+'.json'
             self.atomic(self.bodies / name, json.dumps(snapshot, ensure_ascii=False, separators=(',',':')).encode())
@@ -1268,13 +1301,21 @@ class ReadyStore:
         except Exception:return None
 
 
-    def _slide_full_new_buffer(self, c):
-        """Atomically replace 20 oldest new rows with 20 completed standby rows.
+    def _rotation_rows(self, c, latest, stock):
+        """Use newly completed articles below target, never drain old reserves."""
+        marker = c.execute("SELECT value FROM status WHERE key='rotation_since_ms'").fetchone()
+        # b299 migration: release times are seconds, completion times milliseconds.
+        since = float(marker['value']) if marker else latest * 1000
+        full = stock >= self._standby_target(c)
+        rows = c.execute("""SELECT url FROM articles
+          WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
+            AND release_time<=0 AND state='ready' AND (? OR ready_time>?)
+          ORDER BY source_time DESC,ready_time DESC,url LIMIT ?""",
+          (VIEW_SCHEMA_MIN,full,since,FULL_BUFFER_SWAP_BATCH)).fetchall()
+        return rows, since
 
-        There is never a published 480-row intermediate state. Only the active
-        release pump calls this, at most once per 30s; insufficient ready stock
-        leaves the original 500 untouched.
-        """
+    def _slide_full_new_buffer(self, c):
+        """Advance the cutoff and publish exactly as many rows in one transaction."""
         cutoff = self._buffer_cutoff(c)
         if cutoff is None:
             return 0
@@ -1285,25 +1326,17 @@ class ReadyStore:
           (VIEW_SCHEMA_MIN,cutoff,MAX_NEW_BUFFER+1)).fetchall()
         if len(oldest) != MAX_NEW_BUFFER:
             return 0
-        batch = FULL_BUFFER_SWAP_BATCH
-        boundary = float(oldest[batch-1]['release_time'])
-        if boundary<=cutoff or float(oldest[batch]['release_time'])<=boundary:
-            # Never advance a timestamp cutoff across a tied batch boundary.
-            return 0
-        # The batch size is not the trigger. Check the configured reserve
-        # and only immediately publishable rows in this same transaction.
-        target = self._standby_target(c)
         stock = c.execute("""SELECT COUNT(*) FROM articles
           WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
             AND release_time<=0 AND state='ready'""", (VIEW_SCHEMA_MIN,)).fetchone()[0]
-        if stock < target:
+        newest = float(oldest[-1]['release_time'])
+        standby, since = self._rotation_rows(c, newest, stock)
+        batch = len(standby)
+        if not batch:
             return 0
-        standby = c.execute("""SELECT url FROM articles
-          WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
-            AND release_time<=0 AND state='ready'
-          ORDER BY source_time DESC,ready_time DESC,url LIMIT ?""",
-          (VIEW_SCHEMA_MIN,batch)).fetchall()
-        if len(standby)<batch:
+        boundary = float(oldest[batch-1]['release_time'])
+        if boundary<=cutoff or float(oldest[batch]['release_time'])<=boundary:
+            # Never advance a timestamp cutoff across a tied batch boundary.
             return 0
         now_ms=int(time.time()*1000)
         recent=c.execute("SELECT value FROM status WHERE key='auto_slide_last_ms'").fetchone()
@@ -1315,7 +1348,11 @@ class ReadyStore:
             return 0
         # All updates use the release_waiting BEGIN IMMEDIATE transaction.
         # Other readers see the old or new 500, not the intermediate 480.
-        newest = float(oldest[-1]['release_time'])
+        # Fix the migration boundary once. release_time excludes consumed
+        # rows, so overflow, simultaneous completions and retries cannot be
+        # lost by advancing a wall-clock watermark between transactions.
+        c.execute("INSERT OR IGNORE INTO status(key,value) VALUES ('rotation_since_ms',?)",
+                  (json.dumps(since),))
         released_at=max(time.time(),newest+0.001)
         c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',
                   ('new_buffer_cutoff',json.dumps(boundary)))
@@ -1368,7 +1405,8 @@ class ReadyStore:
             target_row=c.execute("SELECT value FROM status WHERE key='standby_target'").fetchone()
             try:target=self._clamp_standby_target(json.loads(target_row['value'])) if target_row else DEFAULT_STANDBY
             except (ValueError,TypeError):target=DEFAULT_STANDBY
-        standby=int(ready['n'] or 0)
+            standby=int(ready['n'] or 0)
+            eligible = count == MAX_NEW_BUFFER and bool(self._rotation_rows(c, latest, standby)[0])
         return {
             'ok':True,
             'new_buffer':min(MAX_NEW_BUFFER,count),
@@ -1378,8 +1416,8 @@ class ReadyStore:
             'standby_ready':standby,
             'standby_target':target,
             'standby_full':standby>=target,
-            'auto_slide_eligible':count==MAX_NEW_BUFFER and standby>=target,
-            'auto_slide_waiting_for_standby':count==MAX_NEW_BUFFER and standby<target,
+            'auto_slide_eligible':eligible,
+            'auto_slide_waiting_for_standby':count==MAX_NEW_BUFFER and not eligible,
             'full_buffer_swap_batch':FULL_BUFFER_SWAP_BATCH,
         }
 
@@ -1528,7 +1566,7 @@ class ReadyStore:
                 continue
             revision=(row['revision'] or str(int(float(row['ready_time'] or 0))))
             public_time=(float(row['release_time'])*1000.0 if row['release_time'] else float(row['ready_time'] or 0))
-            item.update(source_time=row['source_time'],ready_time=public_time,timestamp=public_time,
+            item.update(source_time=row['source_time'],completed_at_ms=row['ready_time'],ready_time=public_time,timestamp=public_time,
                         thumb=row['thumb'],ready=True,title=row['title'],revision=revision)
             items.append(item)
         return items
