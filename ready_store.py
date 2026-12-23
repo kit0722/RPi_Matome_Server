@@ -1303,8 +1303,9 @@ class ReadyStore:
 
     def _rotation_rows(self, c, latest, stock):
         """Use newly completed articles below target, never drain old reserves."""
-        marker = c.execute("SELECT value FROM status WHERE key='rotation_since_ms'").fetchone()
-        # b299 migration: release times are seconds, completion times milliseconds.
+        marker = c.execute("SELECT value FROM status WHERE key='rotation_reserve_ms'").fetchone()
+        # On upgrade, discard the stale b300/301 migration boundary.
+        # Releases are in seconds, completion times in milliseconds.
         since = float(marker['value']) if marker else latest * 1000
         full = stock >= self._standby_target(c)
         rows = c.execute("""SELECT url FROM articles
@@ -1348,10 +1349,14 @@ class ReadyStore:
             return 0
         # All updates use the release_waiting BEGIN IMMEDIATE transaction.
         # Other readers see the old or new 500, not the intermediate 480.
-        # Fix the migration boundary once. release_time excludes consumed
-        # rows, so overflow, simultaneous completions and retries cannot be
-        # lost by advancing a wall-clock watermark between transactions.
-        c.execute("INSERT OR IGNORE INTO status(key,value) VALUES ('rotation_since_ms',?)",
+        # A full refill becomes reserve after one batch. Use only completions
+        # visible in this transaction. Below target keep the boundary fixed
+        # so a burst of more than one batch survives the next tick.
+        if stock >= self._standby_target(c):
+            since = c.execute("""SELECT MAX(ready_time) FROM articles
+              WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
+                AND release_time<=0 AND state='ready'""", (VIEW_SCHEMA_MIN,)).fetchone()[0]
+        c.execute("INSERT OR REPLACE INTO status(key,value) VALUES ('rotation_reserve_ms',?)",
                   (json.dumps(since),))
         released_at=max(time.time(),newest+0.001)
         c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',

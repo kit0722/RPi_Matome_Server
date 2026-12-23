@@ -120,3 +120,29 @@ assert s.READY.set_standby_target(n)==n
             subprocess.run([sys.executable,'-B','-c',program,str(before),str(after)],
                            cwd=root,env=dict(os.environ,MATOME_CACHE_DIR=str(root/'cache')),
                            check=True,timeout=15)
+
+    def test_full_refill_is_not_repeatedly_drained(self):
+        self.prepare(40, 1960)
+        for cycle in range(2):
+            self.assertEqual(self.tick(), 20)
+            self.assertEqual(self.tick(), 0)
+            self.assertFalse(self.store.new_buffer_status()['auto_slide_eligible'])
+            self.assertEqual(self.store.new_buffer_status()['standby_ready'], 1980)
+            self.seed('late'+str(cycle), 6000, 6001, hidden=True)
+            with self.store.connect() as c:
+                c.execute("UPDATE articles SET ready_time=? WHERE url LIKE ?",
+                          (2000002 + cycle*2, '%/late'+str(cycle)+'/%'))
+            self.assertEqual(self.tick(), 1)
+            self.assertEqual(self.tick(), 0)
+            if cycle == 0:
+                self.seed('refill', 7000, 7020, hidden=True)
+                with self.store.connect() as c:
+                    c.execute("UPDATE articles SET ready_time=2000003 WHERE url LIKE '%/refill/%'")
+
+    def test_upgrade_ignores_stale_b301_boundary(self):
+        self.prepare(1, 1255)
+        with self.store.connect() as c:
+            c.execute("INSERT INTO status VALUES ('rotation_since_ms','1000')")
+        self.assertEqual(self.tick(), 1)
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.store.new_buffer_status()['standby_ready'], 1255)
