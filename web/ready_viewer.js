@@ -1830,8 +1830,8 @@ function stripItsokuLeadMetaDisplay(root){
 function stripDisplayChrome(root){
   const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
   const mediaSel='img,video,audio,iframe,.youtube-inline-card,.prepared-video,.x-static-card,.instagram-static-card,[data-instagram-post-url]';
-  const protectedContentSel='[data-gossip-reply-unit],.site-feedback-section,.site-feedback-card';
-  const affiliate=/(?:amazon\.|amzn\.|rakuten\.|dmm\.|a8\.net|valuecommerce|moshimo|linksynergy|accesstrade|rentracks|doubleclick|googlesyndication|adservice|microad|i-mobile|admatrix|adtdp|nend\.|criteo|trafficgate|affiliate)/i;
+  const protectedContentSel=articleParts.protectedSelector;
+  const {affiliate}=articleParts;
   const early=[...root.querySelectorAll('nav,div,p,ul,ol,li,span')].slice(0,120);
   for (const el of early) {
     if (!el.isConnected) continue;
@@ -1843,15 +1843,11 @@ function stripDisplayChrome(root){
     const as=el.querySelectorAll(':scope > a[href],:scope > span > a[href]');
     if (as.length>=2 && /(?:>|›|»|＞)/.test(t) && !el.querySelector(mediaSel)) { el.remove(); continue; }
     if (/^(?:スポンサーリンク|スポンサードリンク|広告|PR)$/i.test(t)) {
-      let n=el.nextElementSibling, steps=0; el.remove();
-      while(n && steps++<6){ const next=n.nextElementSibling; const nt=clean(n.textContent); if (/^\d+\s*[:：]|名無し|ID[:：]/.test(nt)||nt.length>140) break; if(n.querySelector('img,a[href],iframe')||!nt)n.remove(); n=next; }
+      articleParts.removeLabel(root,el);
     }
   }
-  for (const a of [...root.querySelectorAll('a[href]')]) {
-    if(a.closest?.(protectedContentSel))continue;
-    if (!affiliate.test(a.href||'')) continue;
-    const wrap=a.closest('p,div,li')||a; const t=clean(wrap.textContent);
-    if (wrap.querySelectorAll('a[href]').length<=2 && t.length<140) wrap.remove(); else a.remove();
+  for(const a of [...root.querySelectorAll('a[href]')]){
+    if(affiliate.test(a.href||''))articleParts.remove(root,a);
   }
   // Remove standalone promotional image cards that survive without a plain sponsor label.
   for (const img of [...root.querySelectorAll('img')]) {
@@ -1862,8 +1858,7 @@ function stripDisplayChrome(root){
     const href=a?.href||''; const src=img.currentSrc||img.src||'';
     const promo=affiliate.test(href)||affiliate.test(src)||/(?:スポンサー|広告|Amazon|楽天|商品を購入|セール|ad[-_ ]?banner|affiliate|promo)/i.test(meta)||/(?:^|[\s【[(（])PR(?:$|[\s】\])）:：])/i.test(meta);
     if (!promo) continue;
-    if (wrap.querySelectorAll('img').length<=2 && clean(wrap.textContent).length<180) wrap.remove();
-    else img.remove();
+    articleParts.remove(root,img);
   }
   for (const box of [...root.querySelectorAll('ul,ol')]) if (!box.matches?.(protectedContentSel)&&!box.closest?.(protectedContentSel)&&!box.querySelector?.(protectedContentSel)&&!clean(box.textContent) && !box.querySelector(mediaSel)) box.remove();
 }

@@ -5689,9 +5689,9 @@ function removeMidArticleLinkModules(container, baseUrl="") {
 
 function removeStandalonePromoImages(container, baseUrl="") {
   if (!container) return;
-  const promoRe=/(?:amazon|amzn|rakuten|楽天|アマゾン|affiliate|affili|ad[-_./]|advert|banner|promo|sponsor|スポンサー|広告|a8\.net|valuecommerce|moshimo|trafficgate|criteo|doubleclick|googlesyndication|i-mobile|nend)/i;
+  const promoRe=/(?:amazon|amzn|rakuten|楽天|アマゾン|affiliate|affili|(?:^|[^a-z0-9])ad[-_./]|advert|banner|promo|sponsor|スポンサー|広告|a8\.net|valuecommerce|moshimo|trafficgate|criteo|doubleclick|googlesyndication|i-mobile|nend)/i;
   for (const img of [...container.querySelectorAll('img')]) {
-    if (!img.isConnected) continue;
+    if (!container.contains(img)) continue;
     if (img.dataset.requiredMedia==='1' || img.closest('[data-required-reply="1"]')) continue;
     const a=img.closest('a[href]');
     const wrap=img.closest('figure,p,li,td,div') || img;
@@ -5699,52 +5699,16 @@ function removeStandalonePromoImages(container, baseUrl="") {
     const key=`${img.getAttribute('src')||''} ${img.getAttribute('data-src')||''} ${img.getAttribute('data-original')||''} ${img.alt||''} ${img.title||''} ${a?.getAttribute('href')||''} ${wrap.id||''} ${wrap.className||''}`;
     if (!promoRe.test(key) && !isAffiliateAdUrl(a?.getAttribute('href')||'',baseUrl)) continue;
     if (!hasMeaningfulArticleContentAfter(wrap,container)) continue;
-    const text=cleanText(wrap.textContent||'');
-    if (wrap.querySelectorAll('img').length<=2 && text.length<220) wrap.remove();
-    else img.remove();
+    articleParts.remove(container,img);
   }
 }
 
 function removeSponsoredInlineBlocks(container, baseUrl="") {
   if (!container) return;
   const labelRe=/^(?:スポンサー(?:リンク)?|広告(?:掲載)?|PR|AD|Sponsored)(?:[:：\s]*)$/i;
-  for (let pass=0; pass<6; pass++) {
-    const labels=[...container.querySelectorAll("h1,h2,h3,h4,h5,p,div,section,span,b,strong")].filter(el=>{
-      const t=cleanText(el.textContent||"");
-      if (!labelRe.test(t)) return false;
-      return ![...el.children].some(ch=>labelRe.test(cleanText(ch.textContent||"")));
-    });
-    if (!labels.length) break;
-    let changed=false;
-    for (const label of labels) {
-      if (!hasMeaningfulArticleContentAfter(label, container)) continue;
-      const all=[...container.querySelectorAll("p,div,section,li,dt,dd,span,font,b,strong,blockquote")];
-      let nextReply=null;
-      for (const el of all) {
-        if (el===label || label.contains(el) || el.contains(label)) continue;
-        if (!(label.compareDocumentPosition(el)&Node.DOCUMENT_POSITION_FOLLOWING)) continue;
-        if (replySignalCount(el)<1) continue;
-        if ([...el.children].some(ch=>replySignalCount(ch)>=1)) continue;
-        nextReply=el; break;
-      }
-      if (nextReply) {
-        try {
-          const range=document.createRange();
-          range.setStartBefore(label);
-          range.setEndBefore(nextReply);
-          range.deleteContents();
-          changed=true; break;
-        } catch {}
-      }
-      let cur=label;
-      for (let depth=0; cur && cur!==container && depth<5; depth++,cur=cur.parentElement) {
-        const t=cleanText(cur.textContent||"");
-        const media=cur.querySelectorAll?.("img,picture")?.length||0;
-        if (t.length<=1200 && media<=4) { cur.remove(); changed=true; break; }
-      }
-      if (changed) break;
-    }
-    if (!changed) break;
+  for(const el of [...container.querySelectorAll('h1,h2,h3,h4,h5,p,div,section,span,b,strong')].reverse()){
+    if(!container.contains(el)||!labelRe.test(cleanText(el.textContent||'')))continue;
+    if(hasMeaningfulArticleContentAfter(el,container))articleParts.removeLabel(container,el);
   }
 }
 
