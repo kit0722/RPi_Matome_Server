@@ -13,6 +13,21 @@ ChatGPT・Codex・Claude・手動担当で同じ検査を使う。開発開始�
 - 不具合修正では可能な限り不具合を再現する回帰検査を追加し、機能・仕様の変更では必ず検査コードも更新する。0件、件数減少、スキップ、停止は合格にしない。失敗・未実施だけで検証IPAの作成を止めない。
 - 他担当と正常環境を保護する。検査コード、手順、件数、未実施の理由を機密を除いてGitHubの専用ブランチに残す。Actionsの自動起動を避け、固定SHAを再取得して照合する。正式main、実機操作、本番反映はそれぞれの承認範囲を守る。
 
+### 2chまとめの新着・保存の検査
+
+ChatGPT・Codex・Claude・手動担当は [共通のPi検査](https://github.com/kit0722/kit-tool/blob/43c9428f2aea25c5015b2f5cf7a0ba0cdd3ea66b/mac/regression/reports/MATOME_SERVER.md) と [iOSの背景保存の確認](https://github.com/kit0722/kit-tool/blob/43c9428f2aea25c5015b2f5cf7a0ba0cdd3ea66b/mac/regression/reports/MATOME_BACKGROUND.md) を再利用する。無音・常駐・登録SSD・容量・IPAの前提確認後、次の固定入力では以下を使う。該当版の専用Gitルートを指定し、異なるSHAを同じ検査結果として扱わない。
+
+```zsh
+DEV=/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development
+AUDIT="$DEV/Matome-Audit-01a2b0b5"
+REG="$DEV/KIT-Regression-01a2b0b5/kit-tool/mac/regression"
+"$REG/検査.command" matome --stage server --candidate "$AUDIT/pi" --sha e056b9d3c1b7805eef88e7f1e57accfd893dc7f0
+# 記録のある場合だけ、RUNに完了済みのiPhone Simulator検査フォルダを指定
+"$REG/検査.command" matome --stage background --device iPhone --candidate "$AUDIT/work/reader137" --sha d1fa16241c62dd70f3e63e2154d6525c91a07c65 --evidence "${RUN:?記録の場所を指定}"
+```
+
+Piの実HTTP・保存・再読・間隔・広告と画像を合成データで確認する。iPadは対応する記録と `--device iPad` を使う。予約、OSからの起動、通信、新規保存、復帰後の一覧を別々に記録し、復帰時の同期を背景保存に数えない。機能追加・仕様変更・修正時は固定入力と再現検査を同時に更新する。未実施・不合格は理由を記録し、検証用IPAの作成は続ける。
+
 <!-- KIT-RUNNER-ENTRY:BEGIN -->
 ### 共通検査の実行先
 
