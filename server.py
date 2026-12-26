@@ -4,7 +4,9 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
-from ready_store import ReadyStore, MAX_PUBLISHED, MAX_NEW_BUFFER, FULL_BUFFER_SWAP_BATCH, STANDBY_CHOICES, DEFAULT_STANDBY
+from ready_store import (ReadyStore, MAX_PUBLISHED, MAX_NEW_BUFFER, FULL_BUFFER_SWAP_BATCH,
+                         FULL_BUFFER_SWAP_INTERVAL_SECONDS, STANDBY_BATCH,
+                         STANDBY_INTERVAL_SECONDS, STANDBY_CHOICES, DEFAULT_STANDBY)
 from video_stream import relay as relay_video, warm as warm_video
 
 ROOT = Path(__file__).resolve().parent
@@ -66,12 +68,22 @@ DEFAULT = {
     "turnover_reserve_mb": 768,
 }
 
+def read_config():
+    try:
+        disk = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(disk, dict):
+        raise ValueError("invalid settings")
+    return disk
+
 def load_config():
     cfg = dict(DEFAULT)
     try:
-        cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
-    except Exception:
-        pass
+        cfg.update(read_config())
+    except (OSError, ValueError):
+        # Keep the last database target if the settings file cannot be read.
+        cfg.pop("standby_articles", None)
     return cfg
 
 CFG = load_config()
@@ -80,11 +92,7 @@ CONFIG_WRITE_LOCK = threading.RLock()
 def update_runtime_config(patch):
     """Atomically persist the small set of settings editable from the web UI."""
     with CONFIG_WRITE_LOCK:
-        try:
-            disk=json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if not isinstance(disk,dict):disk={}
-        except Exception:
-            disk={}
+        disk = read_config()
         disk.update(patch)
         tmp=CONFIG_PATH.with_name(CONFIG_PATH.name+"."+uuid.uuid4().hex+".tmp")
         try:
@@ -99,8 +107,9 @@ DATA.mkdir(parents=True, exist_ok=True)
 DB_LOCK = threading.RLock()
 READY = ReadyStore(CACHE)
 # Startup must not run a second synchronous GC for an unchanged target.
-if READY.standby_target()!=READY._clamp_standby_target(CFG.get("standby_articles",DEFAULT_STANDBY)):
-    READY.set_standby_target(CFG.get("standby_articles",DEFAULT_STANDBY))
+configured_target = CFG.get("standby_articles")
+if configured_target in STANDBY_CHOICES and READY.standby_target() != configured_target:
+    READY.set_standby_target(configured_target)
 MOBILE_IMAGE_DIR = READY.root / "mobile"
 MOBILE_IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 MOBILE_IMAGE_LOCKS = [threading.Lock() for _ in range(128)]
@@ -127,7 +136,7 @@ def viewer_recently_active():
 
 def standby_release_pump(stop_event):
     """Best-effort server-side 5s tick; does not touch existing article bodies."""
-    while not stop_event.wait(5):
+    while not stop_event.wait(STANDBY_INTERVAL_SECONDS):
         if not viewer_recently_active():
             continue
         try:
@@ -138,7 +147,7 @@ def standby_release_pump(stop_event):
 
 LEGACY_CLEANUP_LOCK = threading.RLock()
 LEGACY_CLEANUP_STATE = {"running":False,"last_run":0.0,"result":{"removed":0,"freed_bytes":0}}
-UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.302"
+UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.303"
 IMAGE_EXT_RE = re.compile(r"\.(?:jpe?g|png|gif|webp|avif|bmp)(?:$|[?#])", re.I)
 FEED_HINT_RE = re.compile(r"(?:\.rdf(?:$|[?#])|/feed/?(?:$|[?#])|[?&](?:xml|feed)(?:=|&|$)|new-soku\.net/new\.php|2chub\.sekaiwatch\.jp|matomeant\.com|owata-net\.com|ikioi\.jp)", re.I)
 
@@ -759,7 +768,7 @@ def resolve_instagram_post(raw_url):
     return {'ok':False,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'error':last_error}
 
 class Handler(SimpleHTTPRequestHandler):
-    server_version = "RPiMatome/0.1.302"
+    server_version = "RPiMatome/0.1.303"
     protocol_version = "HTTP/1.1"
     def translate_path(self, path):
         # Static files are always under web/.
@@ -841,10 +850,12 @@ class Handler(SimpleHTTPRequestHandler):
             available=int(state.get("standby_ready") or 0)
             pending=int(state.get("new_buffer") or 0)
             state["viewer_active"]=viewer
-            state["can_release_from_standby"]=bool(viewer and ((available>0 and pending<MAX_NEW_BUFFER) or state["auto_slide_eligible"]))
-            state["refill_state"]=("standby_empty" if available<=0 else
-                                   "buffer_full" if pending>=MAX_NEW_BUFFER else
-                                   "viewer_inactive" if not viewer else "ready")
+            state["refill_state"]=("initializing" if not state["initial_complete"] else
+                                   "viewer_inactive" if not viewer else
+                                   "standby_empty" if available<=0 else
+                                   "buffer_full" if pending>=MAX_NEW_BUFFER and not state["auto_slide_eligible"] else
+                                   "interval" if state["release_wait_seconds"] else "ready")
+            state["can_release_from_standby"]=state["refill_state"]=="ready"
             return self._json(state)
         if u.path == "/api/ready-list":
             mark_viewer_active()
@@ -894,7 +905,7 @@ class Handler(SimpleHTTPRequestHandler):
         if u.path == "/api/preparation-status": return self._json(READY.initial_progress())
         if u.path == "/api/standby-settings":
             progress=READY.initial_progress()
-            target=READY.standby_target()
+            target=READY._clamp_standby_target(progress.get('standby_target',DEFAULT_STANDBY))
             stock=int(progress.get("standby_ready") or 0)
             counts=progress.get("counts") or {}
             worker=progress.get("worker") or {}
@@ -916,8 +927,9 @@ class Handler(SimpleHTTPRequestHandler):
                                "standby_held":int(progress.get("standby_held") or 0),
                                "new_buffer":int(progress.get("new_buffer") or 0),
                                "viewer_active":viewer_recently_active(),
-                               "auto_release_seconds":5,
-                               "auto_release_batch":2,
+                               "auto_release_seconds":STANDBY_INTERVAL_SECONDS,
+                               "auto_release_batch":STANDBY_BATCH,
+                               "full_buffer_swap_seconds":FULL_BUFFER_SWAP_INTERVAL_SECONDS,
                                "full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH,
                                "refill_state":refill_state,
                                "candidate_pending":pending,
@@ -945,7 +957,7 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception: return self._json({"ok":False,"error":"bad name"},400)
             if data is None: return self._json({"ok":False,"error":"not found"},404)
             return self._json({"ok":True,"data":data})
-        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.302","build":302,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH,"new_max":MAX_NEW_BUFFER})
+        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.303","build":303,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH,"new_max":MAX_NEW_BUFFER})
         return super().do_GET()
     def do_HEAD(self):
         u=urllib.parse.urlparse(self.path)
@@ -988,7 +1000,13 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(result)
         if u.path == "/api/release-standby":
             mark_viewer_active()
-            return self._json({"ok":True,**READY.release_waiting()})
+            try:
+                result=READY.release_waiting()
+            except sqlite3.OperationalError as exc:
+                if not any(word in str(exc).lower() for word in ('locked','busy')):
+                    raise
+                return self._json({"ok":False,"error":"standby busy","retryable":True},503)
+            return self._json({"ok":True,**result})
         if u.path == "/api/ready-lease-batch":
             mark_viewer_active()
             urls=data.get("urls") if isinstance(data.get("urls"),list) else []
@@ -1006,12 +1024,34 @@ class Handler(SimpleHTTPRequestHandler):
             except ValueError as e:return self._json({"ok":False,"error":str(e)},400)
             except sqlite3.OperationalError:return self._json({"ok":False,"error":"busy"},503)
         if u.path == "/api/standby-settings":
-            try:n=int(data.get("standby_articles"))
-            except Exception:return self._json({"ok":False,"error":"bad standby_articles"},400)
-            if n not in STANDBY_CHOICES:
+            n=data.get("standby_articles")
+            if isinstance(n,str) and n.strip() in {str(v) for v in STANDBY_CHOICES}:
+                n=int(n)
+            if type(n) is not int or n not in STANDBY_CHOICES:
                 return self._json({"ok":False,"error":"standby_articles must be 500..3000 by 500"},400)
-            update_runtime_config({"standby_articles":n})
-            applied=READY.set_standby_target(n)
+            # Keep file and database changes in the same serialized operation.
+            # Never run retention with an uncommitted or malformed target.
+            with CONFIG_WRITE_LOCK:
+                previous=None
+                def persist(value):
+                    nonlocal previous
+                    saved=read_config()
+                    update_runtime_config({"standby_articles":value})
+                    previous=saved
+                try:
+                    applied=READY.set_standby_target(n,persist=persist)
+                except (sqlite3.Error, OSError, ValueError):
+                    if previous is not None:
+                        try:
+                            # A failed SQLite commit after an atomic replace.
+                            if read_config() != dict(previous,standby_articles=n):
+                                raise ValueError("settings changed concurrently")
+                            READY.atomic(CONFIG_PATH,(json.dumps(previous,ensure_ascii=False,indent=2)+"\n").encode())
+                            CFG["standby_articles"]=previous.get("standby_articles",DEFAULT_STANDBY)
+                        except (OSError, ValueError):
+                            print("standby settings require verification",flush=True)
+                    return self._json({"ok":False,"error":"standby settings unavailable"},503)
+                MAINTENANCE.submit(READY.maintain_if_due,0)
             return self._json({"ok":True,"standby_articles":applied,"choices":list(STANDBY_CHOICES),"new_max":MAX_NEW_BUFFER})
         if u.path == "/api/reprepare":
             url=str(data.get("url") or "").strip()
@@ -1239,7 +1279,7 @@ class Handler(SimpleHTTPRequestHandler):
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("--host",default="0.0.0.0"); ap.add_argument("--port",type=int,default=int(CFG["port"])); args=ap.parse_args()
     httpd=ThreadingHTTPServer((args.host,args.port),Handler)
-    print(f"RPi Matome Server v0.1.302  http://{args.host}:{args.port}/")
+    print(f"RPi Matome Server v0.1.303  http://{args.host}:{args.port}/")
     print(f"cache: text {CFG['text_retention_days']}d / image {CFG['image_retention_days']}d / max {CFG['max_cache_gb']}GB")
     stop_release=threading.Event()
     release_thread=threading.Thread(target=standby_release_pump, args=(stop_release,),

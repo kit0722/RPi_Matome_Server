@@ -1019,13 +1019,17 @@ def run():
                     discovery=browser.discover()
                     db_started=time.monotonic()
                     items=list((discovery or {}).get('items') or [])
-                    if not items:raise RuntimeError('取得元から記事候補を取得できませんでした')
-                    fetching=False
                     core_ok=int((discovery or {}).get('coreOk') or 0);core_total=int((discovery or {}).get('coreTotal') or 0)
                     feed_ok=int((discovery or {}).get('feedOk') or 0);feed_total=int((discovery or {}).get('feedTotal') or 0)
                     authoritative=bool(core_total and feed_total and core_ok==core_total and feed_ok==feed_total)
+                    STORE.set_status('discovery_health',{
+                        'checked_at':int(time.time()*1000),'authoritative':authoritative and bool(items),
+                        'core_ok':core_ok,'core_total':core_total,'feed_ok':feed_ok,'feed_total':feed_total,
+                        'core_stale':int(discovery.get('coreStale') or 0),
+                        'feed_stale':int(discovery.get('feedStale') or 0),'candidates':len(items)})
+                    if not items:raise RuntimeError('取得元から記事候補を取得できませんでした')
+                    fetching=False
                     STORE.discover(items,authoritative=authoritative)
-                    STORE.set_status('discovery_health',{'authoritative':authoritative,'core_ok':core_ok,'core_total':core_total,'feed_ok':feed_ok,'feed_total':feed_total})
                     STORE.filter_unpublished_sources(allowed_sources)
                     _selenium_log('STOCK_TIMING',stage='discovery-db',elapsed=round(time.monotonic()-db_started,3))
                     next_discovery=time.time()+max(60,int(server.CFG.get('prepare_discovery_seconds',60)))

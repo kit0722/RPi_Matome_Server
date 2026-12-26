@@ -448,7 +448,8 @@ async function fetchDecoded(url, opts={}) {
     const buffer = await res.arrayBuffer();
     return {
       text: decodeBuffer(buffer, res.headers.get("content-type") || ""),
-      finalUrl: res.url || url
+      finalUrl: res.url || url,
+      stale: /^STALE(?:-HIT)?$/i.test(res.headers.get("X-RPi-Cache") || "")
     };
   } finally {
     clearTimeout(timer);
@@ -1822,12 +1823,19 @@ function fastCoreJobs() {
   ];
 }
 
+// A fallback can supply useful candidates, but cannot prove a URL went away.
+function discoveryResult(settled) {
+  const usable=settled.filter(x=>x?.status==='fulfilled' && x.value.items.length).map(x=>x.value);
+  const stale=usable.filter(x=>x.stale).length;
+  return {items:mergeItems(usable.map(x=>x.items)),ok:usable.length-stale,stale,total:settled.length};
+}
 async function fetchFastCore() {
   const tasks=[[OWATA,parseOwata],[MATOMEANT,parseMatomeAnt],[NEW_SOKU,parseNewSoku],[HUB_2CH,parse2cHub]].map(([url,parse])=>async()=>{
-    const result=await fetchDecoded(url,{timeout:45000,cache:'no-cache'});return parse(result.text);
+    const result=await fetchDecoded(url,{timeout:45000,cache:'no-cache'});
+    return {items:parse(result.text),stale:result.stale};
   });
   const settled=await runPool(tasks,4);
-  return {items:mergeItems(settled.filter(x=>x.status==='fulfilled').map(x=>x.value)),ok:settled.filter(x=>x.status==='fulfilled').length,total:settled.length};
+  return discoveryResult(settled);
 }
 
 async function fetchHighUpdateFeeds() {
@@ -1837,15 +1845,9 @@ async function fetchHighUpdateFeeds() {
     const x = await fetchDecoded(cfg.url, {timeout: 45000, cache: "no-cache"});
     const items = parseFeed(x.text, cfg, x.finalUrl || cfg.url);
     if (!items.length) throw new Error(`empty feed: ${cfg.name}`);
-    return items;
+    return {items,stale:x.stale};
   });
-  const settled = await runPool(tasks, FEED_CONCURRENCY);
-  const groups = settled.filter(x => x?.status === "fulfilled").map(x => x.value);
-  return {
-    items: mergeItems(groups),
-    ok: settled.filter(x => x?.status === "fulfilled").length,
-    total: settled.length
-  };
+  return discoveryResult(await runPool(tasks, FEED_CONCURRENCY));
 }
 
 async function fetchFullFastSet() {
@@ -1855,6 +1857,8 @@ async function fetchFullFastSet() {
   return {
     items: keepAllowedMatomeItems(mergeItems([core.items, direct.items])),
     coreOk: core.ok,
+    coreStale: core.stale,
+    feedStale: direct.stale,
     coreTotal: core.total,
     feedOk: direct.ok,
     feedTotal: direct.total
@@ -2099,11 +2103,12 @@ async function fetchNewBufferState(){
   if(result?.ok===false)throw new Error('新着状態を確認できません');
   return result;
 }
+let peerCheckPending=false;
 async function checkForNewOnly(applyIfFound=false, syncPeerState=false) {
   if(WORKER_MODE||newBufferCommitInFlight)return;
   const sequence=newBufferSequence;
   if(newCheckRunning){
-    if(syncPeerState)setTimeout(()=>{void checkForNewOnly(false,true)},250);
+    if(syncPeerState)peerCheckPending=true;
     return;
   }
   newCheckRunning=true;
@@ -2141,12 +2146,18 @@ async function checkForNewOnly(applyIfFound=false, syncPeerState=false) {
     }else hideNewBadge(lastListDisplayTime());
   }catch{
     if(newBadge.dataset.mode!=='new')showUpdateBadge(lastListDisplayTime());
-  }finally{newCheckRunning=false;}
+  }finally{
+    newCheckRunning=false;
+    if(peerCheckPending){
+      peerCheckPending=false;
+      if(!document.hidden)setTimeout(()=>{void checkForNewOnly(false,true)},250);
+    }
+  }
 }
 
 function scheduleNewCheck() {
   if (newCheckTimer) clearInterval(newCheckTimer);
-  newCheckTimer = setInterval(()=>checkForNewOnly(false,true), NEW_CHECK_MS);
+  newCheckTimer = setInterval(()=>{if(!newCheckRunning && !document.hidden)void checkForNewOnly(false,true)}, NEW_CHECK_MS);
 }
 
 async function fetchReadyList() {
@@ -2485,40 +2496,71 @@ function loadExtraDisplaySettings(){
   applyReaderSettingFont(rf,false); applyReaderLineHeight(rl,false); applyReaderMetaFont(rm,false);
   for(const [input,key,cls] of [[settingsShowSiteCounts,SHOW_SITE_COUNTS_KEY,'setting-hide-site-counts'],[settingsShowStatus,SHOW_STATUS_KEY,'setting-hide-status'],[settingsShowIkioi,SHOW_IKIOI_KEY,'setting-hide-ikioi'],[settingsShowUpdate,SHOW_UPDATE_KEY,'setting-hide-update']]){ if(!input)continue; input.checked=readBoolSetting(key,true); applyBoolSetting(input,key,cls,false); }
 }
+function standbyFeedback(message){
+  const field=document.getElementById('settingsStandbyInventory');
+  if(field)field.textContent=message;
+}
 function showStandbyInventory(data){
   const field=document.getElementById('settingsStandbyInventory');
   if(!field)return;
-  if(!data||data.ok!==true){
-    field.textContent='裏キャッシュの件数を取得できません';
+  if(data?.ok!==true){
+    field.textContent='Piの待機件数を確認できません';
     return;
   }
-  field.textContent='裏の完成記事 '+Math.max(0,Number(data.standby_ready||0))+
-    '件 ／ 保持 '+Math.max(0,Number(data.standby_held||0))+
-    '件 ／ 新着 '+Math.max(0,Number(data.new_buffer||0))+'件（5秒ごと最大2件補充）';
+  const ready=Math.max(0,Number(data.standby_ready||0));
+  const held=Math.max(0,Number(data.standby_held||0));
+  const count=Math.max(0,Number(data.new_buffer||0));
+  const full=count>=Number(data.new_max||500);
+  const cycle=full
+    ? '満杯時は条件が揃うと最短'+(data.full_buffer_swap_seconds||30)+'秒ごとに最大'+(data.full_buffer_swap_batch||20)+'件を入れ替え'
+    : '閲覧中は'+(data.auto_release_seconds||5)+'秒ごとに最大'+(data.auto_release_batch||2)+'件を補充';
+  field.textContent='待機 '+ready+'件（再準備中を含む保持 '+held+'件）／ 新着 '+count+'件。'+cycle+'。';
 }
+
+// Ignore late reads and serialize changes. A request already sent to the Pi
+// must finish before a second selection can be persisted.
+let standbyRevision=0, standbySaving=false, standbyPending=null, standbyConfirmed=null;
 async function loadStandbySetting(){
-  if(!settingsStandbyArticles)return;
+  if(!settingsStandbyArticles || standbySaving)return;
+  const revision=++standbyRevision;
   try{
-    const r=await fetch('/api/standby-settings',{cache:'no-store'});
-    if(!r.ok)throw new Error('unavailable');
-    const d=await r.json();
-    settingsStandbyArticles.value=String(Number(d?.standby_articles||1000));
+    const d=await fetchLiveJSON('/api/standby-settings');
+    if(revision!==standbyRevision)return;
+    if(!d?.ok || ![...settingsStandbyArticles.options].some(o=>o.value===String(d.standby_articles)))throw Error();
+    standbyConfirmed=String(d.standby_articles);
+    settingsStandbyArticles.value=standbyConfirmed;
     showStandbyInventory(d);
-  }catch{showStandbyInventory(null);}
+  }catch{
+    if(revision!==standbyRevision)return;
+    if(standbyConfirmed!==null)settingsStandbyArticles.value=standbyConfirmed;
+    showStandbyInventory(null);
+  }
 }
 async function saveStandbySetting(value){
   if(!settingsStandbyArticles)return;
-  const n=Number(value||1000);
+  ++standbyRevision;
+  standbyPending=Number(value);
+  if(standbySaving)return;
+  standbySaving=true;
   try{
-    const r=await fetch('/api/standby-settings',{
-      method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({standby_articles:n}),cache:'no-store'
-    });
-    if(!r.ok)throw new Error('待機記事設定を保存できません');
-    const d=await r.json();
-    settingsStandbyArticles.value=String(Number(d?.standby_articles||n));
-    void loadStandbySetting();
-  }catch{
+    while(standbyPending!==null){
+      const n=standbyPending;
+      standbyPending=null;
+      standbyFeedback('Piの待機記事設定を保存中…');
+      try{
+        const d=await fetchLiveJSON('/api/standby-settings',{
+          method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({standby_articles:n})
+        });
+        if(d?.ok!==true || d.standby_articles!==n)throw Error();
+        standbyConfirmed=String(n);
+        if(standbyPending===null)standbyFeedback('Piに保存しました');
+      }catch{
+        if(standbyPending===null)standbyFeedback('保存を確認できません。接続後に設定を確認してください。',true);
+      }
+    }
+  }finally{
+    standbySaving=false;
     await loadStandbySetting();
   }
 }
@@ -2662,6 +2704,8 @@ sitePickerClose?.addEventListener('click', () => {
 });
 
 let standbyReleaseTimer=null;
+let standbyReleaseRunning=false;
+let standbyResumePending=false;
 async function releaseStandbyTick(){
   standbyReleaseTimer=null;
   if(WORKER_MODE)return;
@@ -2669,6 +2713,8 @@ async function releaseStandbyTick(){
     standbyReleaseTimer=setTimeout(releaseStandbyTick,30000);
     return;
   }
+  if(standbyReleaseRunning)return;
+  standbyReleaseRunning=true;
   let delay=5000;
   try{
     const d=await fetchLiveJSON('/api/release-standby',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
@@ -2682,11 +2728,15 @@ async function releaseStandbyTick(){
         void checkForNewOnly(false,true);
       }
     }
-  }catch{}
+  }catch{delay=10000;}
+  standbyReleaseRunning=false;
+  if(standbyResumePending && !document.hidden && delay>5000)delay=250;
+  standbyResumePending=false;
   standbyReleaseTimer=setTimeout(releaseStandbyTick,delay);
 }
 function startStandbyReleaseLoop(immediate=false){
   if(WORKER_MODE)return;
+  if(standbyReleaseRunning){standbyResumePending=standbyResumePending || immediate;return;}
   if(standbyReleaseTimer)clearTimeout(standbyReleaseTimer);
   standbyReleaseTimer=setTimeout(releaseStandbyTick,immediate?250:5000);
 }
