@@ -1635,57 +1635,81 @@ class ReadyStore:
         }
 
     def release_waiting(self):
-        """Top up a growing buffer, or atomically rotate up to 20 if full."""
+        """Manual requests use exactly the same transaction as the viewer pump."""
+        result, _ = self.release_tick()
+        return result
+
+    def release_tick(self):
+        """Return the publication result and remaining sleep after commit/close."""
         with self.connect() as c:
             c.execute('PRAGMA busy_timeout=1500')
             c.execute('BEGIN IMMEDIATE')
-            # Start the interval after any writer wait, never before it.
+            # Record the start *after* writer contention. Keep the same wall
+            # clock gate for competing HTTP requests, and use monotonic time
+            # locally to avoid adding checkpoint latency to every interval.
             now=time.time()
-            now_ms=now*1000.0
-            cutoff=self._buffer_cutoff(c)
-            if cutoff is None:
-                return {'released':False,'released_count':0,'new_buffer':0,'standby':0,'next_interval_seconds':5,'slid_count':0}
-            slid=self._slide_full_new_buffer(c)
-            cutoff=self._buffer_cutoff(c)
-            target_row=c.execute("SELECT value FROM status WHERE key='standby_target'").fetchone()
-            try:target=self._clamp_standby_target(json.loads(target_row['value'])) if target_row else DEFAULT_STANDBY
-            except Exception:target=DEFAULT_STANDBY
-            visible=int(c.execute("""SELECT COUNT(*) FROM articles
-              WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
-                AND release_time>? AND state IN ('ready','retry','preparing')""",
-                (VIEW_SCHEMA_MIN,cutoff)).fetchone()[0] or 0)
-            # Only immediately releasable ready rows count as standby stock.
-            # Retrying/preparing rows have old metadata but cannot be released.
-            standby=int(c.execute("""SELECT COUNT(*) FROM articles
-              WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
-                AND release_time<=0 AND state='ready'""",
-                (VIEW_SCHEMA_MIN,)).fetchone()[0] or 0)
-            interval=STANDBY_INTERVAL_SECONDS
-            if visible>=MAX_NEW_BUFFER or standby<=0 or self._release_delay(c, False, now_ms):
-                return {'released':bool(slid),'released_count':slid,'new_buffer':visible,'standby':standby,'standby_target':target,
-                        'next_interval_seconds':interval,'max_new':MAX_NEW_BUFFER,'slid_count':slid}
-            release_count=max(0,min(STANDBY_BATCH,MAX_NEW_BUFFER-visible,standby))
-            rows=c.execute("""SELECT url FROM articles
-              WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
-                AND release_time<=0 AND state='ready'
-              ORDER BY source_time DESC,ready_time DESC,url LIMIT ?""",(VIEW_SCHEMA_MIN,release_count)).fetchall()
-            if not rows:
-                return {'released':bool(slid),'released_count':slid,'new_buffer':visible,'standby':standby,'standby_target':target,
-                        'next_interval_seconds':interval,'max_new':MAX_NEW_BUFFER,'slid_count':slid}
-            total=len(rows)
-            # Keep publication order monotonic across wall-clock corrections.
-            newest=c.execute("""SELECT MAX(release_time) FROM articles
-               WHERE release_time>? AND state IN ('ready','retry','preparing')
-               AND body_file IS NOT NULL AND ready_time IS NOT NULL
-               AND schema_version>=?""",(cutoff,VIEW_SCHEMA_MIN)).fetchone()[0]
-            released_at=max(now, float(newest or cutoff)+0.001)
-            for i,row in enumerate(rows):
-                c.execute("UPDATE articles SET release_time=? WHERE url=?",
-                          (released_at+(total-i)*0.000001,row['url']))
-            c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',('standby_last_release_ms',json.dumps(now_ms)))
-            visible+=total;standby=max(0,standby-total)
-            return {'released':True,'released_count':total,'new_buffer':visible,'standby':standby,'standby_target':target,
+            start=time.monotonic()
+            result=self._release_batch(c, now)
+            delay=STANDBY_INTERVAL_SECONDS
+            if not result['released'] and result['standby']:
+                # An HTTP release can split a tick. Wait out its remaining
+                # interval instead of leaving an extra five-second gap.
+                remaining=self._release_delay(c, result['new_buffer']>=MAX_NEW_BUFFER, now*1000)
+                if remaining:
+                    delay=min(delay,remaining)
+        elapsed=time.monotonic()-start
+        if not 0<=elapsed<STANDBY_INTERVAL_SECONDS:
+            # Never catch up missed publications after a long stall.
+            return result,STANDBY_INTERVAL_SECONDS
+        return result,max(0.05,delay-elapsed)
+
+    def _release_batch(self, c, now):
+        """Grow by at most two, or atomically rotate up to 20 if full."""
+        now_ms=now*1000.0
+        cutoff=self._buffer_cutoff(c)
+        if cutoff is None:
+            return {'released':False,'released_count':0,'new_buffer':0,'standby':0,'next_interval_seconds':5,'slid_count':0}
+        slid=self._slide_full_new_buffer(c)
+        cutoff=self._buffer_cutoff(c)
+        target_row=c.execute("SELECT value FROM status WHERE key='standby_target'").fetchone()
+        try:target=self._clamp_standby_target(json.loads(target_row['value'])) if target_row else DEFAULT_STANDBY
+        except Exception:target=DEFAULT_STANDBY
+        visible=int(c.execute("""SELECT COUNT(*) FROM articles
+          WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
+            AND release_time>? AND state IN ('ready','retry','preparing')""",
+            (VIEW_SCHEMA_MIN,cutoff)).fetchone()[0] or 0)
+        # Only immediately releasable ready rows count as standby stock.
+        # Retrying/preparing rows have old metadata but cannot be released.
+        standby=int(c.execute("""SELECT COUNT(*) FROM articles
+          WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
+            AND release_time<=0 AND state='ready'""",
+            (VIEW_SCHEMA_MIN,)).fetchone()[0] or 0)
+        interval=STANDBY_INTERVAL_SECONDS
+        if visible>=MAX_NEW_BUFFER or standby<=0 or self._release_delay(c, False, now_ms):
+            return {'released':bool(slid),'released_count':slid,'new_buffer':visible,'standby':standby,'standby_target':target,
                     'next_interval_seconds':interval,'max_new':MAX_NEW_BUFFER,'slid_count':slid}
+        release_count=max(0,min(STANDBY_BATCH,MAX_NEW_BUFFER-visible,standby))
+        rows=c.execute("""SELECT url FROM articles
+          WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
+            AND release_time<=0 AND state='ready'
+          ORDER BY source_time DESC,ready_time DESC,url LIMIT ?""",(VIEW_SCHEMA_MIN,release_count)).fetchall()
+        if not rows:
+            return {'released':bool(slid),'released_count':slid,'new_buffer':visible,'standby':standby,'standby_target':target,
+                    'next_interval_seconds':interval,'max_new':MAX_NEW_BUFFER,'slid_count':slid}
+        total=len(rows)
+        # Keep publication order monotonic across wall-clock corrections.
+        newest=c.execute("""SELECT MAX(release_time) FROM articles
+           WHERE release_time>? AND state IN ('ready','retry','preparing')
+           AND body_file IS NOT NULL AND ready_time IS NOT NULL
+           AND schema_version>=?""",(cutoff,VIEW_SCHEMA_MIN)).fetchone()[0]
+        released_at=max(now, float(newest or cutoff)+0.001)
+        for i,row in enumerate(rows):
+            c.execute("UPDATE articles SET release_time=? WHERE url=?",
+                      (released_at+(total-i)*0.000001,row['url']))
+        c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',('standby_last_release_ms',json.dumps(now_ms)))
+        visible+=total;standby=max(0,standby-total)
+        return {'released':True,'released_count':total,'new_buffer':visible,'standby':standby,'standby_target':target,
+                'next_interval_seconds':interval,'max_new':MAX_NEW_BUFFER,'slid_count':slid}
 
     def consume_new_buffer(self, through=None):
         """Atomically acknowledge just the new rows the viewer actually saw.
