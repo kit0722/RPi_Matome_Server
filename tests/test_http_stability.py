@@ -51,6 +51,38 @@ class HTTPStabilityTests(unittest.TestCase):
         res=conn.getresponse();raw=res.read()
         return res.status,json.loads(raw)
 
+    def test_passive_list_is_not_a_view(self):
+        self.module.VIEWER_LAST_ACTIVITY=0
+        status,listing=self.request('/api/ready-list',headers={'X-Matome-Purpose':'prefetch'})
+        self.assertEqual(status,200)
+        self.assertEqual(listing['items'][0]['link'],self.url)
+        self.assertFalse(self.module.viewer_recently_active())
+        self.assertEqual(self.request('/api/ready-list')[0],200)
+        self.assertTrue(self.module.viewer_recently_active())
+
+    def test_passive_body_preserves_previous_activity_time(self):
+        self.module.VIEWER_LAST_ACTIVITY=1
+        path='/api/ready-article?url='+self.module.urllib.parse.quote(self.url,safe='')
+        status,body=self.request(path,headers={'x-matome-purpose':'prefetch'})
+        self.assertEqual(status,200)
+        self.assertEqual(body['article']['html'],'<p>body</p>')
+        self.assertEqual(self.module.VIEWER_LAST_ACTIVITY,1)
+        self.assertEqual(self.request(path)[0],200)
+        self.assertTrue(self.module.viewer_recently_active())
+
+    def test_passive_retention_renews_the_lease_only(self):
+        self.module.VIEWER_LAST_ACTIVITY=0
+        payload=json.dumps({'urls':[self.url]})
+        path='/api/ready-lease-batch'
+        status,body=self.request(path,'POST',payload,{'X-Matome-Purpose':'prefetch'})
+        self.assertEqual(status,200)
+        self.assertTrue(body['ok'])
+        with self.store.connect() as c:
+            self.assertTrue(c.execute('SELECT 1 FROM article_owners WHERE url=?',(self.url,)).fetchone())
+        self.assertFalse(self.module.viewer_recently_active())
+        self.assertEqual(self.request(path,'POST',payload)[0],200)
+        self.assertTrue(self.module.viewer_recently_active())
+
     def test_article_list_and_small_state_agree(self):
         status,listing=self.request('/api/ready-list')
         self.assertEqual(status,200)

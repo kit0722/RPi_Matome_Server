@@ -34,14 +34,18 @@ def main():
                 pass
         service = server.ThreadingHTTPServer(('127.0.0.1', 0), QuietHandler)
         http = threading.Thread(target=service.serve_forever, daemon=True)
-        def api(endpoint):
-            with urllib.request.urlopen('http://127.0.0.1:%s/api/%s' % (service.server_port, endpoint), timeout=3) as r:
+        def api(endpoint, prefetch=False):
+            request = urllib.request.Request('http://127.0.0.1:%s/api/%s' % (service.server_port, endpoint))
+            if prefetch:
+                request.add_header('X-Matome-Purpose','prefetch')
+            with urllib.request.urlopen(request, timeout=3) as r:
                 return json.load(r)
         stop = threading.Event()
         pump = threading.Thread(target=server.standby_release_pump, args=(stop,), daemon=True)
         http.start()
         pump.start()
         try:
+            assert len(api('ready-list',prefetch=True)['items'])==500
             time.sleep(5.25)
             assert api('standby-settings')['new_buffer'] == 0, 'inactive must not drain stock'
             assert not api('standby-settings')['viewer_active']
