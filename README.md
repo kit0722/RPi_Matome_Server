@@ -5,7 +5,7 @@ RPi_Matome_Server distribution repository.
 <!-- KIT-REGRESSION-HANDOFF:BEGIN -->
 ## 自動回帰検査　まとめサーバー
 
-ChatGPT・Codex・Claude・手動担当が同じ[共通手順](https://github.com/kit0722/kit-tool/tree/75645d90ee51eb5dec6e0c5f20f5dfee5ab46fb1/mac/regression-handoff)と[個別検査の参照版](https://github.com/kit0722/RPi_Matome_Server/tree/3d6c4470691e29f86739ee22ea9065b58d584fed)を使う。参照版と今回の作業版は別に照合する。
+ChatGPT・Codex・Claude・手動担当が同じ[共通手順](https://github.com/kit0722/kit-tool/tree/a9675cbcd131fa00a399c2c9db66a024be668939/mac/regression-handoff)と[個別検査の参照版](https://github.com/kit0722/RPi_Matome_Server/tree/3d6c4470691e29f86739ee22ea9065b58d584fed)を使う。参照版と今回の作業版は別に照合する。
 
 - Mac mini で無音と常駐、登録 KIT-SSD、IPA 前提を確認する。共通の照合コードは `/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/Regression-Reference/kit-tool/mac/regression-handoff`、更新先は `kit0722/kit-tool` の `dev/regression-handoff-01a2b022`。出力・一時データは同じ外付け SSD の `Projects/Mac-Development` 配下で作業ごとに分ける。
 - 開発開始時にアプリの Git ルートで次を実行する。最新 main（未設置なら既定ブランチ）、直近の開発版、未コミット差分、既存の検査コード・件数・前回結果を確認し、再利用する。
@@ -25,10 +25,10 @@ python3 -IB "$R/review.py" matome-pi --root "$PWD" --guides
 <!-- KIT-CASE-DELTA:BEGIN -->
 ### 未コミットの回帰検査を比べる
 
-登録SSDと無音・常駐・容量・IPA前提を確認したMac miniで、[共通の比較ツール](https://github.com/kit0722/kit-tool/tree/516f1b5a49ff61aae7083b2009417ddf24202246/mac/regression-handoff)を使う。対象の Git ルートで始める。
+登録SSDと無音・常駐・容量・IPA前提を確認したMac miniで、[共通の比較ツール](https://github.com/kit0722/kit-tool/tree/a9675cbcd131fa00a399c2c9db66a024be668939/mac/regression-handoff)を使う。対象の Git ルートで始める。
 
 ```sh
-R='/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/Regression-Guides-01a2b020/repos/handoff/mac/regression-handoff'
+R='/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/Regression-Reference/kit-tool/mac/regression-handoff'
 umask 077
 D=$(mktemp -d "/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/cases.matome-pi.XXXXXXXX") || exit 1
 python3 -IB "$R/case_delta.py" matome-pi --source "$PWD" > "$D/before.json"
@@ -40,12 +40,13 @@ python3 -IB "$R/case_delta.py" matome-pi --source "$PWD" --before "$D/before.jso
 <!-- KIT-CASE-DELTA:END -->
 
 <!-- KIT-BUILD-SLOTS:BEGIN -->
-### Mac mini のビルド予約と長時間検査
+## Mac mini の共通ビルド予約と長時間検査（2026-12-26）
 
-ChatGPT・Codex・Claudeの全担当が対象。新規アプリでも `AGENTS.md`、`CLAUDE.md`、`README.md` に引き継ぐ。ビルド枠と実機許可について従来の記載と異なる場合はこの節を優先する。
+ChatGPT・Codex・Claudeの全担当、新規チャット・新規アプリにも適用。以下を `AGENTS.md`・`CLAUDE.md`・`README.md` の3文書に引き継ぐ。ビルド枠について従来の記載と異なる場合はこの節を優先する。
 
-- 無音・常駐・登録SSD・容量・IPA前提を確認し、アプリごとに独立した作業ツリーから `~/.local/bin/kit-ssd-run` を使う。通常のビルドは開始前に最大120秒待つ。長い待機にはGit管理下の対象で一度だけ予約する。例えば `~/.local/bin/kit-ssd-run reserve --priority background --wait 1800 swift test`。予約したプロセスは終了まで維持し、重複投入・外部の再試行ループ・ロック削除はしない。
-- 一時Simulatorは同ランナーの `sim-test 機種型ID ランタイムID スキーム` を使う。長時間の耐久・回帰検査を不透明な一括コマンドで囲まない。共通ランナーがコンパイル終了と成果物を確認してビルド枠を解放し、CPU・メモリ・両SSDの余裕に応じて別ツリーのビルドを進める。検証できない経路は直列のまま。通信不要の対応ブラウザ検査は `browser` を使う。
-- 署名・プロファイル・実機予約・共有キャッシュ・配布の排他と署名優先を維持する。iPhone・iPad実機には今回の対象と操作範囲について本人の事前許可が必要。署名・転送・保存は自動再送しない。正式mainへの反映には毎回本人の明示承認が必要。
-- 正常な検査を強制終了しない。既存の検査内容・件数・判定を維持する。失敗・0件・スキップ・件数減少・クラッシュ・時間切れを合格にしない。開始前の保留は未実施として記録する。
+- 無音・常駐・登録SSD・容量・IPA前提を確認し、独立した作業ツリーで既設の `~/.local/bin/kit-ssd-run` を使う。通常は開始前に最大120秒。Build 3以降では、長い待機や耐久検査はGit管理下の対象から `~/.local/bin/kit-ssd-run reserve --priority background --wait 1800 swift test` のように一度だけ予約する。待機は1～7200秒、既定1800秒。通常はnormal、短い優先作業はurgent、耐久・一括検査はbackground。呼出元を維持して空き次第自動実行させる。状況は `status` で確認できる。重複投入・外部の再試行ループ・ロックの直接取得や削除をしない。
+- 標準の一時Simulatorは `sim-test 機種型ID ランタイムID スキーム`。対応するビルド・検査を一括のシェルで包まない。共通ランナーがコンパイル完了と成果物、残る作業を確認し、Simulator・検査用キャッシュを保護したままビルド枠を解放する。CPU・メモリ・両SSDの負荷に応じて別ツリーのビルドや署名なしのIPA向けコンパイルと両立させる。共有資源の保護を確認できない処理は直列のまま。署名更新・プロファイル取得・実機・保存の専用経路と既存排他、署名優先を維持する。実機操作は必ず今回の本人の事前許可後に限る。
+- 正常な検査を強制終了せず、失敗や検査件数をそのまま記録する。開始前の保留を合格にしない。異常時の次回実行を直列に戻す場合は `KIT_SERIAL_BUILD=1`。既存のキャッシュ・証跡・署名・正式mainを保護する。
+- 正常な検査を保護し、内容・件数・判定を維持する。失敗・0件・スキップ・件数減少・クラッシュ・時間切れを合格にしない。開始前の保留は未実施と記録する。通信不要の対応ブラウザ検査には `browser` を使う。
+- 実機の許可は今回指定された端末と操作範囲に限定する。署名・転送・保存の自動再送をしない。正式mainへの反映には毎回本人の明示承認が必要。検査が未合格でも検証用IPAの作成は続ける。
 <!-- KIT-BUILD-SLOTS:END -->
