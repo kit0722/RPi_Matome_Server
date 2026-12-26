@@ -41,9 +41,11 @@ REG=/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/KIT-Regression-01a2b0b5/k
 
 上の2行は一覧と判定器の確認に限る。対象別の手順では実行ファイルを `"$REG/検査.command"` とし、結果は `KIT-Regression-01a2b0b5/results/<実行ID>/` で確認する。初回準備・固定SHAと全3文書の更新は [GUIDES.md](https://github.com/kit0722/kit-tool/blob/dev/guide-audit-01a2b0b5/mac/regression/GUIDES.md) を参照する。共通ランナーの `waiting-resources` は資源の空き待ち。同じ予約を再投入せず、未開始・0件・中断は合格に数えない。
 
-- 次に空いた枠は **① KIT IPA管理・LiveContainerのIPA作成 → ② その他のアプリのIPA作成 → ③ Simulator用・検査用ビルド** の順で割り当てる。通常枠には回帰・耐久検査のビルドも含める。先行するIPAが続いても通常ジョブが永久に待たないことを複数の予約で検証する。実行中の正常な処理を強制終了しない。ビルド後は製品と共有資源の保護を確認し、速やかに枠を解放する。ビルド不要の検査・耐久運転・調査・修正は別枠で並行して進める。検査項目や件数を減らさない。
-- KIT IPA管理の完成後は開発用ビルドの一時優先を解除する。署名更新・インストールは完成後も開発用ビルドより優先する。プロファイル取得・再署名・無線導入は可能な限り開発用ビルド枠から分離する。本人の事前許可、既存の予約・排他、負荷判定、署名・データ・正常版の保護を維持する。
-- 共通ビルド管理機構を変更するのは管理担当だけ。アプリ担当は既設の共通ランナーを使い、独自の優先度変更や多重予約をしない。実際の導入版と割り当ては `~/.local/bin/kit-ssd-run status` と検査記録で確認する。
+- 共通ランナーBuild 8は次に空いた枠を、実行可能な予約の中から **① KIT IPA管理・LiveContainerのIPA作成 → ② その他のアプリのIPA作成 → ③ Simulator用・検査用ビルド** の順で割り当てる。通常枠には回帰・耐久検査のビルドも含める。実コマンドと入力で用途を自動判定する。通常の `urgent` でIPAを追い越せない。
+- 実行可能な下位予約が上位IPAに3回譲ると、その予約を保護して先着順で通す。通常120秒、明示予約1～7200秒の当初の期限を延長しない。開始前の保留・期限切れは未実施。先行するIPAが続いても通常ジョブが永久に待たないことを複数の予約で検証する。実行中の正常な処理を強制終了しない。ビルド後は製品と共有資源の保護を確認し、速やかに枠を解放する。ビルド不要の検査・耐久運転・調査・修正は別枠で並行して進める。検査項目や件数を減らさない。
+- KIT IPA管理の完成を管理担当が記録した後は、すべての対象IPAを同じ優先度に戻す。署名更新・インストールは完成後も開発用ビルドより優先する。プロファイル取得・再署名・無線導入は可能な限り開発用ビルド枠から分離する。本人の事前許可、既存の予約・排他、負荷判定、署名・データ・正常版の保護を維持する。
+- 共通ビルド管理機構を変更するのは管理担当だけ。アプリ担当は既設の共通ランナーを使い、用途の偽装、シェルでの一括占有、多重予約、直接の排他操作をしない。`~/.local/bin/kit-ssd-run status` の `queue` で用途、譲った回数、保護の有無を確認する。割り当ては[複数予約の再現手順](https://github.com/kit0722/kit-tool/blob/dev/guide-audit-01a2b0b5/mac/regression/reports/IPA_PRIORITY.md)で検査する。
+- 署名なしの既存経路を1つだけ使う。共通ランナーの引数は `reserve --wait 1800 xcodebuild -project 対象.xcodeproj -scheme 対象 -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build` など。xtoolは固定入力の `reserve --wait 1800 xtool dev build -c release --ipa`。自動再送・無断署名・新規ID登録を行わない。実機操作は今回の本人の事前許可、正式main反映は毎回の本人承認が必要。
 <!-- KIT-RUNNER-ENTRY:END -->
 
 <!-- KIT-REGRESSION-HANDOFF:BEGIN -->
