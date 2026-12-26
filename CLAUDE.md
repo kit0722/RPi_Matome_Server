@@ -7,6 +7,24 @@ ChatGPT・Codex・Claude・手動担当で同じ検査を使う。開発開始�
 - 不具合修正では可能な限り不具合を再現する回帰検査を追加し、機能・仕様の変更では必ず検査コードも更新する。0件、件数減少、スキップ、停止は合格にしない。失敗・未実施だけで検証IPAの作成を止めない。
 - 他担当と正常環境を保護する。検査コード、手順、件数、未実施の理由を機密を除いてGitHubの専用ブランチに残す。Actionsの自動起動を避け、固定SHAを再取得して照合する。正式main、実機操作、本番反映はそれぞれの承認範囲を守る。
 
+<!-- KIT-RUNNER-ENTRY:BEGIN -->
+### 共通検査の実行先
+
+ChatGPT・Codex・Claude・手動担当は、共通ランナーBuild 6以降の照合済みの版、または2chまとめ b134以降の検査に [予約対応版の共通検査](https://github.com/kit0722/kit-tool/tree/dev/guide-audit-01a2b0b5/mac/regression) を使う。従来の `KIT-Regression-01a2b094` は以前の固定版の比較用に残す。検査対象・引数を変えず、下記の場所から一度だけ起動する。
+
+```zsh
+REG=/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/KIT-Regression-01a2b0b5/kit-tool/mac/regression
+"$REG/検査.command" --list
+"$REG/検査.command" --stage self
+```
+
+上の2行は一覧と判定器の確認に限る。対象別の手順では実行ファイルを `"$REG/検査.command"` とし、結果は `KIT-Regression-01a2b0b5/results/<実行ID>/` で確認する。初回準備・固定SHAと全3文書の更新は [GUIDES.md](https://github.com/kit0722/kit-tool/blob/dev/guide-audit-01a2b0b5/mac/regression/GUIDES.md) を参照する。共通ランナーの `waiting-resources` は資源の空き待ち。同じ予約を再投入せず、未開始・0件・中断は合格に数えない。
+
+- 次に空いた枠は **① KIT IPA管理・LiveContainerのIPA作成 → ② その他のアプリのIPA作成 → ③ Simulator用・検査用ビルド** の順で割り当てる。通常枠には回帰・耐久検査のビルドも含める。先行するIPAが続いても通常ジョブが永久に待たないことを複数の予約で検証する。実行中の正常な処理を強制終了しない。ビルド後は製品と共有資源の保護を確認し、速やかに枠を解放する。ビルド不要の検査・耐久運転・調査・修正は別枠で並行して進める。検査項目や件数を減らさない。
+- KIT IPA管理の完成後は開発用ビルドの一時優先を解除する。署名更新・インストールは完成後も開発用ビルドより優先する。プロファイル取得・再署名・無線導入は可能な限り開発用ビルド枠から分離する。本人の事前許可、既存の予約・排他、負荷判定、署名・データ・正常版の保護を維持する。
+- 共通ビルド管理機構を変更するのは管理担当だけ。アプリ担当は既設の共通ランナーを使い、独自の優先度変更や多重予約をしない。実際の導入版と割り当ては `~/.local/bin/kit-ssd-run status` と検査記録で確認する。
+<!-- KIT-RUNNER-ENTRY:END -->
+
 <!-- KIT-REGRESSION-HANDOFF:BEGIN -->
 ## 自動回帰検査　まとめサーバー
 
