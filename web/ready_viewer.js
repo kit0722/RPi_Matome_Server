@@ -2097,7 +2097,9 @@ async function loadPreparedArticle() {
   originalLink.href=article.original_url || requestedUrl;
   metaEl.replaceChildren();
   if (siteName) { const src=document.createElement('span'); src.className='reader-source-badge'; src.textContent=siteName; metaEl.append(src); }
-  const tm=document.createElement('span'); tm.textContent='公開 '+new Intl.DateTimeFormat('ja-JP',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(article.ready_time)); metaEl.append(tm);
+  if(article.ready_time!=null && Number.isFinite(new Date(article.ready_time).getTime())){
+    const tm=document.createElement('span'); tm.textContent='公開 '+new Intl.DateTimeFormat('ja-JP',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(article.ready_time)); metaEl.append(tm);
+  }
   // Build in an inert template first.  Browser engines cannot start fetching original images
   // before mobile URLs/loading hints are installed, which avoids wasted data and speeds first paint.
   const template=document.createElement('template');template.innerHTML=article.html;

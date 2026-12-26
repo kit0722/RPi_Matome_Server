@@ -11,24 +11,46 @@ const path=require('node:path');
       link:'https://example.test/'+(1600-i),ready:true,timestamp:1730000000000-i*1000,
       ready_time:1730000000000-i*1000,source_time:1730000000000-i*1000
     }));
-    for(const name of ['iPhone 13','iPad Pro 11']){
+    for(const name of ['iPhone 13','iPad Pro 11','Desktop Chrome']){
+      const narrow=name==='Desktop Chrome', phone=name==='iPhone 13';
       const page=await browser.newPage({...devices[name],locale:'ja-JP'});
+      if(narrow)await page.setViewportSize({width:860,height:664});
+      const screenshot=async key=>{
+        if(!process.env.KIT_WEB_EVIDENCE)return;
+        const suffix=phone?'phone':narrow?'narrow':'tablet';
+        await page.screenshot({path:path.join(process.env.KIT_WEB_EVIDENCE,'pi-'+suffix+'-'+key+'.png'),
+                               animations:'disabled',scale:'css'});
+      };
       const errors=[];
       page.on('pageerror',e=>errors.push(e.message));
       await page.route('**/*',r=>{
         const u=new URL(r.request().url());
         if(u.origin!=='http://localhost')return r.abort();
-        if(['/index.js','/index.html','/web_shim.js','/index.css'].includes(u.pathname))
+        if(['/index.js','/index.html','/web_shim.js','/index.css','/reader.html','/reader.css',
+            '/article_parts.js','/ready_viewer.js'].includes(u.pathname))
           return r.fulfill({path:path.join(__dirname,'../web',path.basename(u.pathname))});
         const json={ok:true};
         if(u.pathname==='/api/ready-list')Object.assign(json,{items,preparation:{active_ready:500}});
         if(u.pathname==='/api/read-state')json.urls=[];
+        if(u.pathname==='/api/ready-article'){
+          const url=u.searchParams.get('url'),id=/^https:\/\/example\.test\/(\d+)$/.exec(url||'')?.[1];
+          if(!id)return r.fulfill({status:404,json:{ok:false}});
+          json.article={url,revision:'rev-'+id,title:'総点検の記事 '+id,complete:true,
+            ...(id==='8902'?{ready_time:'invalid'}:id==='8903'?{ready_time:1730000000000}:{}),
+            html:'<p>総点検の本文 '+id+'</p><p>保存した記事と見出しを照合します。</p>'};
+        }
         if(u.pathname==='/api/beta-cache-presence')json.verified=json.bodyOnly=[];
         if(!u.pathname.startsWith('/api/'))return r.abort();
         return r.fulfill({json});
       });
       await page.goto('http://localhost/index.html');
       await page.waitForFunction(()=>allItems.length===500 && listEl.querySelectorAll('.item').length===100,null,{timeout:8000});
+      if(narrow){
+        await require('./list_edges.cjs')(page,true,screenshot,true);
+        assert.deepEqual(errors,[]);
+        await page.close();
+        continue;
+      }
       const result=await page.evaluate(async()=>{
         const offset=()=>Math.round(Math.max(window.scrollY,leftPaneEl.scrollTop));
         const pause=ms=>new Promise(r=>setTimeout(r,ms));
@@ -62,6 +84,8 @@ const path=require('node:path');
         if(!row.visible||row.initial>1||row.first<350||Math.abs(row.last-row.first)>3)
           failures.push([name,row.index]);
       }
+      await require('./list_edges.cjs')(page,phone,screenshot);
+      assert.deepEqual(errors,[]);
       await page.close();
     }
     assert.deepEqual(failures,[]);

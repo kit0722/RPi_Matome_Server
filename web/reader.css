@@ -460,6 +460,10 @@ html.mobile-ui .reader-font-size-control .reader-font-step {
 }
 
 
+/* Keep the dark toolbar readable on both layouts. */
+html.setting-dark-mode #readerHeader .reader-font-size-control{color:#b7bec7!important}
+html.setting-dark-mode #readerHeader #originalLink { background:#4c3b13 !important; color:#ffe39a !important; border-color:#806b2a !important; }
+
 /* v0.1.46: iPhone reply metadata is compact, anonymous-name free, and one line. PC unchanged. */
 html.mobile-ui.setting-dark-mode .content { color:#f3f3f3 !important; }
 html.mobile-ui .mobile-thread-meta {

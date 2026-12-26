@@ -43,3 +43,8 @@ class CrossSiteVideoTests(unittest.TestCase):
         self.assertIsNotNone(prep_css)
         self.assertIsNotNone(reader_css)
         self.assertEqual(prep_css.group(1),reader_css.group(1))
+        legacy=(ROOT/'web/legacy_reader.html').read_text(encoding='utf-8')
+        self.assertIn('href="'+reader_css.group(1)+'"',legacy)
+        for page in ('prepare','reader','legacy_reader'):
+            self.assertTrue(any('/'+page+'.html"' in line and reader_css.group(1) in line
+                                for line in update.splitlines()),page+' CSS not verified')

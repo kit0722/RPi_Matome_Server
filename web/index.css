@@ -185,6 +185,9 @@ body.split-dragging {
   cursor: col-resize !important;
   user-select: none !important;
 }
+/* Keep the same tab off the article and its links in the two-pane view. */
+html:not(.setting-hide-ikioi) .right-pane { padding-right:var(--ikioi-width); }
+html.setting-dark-mode .right-pane { background:#101214; }
 .right-pane {
   position: relative;
   min-width: 0;
@@ -323,13 +326,14 @@ body.split-dragging {
 
 
 /* ===== 5ch 勢いランキング drawer ===== */
+:root { --ikioi-width:42px; }
 .ikioi-tab {
   position: fixed;
   right: 0;
   top: 72%;
   transform: translateY(-50%);
   z-index: 70;
-  width: 42px;
+  width: var(--ikioi-width);
   min-height: 148px;
   padding: 12px 6px;
   border: 1px solid #ff9d9d;
@@ -513,7 +517,11 @@ body.ikioi-open .ikioi-drawer {
   text-align: right;
 }
 @media (max-width: 860px) {
-  .ikioi-tab { min-height: 116px; width: 38px; }
+  :root { --ikioi-width:38px; }
+  .ikioi-tab { min-height: 116px; }
+  html:not(.tablet-ui):not(.mobile-ui):not(.setting-hide-ikioi) #list .item {
+    padding-right:var(--ikioi-width) !important;
+  }
   .ikioi-drawer { max-width: 88vw; }
   body.ikioi-open .ikioi-tab { right: min(390px, 88vw); }
 }
@@ -689,6 +697,11 @@ html.mobile-ui .item {
   background:transparent !important;
   box-shadow:none !important;
 }
+/* Fixed edge tab: keep both lines and their tap targets clear when
+   scrolling. Use the full title width when the reader hides the tab. */
+html.mobile-ui:not(.setting-hide-ikioi) #list .item {
+  padding-right:var(--ikioi-width) !important;
+}
 html.mobile-ui .item > div { display:flex !important; flex-direction:column !important; min-width:0 !important; width:100% !important; }
 html.mobile-ui .thumbbox { display:none !important; }
 html.mobile-ui .meta {
@@ -821,9 +834,26 @@ html.mobile-ui.setting-dark-mode .font-size-control input { width:34px !importan
 /* v0.1.20: iPad keeps the fast 2-column reader, but omits the wide source-tab strip. */
 html.tablet-ui .source-tabs-row,
 html.tablet-ui .site-picker-panel { display:none !important; }
-html.tablet-ui .split-layout { height:calc(100vh - 78px); height:calc(100dvh - 78px); }
-html.tablet-ui .left-pane { min-width:0; }
-html.tablet-ui #readerFrame { background:#fff; }
+/* A portrait iPad can be narrower than the phone CSS breakpoint.
+   JS still opens articles in the second pane, at every tablet size. */
+html.tablet-ui body{
+  display:flex;
+  flex-direction:column;
+  height:100dvh;
+  overflow:hidden;
+}
+html.tablet-ui header{flex:none}
+html.tablet-ui .topbar{flex-wrap:wrap}
+html.tablet-ui .split-layout{
+  flex:1 1 auto;
+  min-height:0;
+  display:grid;
+  grid-template-rows:minmax(0,1fr);
+  grid-template-columns:minmax(min(290px,38%),min(var(--left-pane-width),max(49%,calc(100% - 329px)))) 9px minmax(0,1fr);
+}
+html.tablet-ui .left-pane{min-width:0;min-height:0;overflow:auto}
+html.tablet-ui .splitter,html.tablet-ui .right-pane{display:block!important;min-height:0}
+html.tablet-ui #readerFrame{display:block;background:#fff}
 
 
 /* v0.1.21: phone controls always stay visible; zoom is controlled only by the +/- buttons. */
@@ -1403,9 +1433,12 @@ html.tablet-ui.setting-dark-mode .article-title {
   color:#a8afb7 !important;
 }
 html.tablet-ui.setting-dark-mode .article-title.read {
-  color:#666c73 !important;
+  color:#9298a0 !important;
   font-weight:500 !important;
 }
+html.tablet-ui.setting-dark-mode .item.selected .article-title{color:#1d3249!important}
+html.tablet-ui.setting-dark-mode .item.selected .article-title.read,
+html.tablet-ui.setting-dark-mode .item.selected .meta{color:#515f6e!important}
 
 
 /* v0.1.232: settings always has a reachable return control on iPhone/iPad. */
