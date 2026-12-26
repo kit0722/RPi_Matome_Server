@@ -43,7 +43,9 @@ class PublicationTests(unittest.TestCase):
                         clock[0] += 6
                 conn.set_trace_callback(trace)
                 yield conn
-        with patch('ready_store.time.time',side_effect=lambda: clock[0]):
+        # The pump and competing requests now share a monotonic commit gate.
+        with (patch('ready_store.time.time',side_effect=lambda: clock[0]),
+              patch('ready_store.time.monotonic',side_effect=lambda: clock[0]-1800000000.)):
             with patch.object(self.store,'connect',delayed):
                 self.assertEqual(self.store.release_waiting()['released_count'],2)
             self.assertEqual(self.store.release_waiting()['released_count'],0)

@@ -3,6 +3,7 @@
 ChatGPT・Codex・Claude・手動担当で同じ検査を使う。開発開始時に最新main、作業中のブランチ、[既存の検査と件数](tests/AUDIT_303.md)、[先読みの再現手順](tests/PASSIVE_304.md)を照合して再利用する。Mac miniの無音・常駐・SSD・容量・IPAの前提と排他を先に確認する。専用ツリーと一時領域は登録KIT-SSDの `KIT-Mini/Projects/Mac-Development` 配下に置く。
 
 - Pi側の検査は、このリポジトリの専用ツリー直下で `python3 -B -m unittest discover -s tests -v`、続いて `python3 -B tests/cadence.py` を実行する。合成記事と一時DBを使う。実運用のキャッシュ・設定を指定しない。
+- 新着の公開時刻は [DB遅延の検査](tests/CLOCK_310.md) に従って別接続から検査する。書き込み完了前と接続終了後の遅延を混同しない。
 - ページ切り替え後の一覧の位置は [ジェスチャー検査](tests/SCROLL_309.md) で確認する。最初に先頭へ戻ること、その後の移動を維持することの両方が必要。
 - RSSの取得・再接続は [正常なフィードの保持](tests/FEEDS_308.md) で確認する。HTTP 200、古いキャッシュでの復旧、新たな記事の保存を区別する。
 - 本文の作り直し・画像整理は [並行更新と失敗の回帰検査](tests/BODY_305.md)、広告・写真・返信と資材更新は [本文の回帰検査](tests/PHOTOS_306.md)、公開間隔と手動操作の競合は [時刻の回帰検査](tests/TIMING_307.md)、大量記事の更新は [実時間の回帰検査](tests/SOAK_304.md) を使う。運用先へ一覧や消費の要求を送信しない。

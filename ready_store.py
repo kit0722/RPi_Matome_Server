@@ -167,6 +167,11 @@ class ReadyStore:
         self.bodies.mkdir(exist_ok=True)
         self.mobile.mkdir(exist_ok=True)
         self.db = self.root / 'ready.sqlite3'
+        # BEGIN IMMEDIATE serializes publishers. Bridge the brief gap between
+        # a successful commit and publishing its monotonic timestamp to other
+        # threads in this server. Store just one entry per interval.
+        self._release_clock_lock = threading.Lock()
+        self._release_clock = {}
         self._article_cache = OrderedDict()
         self._article_cache_lock = threading.RLock()
         # Expensive ownership/GC scans must not run once per downloaded image.
@@ -300,6 +305,17 @@ class ReadyStore:
                 yield c
         finally:
             c.close()
+
+    def open_viewer_reader(self):
+        """Keep WAL open while the pump is active, without pinning a snapshot."""
+        reader = sqlite3.connect(self.db.resolve().as_uri()+'?mode=ro', uri=True, timeout=.15)
+        try:
+            if reader.execute('PRAGMA journal_mode').fetchone()[0] != 'wal':
+                raise sqlite3.OperationalError('viewer database is not in WAL mode')
+            return reader
+        except BaseException:
+            reader.close()
+            raise
 
     @staticmethod
     def atomic(path, data):
@@ -1509,14 +1525,24 @@ class ReadyStore:
         return rows, since
 
     @staticmethod
-    def _release_delay(c, full, now_ms):
+    def _last_release_ms(c, full):
         key = 'auto_slide_last_ms' if full else 'standby_last_release_ms'
-        interval = FULL_BUFFER_SWAP_INTERVAL_SECONDS if full else STANDBY_INTERVAL_SECONDS
         row = c.execute("SELECT value FROM status WHERE key=?", (key,)).fetchone()
         try:
-            last = float(row['value']) if row else 0
+            return float(row['value']) if row else 0
         except (ValueError, TypeError):
             return 0
+
+    def _release_delay(self, c, full, now_ms):
+        interval = FULL_BUFFER_SWAP_INTERVAL_SECONDS if full else STANDBY_INTERVAL_SECONDS
+        last = self._last_release_ms(c, full)
+        with self._release_clock_lock:
+            local = self._release_clock.get(full)
+        if local is not None and local[0] == last:
+            # This server saw the commit. A manual HTTP request must use the
+            # same clock as the pump, even across a wall-clock correction.
+            return max(0, interval - (time.monotonic() - local[1]))
+        # On restart or after a different writer, use the persisted gate.
         # A backward wall-clock step must not freeze the pump for hours.
         # Tolerate small NTP corrections without allowing two quick batches.
         elapsed = now_ms - last
@@ -1576,7 +1602,7 @@ class ReadyStore:
         c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',
                   ('auto_slide_total',json.dumps(cumulative+batch)))
         c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',
-                  ('auto_slide_last_ms',json.dumps(now_ms)))
+                  ('auto_slide_last_ms',json.dumps(time.time()*1000)))
         return batch
 
     def buffer_count(self):
@@ -1644,19 +1670,24 @@ class ReadyStore:
         with self.connect() as c:
             c.execute('PRAGMA busy_timeout=1500')
             c.execute('BEGIN IMMEDIATE')
-            # Record the start *after* writer contention. Keep the same wall
-            # clock gate for competing HTTP requests, and use monotonic time
-            # locally to avoid adding checkpoint latency to every interval.
-            now=time.time()
-            start=time.monotonic()
-            result=self._release_batch(c, now)
+            result=self._release_batch(c, time.time())
             delay=STANDBY_INTERVAL_SECONDS
-            if not result['released'] and result['standby']:
-                # An HTTP release can split a tick. Wait out its remaining
-                # interval instead of leaving an extra five-second gap.
-                remaining=self._release_delay(c, result['new_buffer']>=MAX_NEW_BUFFER, now*1000)
-                if remaining:
-                    delay=min(delay,remaining)
+            if result['released']:
+                full=bool(result['slid_count'])
+                stamp=self._last_release_ms(c, full)
+                # A write can take seconds before readers see anything. Deduct
+                # only work done after commit (e.g. closing the connection).
+                with self._release_clock_lock:
+                    c.commit()
+                    start=time.monotonic()
+                    self._release_clock[full]=(stamp,start)
+            else:
+                start=time.monotonic()
+                if result['standby']:
+                    # A manual release can split a tick. Wait just the rest.
+                    remaining=self._release_delay(c, result['new_buffer']>=MAX_NEW_BUFFER, time.time()*1000)
+                    if remaining:
+                        delay=min(delay,remaining)
         elapsed=time.monotonic()-start
         if not 0<=elapsed<STANDBY_INTERVAL_SECONDS:
             # Never catch up missed publications after a long stall.
@@ -1706,7 +1737,7 @@ class ReadyStore:
         for i,row in enumerate(rows):
             c.execute("UPDATE articles SET release_time=? WHERE url=?",
                       (released_at+(total-i)*0.000001,row['url']))
-        c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',('standby_last_release_ms',json.dumps(now_ms)))
+        c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',('standby_last_release_ms',json.dumps(time.time()*1000)))
         visible+=total;standby=max(0,standby-total)
         return {'released':True,'released_count':total,'new_buffer':visible,'standby':standby,'standby_target':target,
                 'next_interval_seconds':interval,'max_new':MAX_NEW_BUFFER,'slid_count':slid}
