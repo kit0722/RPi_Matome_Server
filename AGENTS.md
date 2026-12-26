@@ -3,7 +3,7 @@
 <!-- KIT-REGRESSION-HANDOFF:BEGIN -->
 ## 自動回帰検査　まとめサーバー
 
-ChatGPT・Codex・Claude・手動担当が同じ[共通手順](https://github.com/kit0722/kit-tool/tree/a9675cbcd131fa00a399c2c9db66a024be668939/mac/regression-handoff)と[個別検査の参照版](https://github.com/kit0722/RPi_Matome_Server/tree/3d6c4470691e29f86739ee22ea9065b58d584fed)を使う。参照版と今回の作業版は別に照合する。
+ChatGPT・Codex・Claude・手動担当が同じ[共通手順](https://github.com/kit0722/kit-tool/tree/c5311c02a130cd799f4275437363432412dd39b7/mac/regression-handoff)と[個別検査の参照版](https://github.com/kit0722/RPi_Matome_Server/tree/3d6c4470691e29f86739ee22ea9065b58d584fed)を使う。参照版と今回の作業版は別に照合する。
 
 - Mac mini で無音と常駐、登録 KIT-SSD、IPA 前提を確認する。共通の照合コードは `/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/Regression-Reference/kit-tool/mac/regression-handoff`、更新先は `kit0722/kit-tool` の `dev/regression-handoff-01a2b022`。出力・一時データは同じ外付け SSD の `Projects/Mac-Development` 配下で作業ごとに分ける。
 - 開発開始時にアプリの Git ルートで次を実行する。最新 main（未設置なら既定ブランチ）、直近の開発版、未コミット差分、既存の検査コード・件数・前回結果を確認し、再利用する。
@@ -23,7 +23,7 @@ python3 -IB "$R/review.py" matome-pi --root "$PWD" --guides
 <!-- KIT-CASE-DELTA:BEGIN -->
 ### 未コミットの回帰検査を比べる
 
-登録SSDと無音・常駐・容量・IPA前提を確認したMac miniで、[共通の比較ツール](https://github.com/kit0722/kit-tool/tree/a9675cbcd131fa00a399c2c9db66a024be668939/mac/regression-handoff)を使う。対象の Git ルートで始める。
+登録SSDと無音・常駐・容量・IPA前提を確認したMac miniで、[共通の比較ツール](https://github.com/kit0722/kit-tool/tree/c5311c02a130cd799f4275437363432412dd39b7/mac/regression-handoff)を使う。対象の Git ルートで始める。
 
 ```sh
 R='/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/Regression-Reference/kit-tool/mac/regression-handoff'
@@ -47,4 +47,13 @@ ChatGPT・Codex・Claudeの全担当、新規チャット・新規アプリに�
 - 正常な検査を強制終了せず、失敗や検査件数をそのまま記録する。開始前の保留を合格にしない。異常時の次回実行を直列に戻す場合は `KIT_SERIAL_BUILD=1`。既存のキャッシュ・証跡・署名・正式mainを保護する。
 - 正常な検査を保護し、内容・件数・判定を維持する。失敗・0件・スキップ・件数減少・クラッシュ・時間切れを合格にしない。開始前の保留は未実施と記録する。通信不要の対応ブラウザ検査には `browser` を使う。
 - 実機の許可は今回指定された端末と操作範囲に限定する。署名・転送・保存の自動再送をしない。正式mainへの反映には毎回本人の明示承認が必要。検査が未合格でも検証用IPAの作成は続ける。
+
+### Mac mini の実機向けIPA優先（2026-12-26、Build 8）
+
+ChatGPT・Codex・Claudeの全担当、既存・新規アプリの `AGENTS.md`、`CLAUDE.md`、`README.md` に適用する。共通ビルド管理機構の変更・切替・完成記録は管理担当だけが行う。
+
+- 既設の `~/.local/bin/kit-ssd-run` が実行可能な予約を、①KIT IPA管理・LiveContainerの実機向けIPA作成、②その他の実機向けIPA作成、③Simulator・検査等の開発ビルドの順に選ぶ。通常の `urgent` でIPAを追い越せない。対象の実コマンドと入力を照合し用途を自動判定する。優先度の偽装、シェルでの一括占有、予約の重複・再投入、直接の排他操作は禁止。
+- 既存の署名なしReleaseビルドは `reserve --wait 1800 xcodebuild -project 対象.xcodeproj -scheme 対象 -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build` など。xtoolは固定入力の `reserve --wait 1800 xtool dev build -c release --ipa`。両方とも共通ランナーの引数。アプリに適合する既存の経路を1つだけ使う。自動再送・無断署名・新規ID登録・実機操作は許可されない。
+- 実行中の仕事を中断しない。実行可能な下位予約が上位IPAに3回譲ると、その予約を保護して先着順で通す。通常120秒、明示予約1～7200秒の当初の期限を延長しない。開始前の保留・期限切れは未実施。無音、負荷、容量、専用排他、検査品質を維持し、待機中も独立した調査・修正・ビルド不要の検査を進める。コンパイル後は成果物・利用中資源を確認してビルド枠を解放する。
+- `status` の `queue` で用途、譲った回数、保護の有無を確認できる。KIT IPA管理の完成を管理担当が記録した後は、すべての対象IPAを同じ優先度に戻す。署名更新、既存のプロファイル取得、インストールは引き続き開発ビルドより優先し、既存の専用手順と排他を使う。実機操作は今回の本人の事前許可が必要。正式mainへの反映は毎回本人の明示承認が必要。
 <!-- KIT-BUILD-SLOTS:END -->
