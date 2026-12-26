@@ -10,3 +10,86 @@ ChatGPT・Codex・Claude・手動担当で同じ検査を使う。開発開始�
 - iOS側は `/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/KIT-Regression-01a2b094/kit-tool/mac/regression/検査.command matome`。保存先は同じ検査ルートの `results/<実行ID>/`。[共通手順](https://github.com/kit0722/kit-tool/tree/dev/auto-regression-01a2b094/mac/regression)の候補指定はiOSのリポジトリを使う。Piの検査や背景保存確認とは合否を分ける。
 - 不具合修正では可能な限り不具合を再現する回帰検査を追加し、機能・仕様の変更では必ず検査コードも更新する。0件、件数減少、スキップ、停止は合格にしない。失敗・未実施だけで検証IPAの作成を止めない。
 - 他担当と正常環境を保護する。検査コード、手順、件数、未実施の理由を機密を除いてGitHubの専用ブランチに残す。Actionsの自動起動を避け、固定SHAを再取得して照合する。正式main、実機操作、本番反映はそれぞれの承認範囲を守る。
+
+<!-- KIT-REGRESSION-HANDOFF:BEGIN -->
+## 自動回帰検査　まとめサーバー
+
+ChatGPT・Codex・Claude・手動担当が同じ[共通手順](https://github.com/kit0722/kit-tool/tree/75645d90ee51eb5dec6e0c5f20f5dfee5ab46fb1/mac/regression-handoff)と[個別検査の参照版](https://github.com/kit0722/RPi_Matome_Server/tree/3d6c4470691e29f86739ee22ea9065b58d584fed)を使う。参照版と今回の作業版は別に照合する。
+
+- Mac mini で無音と常駐、登録 KIT-SSD、IPA 前提を確認する。共通の照合コードは `/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/Regression-Reference/kit-tool/mac/regression-handoff`、更新先は `kit0722/kit-tool` の `dev/regression-handoff-01a2b022`。出力・一時データは同じ外付け SSD の `Projects/Mac-Development` 配下で作業ごとに分ける。
+- 開発開始時にアプリの Git ルートで次を実行する。最新 main（未設置なら既定ブランチ）、直近の開発版、未コミット差分、既存の検査コード・件数・前回結果を確認し、再利用する。
+
+```sh
+R='/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/Regression-Reference/kit-tool/mac/regression-handoff'
+python3 -IB "$R/review.py" matome-pi --root "$PWD" --guides
+```
+
+- このコマンドは Git の検査ファイルと3文書を照合する。修正後はコミットした上で `--since` に変更前の40桁 SHA を指定する。未コミット差分、削除・改名、検査の追加漏れを確認する。照合と動作検査の結果は分ける。
+- 個別検査の入口は `tests/test_auto_slide.py`、`tests/list_runtime.test.cjs`、`tests/resume_network.test.cjs`。Pi の前提に合わせ、隔離した検査用コピーで実行する。対象の開発版で `python3 -B tests/test_auto_slide.py` を実行する。表示切り替えと保留処理を合成データで再現する。iPhoneの画面検査、配信やライブ更新は別に判定する。
+- 修正した不具合は可能な限り再現条件、入力、期待値を回帰検査に追加する。機能追加・仕様変更と同時に検査コードも更新し、既存の正常系・異常系・境界値と併せて再実行する。試験の削除・条件緩和で合格にしない。
+- 対象版、件数、期待値・実測値、合格・不合格・未実施と理由、再開条件を記録する。0件・スキップ・件数減少・クラッシュ・タイムアウトを合格にしない。関連する検証用IPAの作成は検査の未完だけで止めない。配布可否と実機確認は別に判定する。
+- 他担当の作業、稼働環境、設定、既存データ、署名を保護する。検査コード・実行方法・機密を除いた結果は GitHub 専用ブランチで継続管理し、固定 SHA を再取得して照合する。自動 Actions を起動せず、正式 main への反映は毎回ユーザーの明示承認後とする。
+<!-- KIT-REGRESSION-HANDOFF:END -->
+
+<!-- KIT-CASE-DELTA:BEGIN -->
+### 未コミットの回帰検査を比べる
+
+登録SSDと無音・常駐・容量・IPA前提を確認したMac miniで、[共通の比較ツール](https://github.com/kit0722/kit-tool/tree/516f1b5a49ff61aae7083b2009417ddf24202246/mac/regression-handoff)を使う。対象の Git ルートで始める。
+
+```sh
+R='/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/Regression-Guides-01a2b020/repos/handoff/mac/regression-handoff'
+umask 077
+D=$(mktemp -d "/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/cases.matome-pi.XXXXXXXX") || exit 1
+python3 -IB "$R/case_delta.py" matome-pi --source "$PWD" > "$D/before.json"
+# 同じシェルで変更後に比較
+python3 -IB "$R/case_delta.py" matome-pi --source "$PWD" --before "$D/before.json" > "$D/after.json"
+```
+
+実行前に既存の検査を読み、修正時に再現例を追加し、仕様変更時に検査と3文書を更新する。終了1は取得失敗、2は0件・欠落・削除や検査名の消失などの要確認。終了0でも動作検査は未実施。上の個別検査を隔離した対象環境で実行し、実際の件数と合否を比較する。実機操作は今回の対象と範囲の事前許可後に限る。検証用IPAの作成は継続し、正式mainの反映には本人承認を得る。
+<!-- KIT-CASE-DELTA:END -->
+
+<!-- KIT-MAC-FIXTURES:BEGIN -->
+### 共通環境での確認
+
+[検査コードと実行方法](https://github.com/kit0722/kit-tool/tree/dev/auto-regression-01a2b094/mac/regression)を確認し、次をMac miniで実行する。選定した固定版のMac互換検査。作業中の変更や実機、Windows本体の合格には数えない。
+
+```sh
+cd "/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/KIT-Regression-01a2b094/kit-tool/mac/regression" || exit 1
+./検査.command --stage related --project matome-pi
+```
+
+結果は同じ作業域の `../../../results/<実行ID>/結果.md` と `不合格.md` に残る。検査の未実施・不合格で検証用IPAの作成を止めない。
+<!-- KIT-MAC-FIXTURES:END -->
+
+<!-- KIT-PARALLEL:BEGIN -->
+## 共通ビルド枠と長時間検査
+
+ChatGPT・Codex・Claude・手動担当に共通。Mac miniでは [共通回帰検査の手順](https://github.com/kit0722/kit-tool/tree/dev/auto-regression-01a2b094/mac/regression) と `~/.local/bin/kit-ssd-run` を使う。
+
+- 開始時に無音・常駐、登録KIT-SSD、IPA前提、作業ツリーと固定SHA、他担当の作業を確認する。既存検査を再利用し、不具合の修正・仕様変更と一緒に回帰検査も更新する。
+- ビルドとSimulator検査の排他を分ける。共通ランナーが製品、依存先、作業ツリー、キャッシュと証跡の分離を確認後、ビルド枠を解放する。検査と後片付けには専用のSimulator枠を使う。長時間の検査は `sim-test` や対応する共通検査から実行する。耐久・反復の全体をビルド枠で囲まない。
+- 並列数はCPU、メモリ、SSDの負荷に応じて共通ランナーが調整する。安全な別ツリーのビルド・検証用IPA作成・承認範囲内の署名更新を妨げない。署名・端末・配布・保存は既存の予約、排他、再送禁止を維持する。
+- 競合や資源不足では新規開始だけを待機または未実施とする。分離できない従来の手順は共通ランナーの安全な実行経路を確認する。正常な実行を強制終了せず、ロック削除、独自の並列起動、検査削減をしない。0件・スキップ・件数減少・異常終了は合格にしない。検査結果だけで検証用IPA作成を止めない。
+- 実機操作、旧版への復旧、正式mainへの反映は毎回本人承認後に限る。GitHub Actionsは手動のみ。共通手順と機密を除く検査記録を専用ブランチで共有する。
+<!-- KIT-PARALLEL:END -->
+
+<!-- KIT-BUILD-SLOTS:BEGIN -->
+## Mac mini 無人開発・検査の共通手順（2026-12-26、全アプリ・新規チャットを含む）
+
+今回の本人指示に基づき、実機操作の許可と無人検査については従来の共通手順と矛盾する場合にこの節を優先する。新規アプリにも AGENTS.md・CLAUDE.md の両方で引き継ぐ。
+
+- iPhone・iPad実機の操作は本人の事前許可制。接続、登録、未使用、過去の包括許可だけで操作しない。今回の対象と操作範囲の許可を得た後も、既存の予約・排他、署名優先、点灯解除、未使用、前面対象、inspection・guard、データ保護を守る。実機を要しない工程は続ける。正式mainへの反映は毎回本人の明示承認が必要。
+- 無音確認・常駐・登録SSD・IPA前提を先に照合し、作業ホスト、会話、専用ツリー、ブランチ、SHA、他担当の変更を確認。既存の `~/.local/bin/kit-ssd-run` を共通入口とする。拡張部 `~/.local/libexec/kit-access/bridge.py` がある場合は `status` で監視と容量を確認。拡張部の未導入・退避中は既存の検査経路を保ち、未導入のコマンドを繰り返さない。未解決の指摘は該当工程だけを保留し、無音・SSD・容量の既存停止基準を維持する。
+- 直接のSwift・Xcodeビルド・検査は同ランナーの `swift test`、`swift build`、`swiftc`、`xcodebuild`。一時Simulatorは `sim-test 機種型ID ランタイムID スキーム`。競合中の処理を終了せず、同じツリーに重ねない。既存の専用検査・排他を再利用する。タイムアウト・0件・スキップ・件数減少・クラッシュを合格にしない。自動復旧はテスト開始前の安全な工程で最大1回。外からの無限再試行、失敗の隠蔽、署名・転送・配布・保存の自動再送を禁止する。
+- 通信不要の信頼済みPlaywright検査は同ランナーの `browser 検査ファイル 引数…` から起動し、検証済みの固定版を使う。初回と更新・再接続後は `access check --hdd` と `access smoke` を使う。登録外のドライブ、未知の版、判断できない要求は自動許可しない。SIP・TCC・Gatekeeperを維持し、広範な権限付与や汎用の自動クリックをしない。
+- 通信の事前検査は `net github`、`net tailscale`、`net pi` または登録済みLANも使える場合の `net pi-auto`。一時障害は読取のみ最大3回。認証・鍵照合エラーは自動再試行しない。長い検査は対象を確認した `plan 検査計画.json` を使い、中断後は同じ作業場所・変更のない入力で `resume 検査計画.json` により未完工程から再開する。本人の停止指示を優先し、他担当の計画や不明なスクリプトを実行しない。
+- ログ・一時領域は登録SSDのジョブ別領域へ。既存の容量監視と常駐表示を利用する。正常版、使用中・由来不明の領域、署名資産、証跡、他担当の設定を保護する。新しい監視や同じ検査の定期実行を重ねない。
+
+## Mac mini の共通ビルド予約と長時間検査（2026-12-26）
+
+ChatGPT・Codex・Claudeの全担当、新規チャット・新規アプリにも適用。以下を `AGENTS.md`・`CLAUDE.md`・`README.md` の3文書に引き継ぐ。ビルド枠について従来の記載と異なる場合はこの節を優先する。
+
+- 無音・常駐・登録SSD・容量・IPA前提を確認し、独立した作業ツリーで既設の `~/.local/bin/kit-ssd-run` を使う。通常は開始前に最大120秒。Build 3以降では、長い待機や耐久検査はGit管理下の対象から `~/.local/bin/kit-ssd-run reserve --priority background --wait 1800 swift test` のように一度だけ予約する。待機は1～7200秒、既定1800秒。通常はnormal、短い優先作業はurgent、耐久・一括検査はbackground。呼出元を維持して空き次第自動実行させる。状況は `status` で確認できる。重複投入・外部の再試行ループ・ロックの直接取得や削除をしない。
+- 標準の一時Simulatorは `sim-test 機種型ID ランタイムID スキーム`。対応するビルド・検査を一括のシェルで包まない。共通ランナーがコンパイル完了と成果物、残る作業を確認し、Simulator・検査用キャッシュを保護したままビルド枠を解放する。CPU・メモリ・両SSDの負荷に応じて別ツリーのビルドや署名なしのIPA向けコンパイルと両立させる。共有資源の保護を確認できない処理は直列のまま。署名更新・プロファイル取得・実機・保存の専用経路と既存排他、署名優先を維持する。実機操作は必ず今回の本人の事前許可後に限る。
+- 正常な検査を強制終了せず、失敗や検査件数をそのまま記録する。開始前の保留を合格にしない。異常時の次回実行を直列に戻す場合は `KIT_SERIAL_BUILD=1`。既存のキャッシュ・証跡・署名・正式mainを保護する。
+<!-- KIT-BUILD-SLOTS:END -->
