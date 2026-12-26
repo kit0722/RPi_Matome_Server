@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import codecs
+from xml.parsers import expat
 import argparse, gzip, hashlib, html, html.parser, io, json, mimetypes, os, re, socket, sqlite3, subprocess, threading, time, urllib.error, urllib.parse, urllib.request, uuid, zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -149,7 +151,7 @@ def standby_release_pump(stop_event):
 
 LEGACY_CLEANUP_LOCK = threading.RLock()
 LEGACY_CLEANUP_STATE = {"running":False,"last_run":0.0,"result":{"removed":0,"freed_bytes":0}}
-UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.307"
+UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.308"
 IMAGE_EXT_RE = re.compile(r"\.(?:jpe?g|png|gif|webp|avif|bmp)(?:$|[?#])", re.I)
 FEED_HINT_RE = re.compile(r"(?:\.rdf(?:$|[?#])|/feed/?(?:$|[?#])|[?&](?:xml|feed)(?:=|&|$)|new-soku\.net/new\.php|2chub\.sekaiwatch\.jp|matomeant\.com|owata-net\.com|ikioi\.jp)", re.I)
 
@@ -412,17 +414,105 @@ def schedule_refresh(url, timeout=15):
     return
 
 
+def direct_feed(url):
+    # FEED_HINT_RE also matches the four HTML indexes. Never parse them as XML.
+    if not FEED_HINT_RE.search(url):
+        return False
+    parts=urllib.parse.urlsplit(url)
+    return (parts.path.lower().rstrip('/').endswith(('.rdf','/feed')) or
+            bool(re.search(r'(?:^|&)(?:xml|feed)(?:=|&|$)',parts.query,re.I)))
+
+
+def check_feed(body, content_type):
+    """Validate the whole response before replacing a readable RSS/Atom cache.
+
+    Only check structure here. Article selection, dates and deduplication remain
+    with web/index.js. Keep no DOM, reject entity declarations and external I/O.
+    """
+    match=re.search(r"""charset\s*=\s*["']?([^;"'\s]+)""",content_type or '',re.I)
+    label=match.group(1).lower().replace('_','-') if match else ''
+    charset={'sjis':'cp932','x-sjis':'cp932','shift-jis':'cp932','cp932':'cp932',
+             'windows-31j':'cp932','euc-jp':'euc-jp','iso-2022-jp':'iso2022-jp'}.get(label,'utf-8-sig')
+    decoder=codecs.getincrementaldecoder(charset)()
+    parser=expat.ParserCreate(namespace_separator='}')
+    depth=entry=0
+    field=''
+    found=set()
+    readable=False
+
+    def reject(*args):
+        raise ValueError("フィードの外部参照・実体定義は使用できません")
+
+    def start(name,attrs):
+        nonlocal depth,entry,field
+        depth+=1
+        name=name.rsplit('}',1)[-1].lower()
+        if depth==1 and name not in ('rss','rdf','feed'):
+            raise ValueError("フィード形式ではありません")
+        if not entry and name in ('item','entry'):
+            entry=depth
+            found.clear()
+        elif entry and depth==entry+1 and name in ('title','link'):
+            field=name
+            if name=='link' and attrs.get('href','').strip():
+                found.add('link')
+
+    def data(value):
+        if field and value.strip():
+            found.add(field)
+
+    def end(name):
+        nonlocal depth,entry,field,readable
+        if entry and depth==entry+1:
+            field=''
+        if entry==depth:
+            readable=readable or len(found)==2
+            entry=0
+        depth-=1
+
+    parser.EntityDeclHandler=parser.ExternalEntityRefHandler=reject
+    parser.StartElementHandler=start
+    parser.CharacterDataHandler=data
+    parser.EndElementHandler=end
+    leading=True
+    try:
+        for index in range(0,len(body),65536):
+            chunk=decoder.decode(body[index:index+65536])
+            if leading:
+                chunk=chunk.lstrip()
+                leading=not chunk
+            parser.Parse(chunk,False)
+        parser.Parse(decoder.decode(b'',final=True),True)
+    except (UnicodeError,expat.ExpatError) as exc:
+        raise ValueError("フィードの文字コードまたはXMLが不正です") from exc
+    if not readable:
+        raise ValueError("見出しとリンクを含む記事がありません")
+
+
+def cached_response(path,meta,feed):
+    body=path.read_bytes()
+    if feed:
+        check_feed(body,meta.get('content_type'))
+    return body
+
+
 def get_cached_or_fetch(url, force=False, timeout=15, referer="", cancel_event=None):
     if not re.match(r"^https?://", url or "", re.I): raise ValueError("http/https URL only")
+    feed=direct_feed(url)
     meta=get_meta(url);now=time.time()
     path=cache_entry_path(meta)
     if meta and path and not force and now-float(meta["last_access"])<=retention_seconds(meta["kind"]):
-        touch_if_needed(url,meta,now)
-        age=now-float(meta["fetched_at"])
-        if age>fresh_seconds(meta["kind"]):
-            schedule_refresh(url,timeout)
-            return path.read_bytes(),meta,"STALE-HIT"
-        return path.read_bytes(),meta,"HIT"
+        try:
+            body=cached_response(path,meta,feed)
+        except (OSError,ValueError):
+            pass  # Older versions may have saved an error page. Fetch again.
+        else:
+            touch_if_needed(url,meta,now)
+            age=now-float(meta["fetched_at"])
+            if age>fresh_seconds(meta["kind"]):
+                schedule_refresh(url,timeout)
+                return body,meta,"STALE-HIT"
+            return body,meta,"HIT"
     if meta and not path:
         invalidate_cache(url);meta=None
     try:
@@ -430,18 +520,26 @@ def get_cached_or_fetch(url, force=False, timeout=15, referer="", cancel_event=N
             if cancel_event is not None and cancel_event.is_set():raise TimeoutError("取得が中止されました")
             recent=get_meta(url);recent_path=cache_entry_path(recent)
             if recent and recent_path and float(recent["fetched_at"])>=now:
-                touch_if_needed(url,recent)
-                return recent_path.read_bytes(),recent,"HIT"
+                try:
+                    body=cached_response(recent_path,recent,feed)
+                except (OSError,ValueError):
+                    pass
+                else:
+                    touch_if_needed(url,recent)
+                    return body,recent,"HIT"
             body,ct,final_url=upstream(url,timeout=timeout,referer=referer,cancel_event=cancel_event)
             kind=classify(final_url or url,ct)
+            if feed:
+                check_feed(body,ct)
             meta=save_cache(url,body,ct,final_url,kind)
             return body,meta,"MISS"
     except Exception:
         if meta:
             path=cache_entry_path(meta)
             if path and now-float(meta["last_access"])<=retention_seconds(meta["kind"]):
+                body=cached_response(path,meta,feed)
                 touch_if_needed(url,meta,now)
-                return path.read_bytes(),meta,"STALE"
+                return body,meta,"STALE"
         raise
 
 
@@ -770,7 +868,7 @@ def resolve_instagram_post(raw_url):
     return {'ok':False,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'error':last_error}
 
 class Handler(SimpleHTTPRequestHandler):
-    server_version = "RPiMatome/0.1.307"
+    server_version = "RPiMatome/0.1.308"
     protocol_version = "HTTP/1.1"
     def _mark_interactive_request(self):
         # A suspended app may refresh a list, prefetch a body or renew a
@@ -966,7 +1064,7 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception: return self._json({"ok":False,"error":"bad name"},400)
             if data is None: return self._json({"ok":False,"error":"not found"},404)
             return self._json({"ok":True,"data":data})
-        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.307","build":307,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH,"new_max":MAX_NEW_BUFFER})
+        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.308","build":308,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH,"new_max":MAX_NEW_BUFFER})
         return super().do_GET()
     def do_HEAD(self):
         u=urllib.parse.urlparse(self.path)
@@ -1288,7 +1386,7 @@ class Handler(SimpleHTTPRequestHandler):
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("--host",default="0.0.0.0"); ap.add_argument("--port",type=int,default=int(CFG["port"])); args=ap.parse_args()
     httpd=ThreadingHTTPServer((args.host,args.port),Handler)
-    print(f"RPi Matome Server v0.1.307  http://{args.host}:{args.port}/")
+    print(f"RPi Matome Server v0.1.308  http://{args.host}:{args.port}/")
     print(f"cache: text {CFG['text_retention_days']}d / image {CFG['image_retention_days']}d / max {CFG['max_cache_gb']}GB")
     stop_release=threading.Event()
     release_thread=threading.Thread(target=standby_release_pump, args=(stop_release,),
