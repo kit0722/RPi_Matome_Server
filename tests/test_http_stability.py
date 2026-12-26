@@ -51,6 +51,32 @@ class HTTPStabilityTests(unittest.TestCase):
         res=conn.getresponse();raw=res.read()
         return res.status,json.loads(raw)
 
+    def test_http_reader_never_sees_a_half_published_revision(self):
+        thumb=self.store.save_asset(b'http-fixture','image/png')['path']
+        def write(html):
+            with self.store.connect() as c:
+                c.execute("UPDATE articles SET state='preparing' WHERE url=?",(self.url,))
+            self.store.publish(self.url,dict(schema=33,title='test',complete=True,html=html,
+                                             assets=[thumb],thumb=thumb))
+        write('<p>old</p>')
+        api='/api/app-article?url='+self.module.urllib.parse.quote(self.url,safe='')
+        prior=self.store.app_cache_info(self.url)['revision']
+        saved=self.store.atomic
+        seen=[]
+        def interleaved(path, data):
+            saved(path, data)
+            status, payload=self.request(api+'&rev='+prior)
+            seen.append((status, payload.get('article',{}).get('html')))
+        with patch.object(self.store,'atomic',side_effect=interleaved):
+            write('<p>new</p>')
+        self.assertEqual(seen,[(200,'<p>old</p>')])
+        self.assertEqual(self.request(api+'&rev='+prior)[0],409)
+        fresh=self.store.app_cache_info(self.url)['revision']
+        self.assertNotEqual(fresh,prior)
+        status, payload=self.request(api+'&rev='+fresh)
+        self.assertEqual((status,payload['article']['html']),(200,'<p>new</p>'))
+        self.assertEqual(payload['article']['revision'],payload['cache']['revision'])
+
     def test_passive_list_is_not_a_view(self):
         self.module.VIEWER_LAST_ACTIVITY=0
         status,listing=self.request('/api/ready-list',headers={'X-Matome-Purpose':'prefetch'})

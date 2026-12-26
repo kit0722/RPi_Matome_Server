@@ -7,6 +7,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import threading
 import time
 import unicodedata
@@ -187,6 +188,8 @@ class ReadyStore:
                     WHERE state IN ('evicted','retired') AND substr(error,1,6)='許可サイト外';
                 CREATE INDEX IF NOT EXISTS ready_order ON articles(state,ready_time DESC);
                 CREATE INDEX IF NOT EXISTS queue_due ON articles(state,retry_at,attempts,source_time DESC);
+                CREATE TABLE IF NOT EXISTS superseded_bodies (
+                  name TEXT PRIMARY KEY, stamp TEXT NOT NULL, collect_after REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS retention_heads (
                   owner TEXT PRIMARY KEY, generation INTEGER NOT NULL, digest TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS article_owners (
@@ -1051,14 +1054,21 @@ class ReadyStore:
             c.execute("UPDATE articles SET state=?,attempts=attempts-1 WHERE url=? AND state='preparing' AND attempts=? AND attempts>0",
                       (previous,job['link'],job['_attempt_number']))
 
-    def fail(self, url, error):
+    def fail(self, url, error, *, observed=None):
         """Record a failed article preparation and return structured retry metadata.
 
         v0.1.102 keeps the durable retry policy unchanged, but returns enough detail for
         prepare_worker.py to emit one machine-readable journal line per failure.
         """
         with self.connect() as c:
-            row = c.execute('SELECT attempts,body_file,ready_time,error FROM articles WHERE url=?', (url,)).fetchone()
+            if observed is not None:
+                # A new generation may have committed while the reader or
+                # maintenance pass was examining the old one.
+                c.execute('BEGIN IMMEDIATE')
+            row = c.execute('SELECT attempts,body_file,ready_time,error,state,revision FROM articles WHERE url=?', (url,)).fetchone()
+            if observed is not None and (not row or row['state']!='ready' or
+                    (row['body_file'],row['revision'])!=observed):
+                return None
             attempts=int(row['attempts'] or 0) if row else 1
             priority=bool(row and ((row['error'] or '')=='表示品質チェックによる優先再抽出' or (row['error'] or '').startswith('優先再抽出:')))
             if attempts >= MAX_RETRY_ATTEMPTS and not priority:
@@ -1089,6 +1099,26 @@ class ReadyStore:
             return 'inline-sha256:'+hashlib.sha256(source.encode()).hexdigest()
         return source
 
+    @staticmethod
+    def _identity(st):
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink)
+
+    @classmethod
+    def _verified_asset(cls, path):
+        # Only the preparer calls this. Never hash an entire GIF into memory.
+        try:
+            st=path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or not st.st_size:
+                return None
+            digest=hashlib.sha256()
+            with path.open('rb') as source:
+                for part in iter(lambda:source.read(128*1024),b''):
+                    digest.update(part)
+            if digest.hexdigest()==path.name.split('.',1)[0] and cls._identity(st)==cls._identity(path.lstat()):
+                return st
+        except OSError:
+            return None
+
     def save_asset(self, data, mime, source='', article=''):
         source=self._source_key(source)
         types = {'image/jpeg':'jpg','image/png':'png','image/gif':'gif','image/webp':'webp',
@@ -1099,9 +1129,25 @@ class ReadyStore:
         name = hashlib.sha256(data).hexdigest() + '.' + types[mime]
         public = '/prepared/assets/' + name
         path = self.asset_path(public)
-        if not path.exists():
+        if not os.path.lexists(path):
             self.atomic(path, data)
+        verified=self._verified_asset(path)
         with self.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            # A collection pass can finish between the original write and
+            # registration. Recheck under the same lock as the new claim.
+            try:
+                current=path.lstat()
+            except FileNotFoundError:
+                current=None
+            if not current or not verified or self._identity(current)!=self._identity(verified):
+                if current and (not stat.S_ISREG(current.st_mode) or current.st_nlink!=1):
+                    raise ValueError('unexpected asset type')
+                if current and not c.execute('SELECT 1 FROM asset_files WHERE path=?',(public,)).fetchone():
+                    raise ValueError('unverified asset owner')
+                self.atomic(path, data)
+                if not self._verified_asset(path):
+                    raise ValueError('asset readback mismatch')
             c.execute('INSERT OR REPLACE INTO asset_files VALUES (?,?)',(public,len(data)))
             if source:
                 c.execute('INSERT OR REPLACE INTO asset_sources VALUES (?,?,?)', (source, public, mime))
@@ -1113,14 +1159,17 @@ class ReadyStore:
     def known_asset(self, source, article=''):
         source=self._source_key(source)
         with self.connect() as c:
+            if article:
+                c.execute('BEGIN IMMEDIATE')
             row = c.execute('SELECT * FROM asset_sources WHERE url=?', (source,)).fetchone()
             if row and article:
                 c.execute('INSERT OR REPLACE INTO asset_claims(article,path,touched) VALUES (?,?,?)',
                           (article,row['path'],time.time()))
         if row:
             path = self.asset_path(row['path'])
-            if path.is_file() and path.stat().st_size:
-                return {'path':row['path'],'mime':row['kind'],'bytes':path.stat().st_size}
+            verified=self._verified_asset(path)
+            if verified:
+                return {'path':row['path'],'mime':row['kind'],'bytes':verified.st_size}
             if article:
                 with self.connect() as c:c.execute('DELETE FROM asset_claims WHERE article=? AND path=?',(article,row['path']))
 
@@ -1141,6 +1190,104 @@ class ReadyStore:
         }, ensure_ascii=False, sort_keys=True, separators=(',',':')).encode('utf-8')
         return hashlib.sha256(revision_seed).hexdigest()[:20]
 
+    @staticmethod
+    def _body_names(url):
+        # Both slots retain the legacy on-disk filename shape. A reader that
+        # selected the previous generation must not see uncommitted bytes.
+        key = url.encode('utf-8')
+        return tuple(hashlib.sha256(prefix + key).hexdigest() + '.json'
+                     for prefix in (b'', b'matome-rebuild\0'))
+
+    def _body_stamp(self, name):
+        if not re.fullmatch(r'[a-f0-9]{64}\.json', name):
+            return None
+        try:
+            st = (self.bodies/name).lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return None
+        return f'{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}'
+
+    @contextmanager
+    def _publication(self):
+        staged = {}
+        try:
+            with self.connect() as c:
+                c.execute('BEGIN IMMEDIATE')
+                yield c, staged
+        except Exception:
+            # If COMMIT reported an error its outcome may be uncertain. Never
+            # unlink the visible generation. Cleanup must not mask this error.
+            if staged:
+                try:
+                    with self.connect() as c:
+                        c.execute('BEGIN IMMEDIATE')
+                        self._discard_replaced(c, staged)
+                except (OSError, sqlite3.Error):
+                    pass
+            raise
+
+    def _stage_body(self, c, staged, url, previous, data):
+        names = self._body_names(url)
+        name = names[1] if previous == names[0] else names[0]
+        path = self.bodies/name
+        initial_stamp = None
+        if os.path.lexists(path):
+            # The inactive slot can be a previous generation or a complete
+            # file left by a killed writer. Do not overwrite unknown files.
+            initial_stamp = self._body_stamp(name)
+            if (not initial_stamp or
+                    c.execute('SELECT 1 FROM articles WHERE body_file=? LIMIT 1', (name,)).fetchone()):
+                raise ValueError('body file already in use')
+            prior = json.loads(path.read_bytes())
+            if not isinstance(prior, dict) or prior.get('url') != url:
+                raise ValueError('body file owner mismatch')
+        c.execute('DELETE FROM superseded_bodies WHERE name=?', (name,))
+        if previous in names:
+            stamp = self._body_stamp(previous)
+            if stamp:
+                c.execute('INSERT OR REPLACE INTO superseded_bodies VALUES (?,?,?)',
+                          (previous, stamp, time.time()+120))
+        try:
+            self.atomic(path, data)
+        except Exception:
+            # May have failed immediately after rename.
+            try:
+                stamp = self._body_stamp(name)
+                if stamp and stamp != initial_stamp and path.read_bytes() == data:
+                    staged[name] = stamp
+            except OSError:
+                pass
+            raise
+        stamp = self._body_stamp(name)
+        if not stamp:
+            raise ValueError('body publication missing')
+        staged[name] = stamp
+        if path.read_bytes() != data:
+            raise ValueError('body readback mismatch')
+        return name
+
+    def _discard_replaced(self, c, candidates):
+        """Caller holds the SQLite writer lock. Verify ownership again after COMMIT."""
+        if not candidates:
+            return
+        owned = set()
+        names = tuple(candidates)
+        for at in range(0, len(names), 400):
+            part = names[at:at+400]
+            query = 'SELECT body_file FROM articles WHERE body_file IN (%s)' % ','.join('?'*len(part))
+            owned.update(row[0] for row in c.execute(query, part))
+        for name, stamp in candidates.items():
+            try:
+                if name not in owned and stamp and self._body_stamp(name) == stamp:
+                    (self.bodies/name).unlink(missing_ok=True)
+            except OSError:
+                c.execute('UPDATE superseded_bodies SET collect_after=? WHERE name=?',
+                          (time.time()+60,name))
+                continue
+            c.execute('DELETE FROM superseded_bodies WHERE name=? AND stamp=?', (name, stamp))
+
     def reconcile_revision(self, url, expected):
         """Repair a stale DB index only for the exact, verified durable body."""
         with self.connect() as c:
@@ -1148,8 +1295,10 @@ class ReadyStore:
             c.execute('BEGIN IMMEDIATE')
             row=c.execute("SELECT * FROM articles WHERE url=? AND state='ready' AND revision=?",
                           (url,expected)).fetchone()
-            name=hashlib.sha256(url.encode()).hexdigest()+'.json'
-            if not row or row['body_file']!=name:
+            if not row or row['body_file'] not in self._body_names(url):
+                return False
+            name=row['body_file']
+            if not self._body_stamp(name):
                 return False
             path=self.bodies / name
             try:
@@ -1172,7 +1321,10 @@ class ReadyStore:
     def publish(self, url, snapshot):
         if snapshot.get('schema') != SCHEMA or not snapshot.get('complete'):
             raise ValueError('incomplete snapshot')
-        if not snapshot.get('html') or not snapshot.get('title'):
+        def visible(text):
+            return isinstance(text, str) and bool(text.strip() and re.search(r'[^\s\u200b-\u200d\u2060\ufeff]', text))
+
+        if not visible(snapshot.get('html')) or not visible(snapshot.get('title')):
             raise ValueError('empty extracted article')
         snapshot=dict(snapshot,html=restore_image_fallbacks(snapshot['html']))
         assets = set(snapshot.get('assets') or [])
@@ -1181,6 +1333,17 @@ class ReadyStore:
         # Serialized DOM cannot retain live proxies, blob URLs, scripts or remote src attributes.
         from html.parser import HTMLParser
         class Check(HTMLParser):
+            content = False
+            hidden = 0
+
+            def handle_data(self, data):
+                if not self.hidden and not self.content and visible(data):
+                    self.content = True
+
+            def handle_endtag(self, tag):
+                if tag in ('style','template','noscript') and self.hidden:
+                    self.hidden -= 1
+
             def handle_starttag(self, tag, attrs):
                 attrs = dict(attrs)
                 if tag in ('script','iframe','object','embed') or any(k.startswith('on') for k in attrs):
@@ -1188,16 +1351,26 @@ class ReadyStore:
                 for key in ('src','poster','data-prepared-gif','data-prepared-poster'):
                     if attrs.get(key) and attrs[key] not in assets:
                         raise ValueError('unprepared media reference: '+attrs[key])
-                if attrs.get('srcset') or ('url(' in attrs.get('style','').lower()):
+                if attrs.get('srcset') or ('url(' in (attrs.get('style') or '').lower()):
                     raise ValueError('unprepared media alternative')
-        Check().feed(snapshot['html'])
-        for asset in assets:
-            path = self.asset_path(asset)
-            if not path.is_file() or path.stat().st_size == 0:
-                raise ValueError('missing asset: '+asset)
+                if tag in ('style','template','noscript'):
+                    self.hidden += 1
+                classes = (attrs.get('class') or '').split()
+                if not self.hidden and (tag in ('video','audio','svg','canvas') or
+                        (tag=='img' and (attrs.get('src') or attrs.get('data-prepared-gif'))) or
+                        'prepared-video' in classes or 'youtube-inline-card' in classes):
+                    self.content = True
+        check = Check()
+        check.feed(snapshot['html'])
+        check.close()
+        if not check.content:
+            raise ValueError('empty extracted article')
         now = time.time()*1000
-        with self.connect() as c:
-            c.execute('BEGIN IMMEDIATE')
+        with self._publication() as (c, staged):
+            for asset in assets:
+                path = self.asset_path(asset)
+                if path.is_symlink() or not path.is_file() or path.stat().st_size == 0:
+                    raise ValueError('missing asset: '+asset)
             previous = c.execute('SELECT * FROM articles WHERE url=?', (url,)).fetchone()
             if not previous:
                 raise ValueError('unknown candidate')
@@ -1235,8 +1408,8 @@ class ReadyStore:
                 release_time=0.0
             revision = self._snapshot_revision(snapshot, assets)
             snapshot = dict(snapshot, source_time=previous['source_time'], ready_time=publish_time, url=url, revision=revision)
-            name = hashlib.sha256(url.encode()).hexdigest()+'.json'
-            self.atomic(self.bodies / name, json.dumps(snapshot, ensure_ascii=False, separators=(',',':')).encode())
+            encoded = json.dumps(snapshot, ensure_ascii=False, separators=(',',':')).encode()
+            name = self._stage_body(c, staged, url, previous['body_file'], encoded)
             # The DB transaction is the only publication point, AFTER files are durable.
             c.execute("UPDATE articles SET state='ready',ready_time=?,release_time=?,body_file=?,assets=?,title=?,thumb=?,error=NULL,attempts=0,retry_at=0,schema_version=?,revision=? WHERE url=?",
                       (publish_time, release_time, name, json.dumps(sorted(assets)),snapshot['title'],snapshot['thumb'],SCHEMA,revision,url))
@@ -1762,11 +1935,11 @@ class ReadyStore:
             'videos_cached':False,
         }
 
-    def article(self, url):
+    def article(self, url, *, _recheck=True):
         # Fast path: reading an already-prepared article must never wait for a DB write.
         # The viewer renews the lease asynchronously after first paint.
         with self.connect() as c:
-            row=c.execute("""SELECT body_file FROM articles WHERE url=?
+            row=c.execute("""SELECT body_file,revision,state FROM articles WHERE url=?
               AND body_file IS NOT NULL AND ready_time IS NOT NULL
               AND (state='ready' OR state IN ('retry','preparing') OR (state='retired' AND (view_until>? OR url IN (SELECT url FROM article_owners))))
               AND schema_version>=?""", (url,time.time(),VIEW_SCHEMA_MIN)).fetchone()
@@ -1775,24 +1948,36 @@ class ReadyStore:
         try:
             path=self.bodies / row['body_file']
             st=path.stat()
-            key=(row['body_file'],st.st_mtime_ns,st.st_size)
+            key=(row['body_file'],st.st_mtime_ns,st.st_size,st.st_ino,row['revision'])
             with self._article_cache_lock:
                 cached=self._article_cache.get(key)
                 if cached is not None:
                     self._article_cache.move_to_end(key)
                     return cached
             value=json.loads(path.read_text(encoding='utf-8'))
-            if value.get('html'):
-                value['html']=restore_image_fallbacks(value['html'])
+            if (not isinstance(value, dict) or value.get('url',url)!=url or
+                    not isinstance(value.get('html'),str) or not value['html'].strip()):
+                raise ValueError('incomplete published body')
+            if _recheck and value.get('revision') and value['revision']!=row['revision']:
+                # Retry a concurrent change once; the existing HTTP conflict
+                # and reconciliation path still handles a stale index.
+                return self.article(url, _recheck=False)
+            value['html']=restore_image_fallbacks(value['html'])
             with self._article_cache_lock:
-                # One URL always uses one body filename; discard older generations of it.
+                # Reuse is bounded to two filenames per URL. Drop stale entries for this slot.
                 for old_key in [k for k in self._article_cache if k[0]==row['body_file'] and k!=key]:
                     self._article_cache.pop(old_key,None)
                 self._article_cache[key]=value
                 while len(self._article_cache)>32:self._article_cache.popitem(last=False)
             return value
         except (OSError, ValueError):
-            self.fail(url,'完成本文キャッシュが見つかりません')
+            if _recheck:
+                if row['state']=='ready':
+                    fault=self.fail(url,'完成本文キャッシュが見つかりません',
+                                    observed=(row['body_file'],row['revision']))
+                    if fault is not None:
+                        return None
+                return self.article(url, _recheck=False)
             return None
 
     def lease(self,url):
@@ -2215,7 +2400,7 @@ class ReadyStore:
 
     def audit(self):
         with self.connect() as c:
-            rows=c.execute("SELECT url,body_file,assets FROM articles WHERE state='ready'").fetchall()
+            rows=c.execute("SELECT url,body_file,assets,revision FROM articles WHERE state='ready'").fetchall()
         for row in rows:
             try:
                 assets=json.loads(row['assets'] or '[]')
@@ -2225,7 +2410,8 @@ class ReadyStore:
             except (OSError,ValueError,TypeError,json.JSONDecodeError):
                 broken=True
             if broken:
-                self.fail(row['url'],'完成キャッシュの欠損またはメタデータ破損を検出・再準備中')
+                self.fail(row['url'],'完成キャッシュの欠損またはメタデータ破損を検出・再準備中',
+                          observed=(row['body_file'],row['revision']))
 
     def initial_progress(self):
         # Read status/counts from one SQLite snapshot.  Older builds opened the
@@ -2327,7 +2513,6 @@ class ReadyStore:
         for child in self.mobile.iterdir():
             if re.fullmatch(r'[a-f0-9]{64}_w.*_q.*[.](webp|orig)',child.name):
                 variants.setdefault(child.name[:64],[]).append(child)
-        deferred_body_deletions = []
         with self.connect() as c:
             c.execute('BEGIN IMMEDIATE')
             c.execute('DELETE FROM asset_claims WHERE touched<?',(now-claim_ttl,))
@@ -2353,20 +2538,27 @@ class ReadyStore:
                 c.execute("UPDATE articles SET state='retired' WHERE url=?",(row['url'],))
             expired=c.execute("SELECT * FROM articles WHERE state='retired' AND view_until<=? AND url NOT IN (SELECT url FROM article_owners)",(now,)).fetchall()
 
-            keep=set()
-            # Rebuilds retain their previous snapshot/assets until the replacement commits.
-            for row in c.execute("SELECT assets FROM articles WHERE state IN ('ready','retry','preparing') OR (state='retired' AND (view_until>? OR url IN (SELECT url FROM article_owners)))",(now,)):
-                keep.update(json.loads(row['assets'] or '[]'))
-            # Newly downloaded assets are not yet in articles.assets, so protect explicit claims.
-            keep.update(r['path'] for r in c.execute('SELECT path FROM asset_claims WHERE touched>=?',(now-claim_ttl,)))
-
             candidates=set()
+            retired_files={}
             for row in expired:
                 candidates.update(json.loads(row['assets'] or '[]'))
-                if row['body_file'] and re.fullmatch(r'[a-f0-9]{64}\.json',row['body_file']):
-                    deferred_body_deletions.append(row['body_file'])
+                if row['body_file'] in self._body_names(row['url']):
+                    stamp=self._body_stamp(row['body_file'])
+                    if stamp:
+                        retired_files[row['body_file']]=stamp
+                        c.execute('INSERT OR REPLACE INTO superseded_bodies VALUES (?,?,?)',
+                                  (row['body_file'],stamp,now))
                 c.execute('INSERT OR IGNORE INTO raw_gc VALUES (?)',(row['url'],))
                 c.execute("UPDATE articles SET state='evicted',body_file=NULL,assets=NULL WHERE url=?",(row['url'],))
+            if expired:
+                # A failed retirement must leave its images and GIFs intact.
+                # After committing, reacquire the lock and recompute owners.
+                c.commit()
+                c.execute('BEGIN IMMEDIATE')
+            keep=set()
+            for row in c.execute("SELECT assets FROM articles WHERE state IN ('ready','retry','preparing','retired')"):
+                keep.update(json.loads(row['assets'] or '[]'))
+            keep.update(r['path'] for r in c.execute('SELECT path FROM asset_claims WHERE touched>=?',(now-claim_ttl,)))
 
             # Failed/abandoned preparations can leave assets with no article owner. Reclaim them
             # once they are no longer claimed. This prevents the media cap from filling forever.
@@ -2379,13 +2571,17 @@ class ReadyStore:
                 try:path=self.asset_path(public)
                 except ValueError:continue
                 source_hash=path.name.split('.',1)[0]
-                # File-system cleanup errors must not roll back article DB state.
+                # Leave the registered paths visible to the next sweep on
+                # failure. A new owner may claim the same image meanwhile.
                 try:
-                    path.unlink(missing_ok=True)
+                    if path.is_symlink():
+                        continue
                     for derived in variants.get(source_hash,()):
-                        derived.unlink(missing_ok=True)
+                        if not derived.is_symlink():
+                            derived.unlink(missing_ok=True)
+                    path.unlink(missing_ok=True)
                 except OSError:
-                    pass
+                    continue
                 for source in c.execute('SELECT url FROM asset_sources WHERE path=?',(public,)).fetchall():
                     if not source['url'].startswith(('data:','inline-sha256:')):
                         c.execute('INSERT OR IGNORE INTO raw_gc VALUES (?)',(source['url'],))
@@ -2399,24 +2595,12 @@ class ReadyStore:
                 if r['path'] in keep)
             gc_urls = [r['url'] for r in c.execute('SELECT url FROM raw_gc') if r['url'] not in protected]
 
-        # Only remove a body after its retirement transaction has committed.
-        # Recheck ownership under a write lock, so concurrent reprepare cannot
-        # reuse the same body filename between verification and unlink.
-        if deferred_body_deletions:
-            try:
-                with self.connect() as c:
-                    c.execute('BEGIN IMMEDIATE')
-                    for name in set(deferred_body_deletions):
-                        if c.execute('SELECT 1 FROM articles WHERE body_file=? LIMIT 1',
-                                     (name,)).fetchone():
-                            continue
-                        try:
-                            (self.bodies/name).unlink(missing_ok=True)
-                        except OSError:
-                            pass
-            except sqlite3.OperationalError:
-                # Defer deletion rather than risking an unowned-but-live file.
-                pass
+            # Only committed, still unowned files of the recorded generation.
+            replaced=dict(c.execute('SELECT name, stamp FROM superseded_bodies WHERE collect_after<=? ORDER BY collect_after LIMIT 64',(now,)))
+            # Newly expired rows keep their existing same-pass cleanup.
+            # The batch cap applies only to the delayed or retry backlog.
+            replaced.update(retired_files)
+            self._discard_replaced(c, replaced)
         return gc_urls
 
     def maintain_if_due(self, min_interval=30.0):
