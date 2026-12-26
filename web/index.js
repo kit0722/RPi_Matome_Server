@@ -2303,11 +2303,19 @@ prevBtn.addEventListener("click", () => setPage(currentPage - 1));
 nextBtn.addEventListener("click", () => setPage(currentPage + 1));
 prevBtnBottom.addEventListener("click", () => setPage(currentPage - 1));
 nextBtnBottom.addEventListener("click", () => setPage(currentPage + 1));
+// Keep Safari's delayed correction only until the next intentional action.
+// Never let a timer from an older page override a newer navigation.
+let pendingListTop = null;
+function releaseListTop() { pendingListTop = null; }
+for (const event of ['pointerdown', 'touchmove', 'wheel', 'keydown']) {
+  document.addEventListener(event, releaseListTop, {capture:true, passive:true});
+}
+
 function forceLatestListTop() {
-  // v0.1.78: iPhoneではleftPaneではなくwindow/bodyが実際のスクロール本体。
-  // 新着一覧の描画によるSafariのスクロールアンカー復元にも負けないよう、
-  // 直後・次フレーム・少し後の複数回、最新スレタイ位置（ページ先頭）へ戻す。
+  // The phone scrolls the document. Tablets and desktop use the left pane.
+  const request = pendingListTop = {until: performance.now() + 245};
   const jump = () => {
+    if (pendingListTop !== request || performance.now() > request.until) return;
     try { leftPaneEl?.scrollTo?.({top: 0, left: 0, behavior: "auto"}); } catch {}
     try { window.scrollTo({top: 0, left: 0, behavior: "auto"}); } catch { try { window.scrollTo(0, 0); } catch {} }
     try { if (document.scrollingElement) document.scrollingElement.scrollTop = 0; } catch {}
@@ -2320,7 +2328,10 @@ function forceLatestListTop() {
     requestAnimationFrame(jump);
   });
   setTimeout(jump, 80);
-  setTimeout(jump, 220);
+  setTimeout(() => {
+    jump();
+    if (pendingListTop === request) releaseListTop();
+  }, 220);
 }
 
 function resetToLatestView() {

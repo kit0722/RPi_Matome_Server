@@ -240,8 +240,9 @@ body.split-dragging {
   padding: 9px 8px;
   border-bottom: 1px solid #e9e9e9;
   border-radius: 8px;
-  content-visibility: auto;
-  contain-intrinsic-size: 92px;
+  /* A page holds at most 100 titles. Measure the real row height so a
+     jump to a distant title cannot change the scroll range mid-gesture. */
+  content-visibility: visible;
 }
 .item:hover { background: #fafafa; }
 .item.selected {
