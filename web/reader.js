@@ -1248,7 +1248,7 @@ function expandDirectVideoLinks(root=document) {
   removeDuplicateVideoMedia(root);
 }
 
-async function expandImgurLinks(root=document) {
+async function expandImgurLinks(root=document,previews=null) {
   const links = [...root.querySelectorAll('a[href]')].filter(a => isImgurPageUrl(a.href || a.getAttribute('href') || ''));
   for (const a of links) {
     if (a.dataset.imgurPreviewDone === "1") continue;
@@ -1268,6 +1268,13 @@ async function expandImgurLinks(root=document) {
     img.decoding = 'async';
     img.referrerPolicy = 'no-referrer';
     img.dataset.imgurPreview = '1';
+    if(previews){
+      // Keep the canonical source while the worker displays a local proxy.
+      // This page link has already been expanded and needs no second preview.
+      img.dataset.original=src;
+      a.dataset.directImageExpanded='1';
+      previews.set(imgurIdFromUrl(a.href),img);
+    }
     box.appendChild(img);
 
     // Put the preview directly below the Imgur link without changing the link itself.
@@ -6505,6 +6512,87 @@ function sanitizeRequiredFirstReply(raw, baseUrl) {
   return clone;
 }
 
+// Kanasoku splits one thread across two article-body sections. Selecting
+// just the longer half drops the "2" needed to delimit the first bare "1".
+function splitKanasokuImages(doc,base,title){
+  if(!PREPARING || mediaHost(base)!=='kanasoku.info')return null;
+  const parts=[...doc.querySelectorAll('.article-body > .article-body-inner')];
+  if(parts.length!==2 || parts[0].parentElement.parentElement!==parts[1].parentElement.parentElement ||
+     parts.some(el=>el.closest('nav,aside,footer,.related-articles,.comments,[hidden]')))return null;
+  const more=parts[1].querySelector(':scope > .article-body-more');
+  if(!more || parts[0].querySelector('.article-body-more'))return null;
+  const starts=el=>[...el.querySelectorAll(':scope > div.num')].map(n=>rawReplyMarkerNumber(n,true));
+  const first=starts(parts[0]), rest=starts(more), numbers=first.concat(rest);
+  if(first[0]!==1 || first[1]!==2 || !rest.length || numbers.some(n=>!n) ||
+     new Set(numbers).size!==numbers.length)return null;
+  const ids=new Set();
+  const joined=doc.createElement('div');
+  for(const part of [parts[0],more]){
+    const embeds=[...part.querySelectorAll('blockquote.imgur-embed-pub[data-id]')];
+    if(!embeds.length)return null;
+    for(const post of embeds){
+      const id=post.dataset.id;
+      const a=post.querySelector(':scope > a[href]');
+      if(!/^[A-Za-z0-9]{4,12}$/.test(id) || ids.has(id) || !a ||
+         post.closest('aside,footer,nav,.ad,[hidden]') || post.querySelectorAll('a').length!==1 ||
+         absUrl(a.getAttribute('href'),base)!=='https://imgur.com/'+id)return null;
+      ids.add(id);
+    }
+    joined.append(part.cloneNode(true));
+  }
+  const box=prepareCandidate(joined,base,title);
+  const ordered=rawReplyMarkerLeaves(box,true).map(m=>rawReplyMarkerNumber(m,true));
+  let index=0;
+  for(const marker of ordered)if(marker===numbers[index])index++;
+  if(!firstReplySlice(box) || index!==numbers.length)throw new Error('カナ速の分割レスが本文抽出中に欠落しました');
+  return {box,ids,previews:new Map()};
+}
+
+// A NEWS4VIP article may consist of official quotes and the author's photos.
+// Only use this rescue after normal selection rejected the whole article.
+function quotedNews4vipBody(doc,base,title){
+  if(!PREPARING || !isNews4vipQualityUrl(base))return null;
+  if(!/^\/archives\/\d+\.html$/.test(new URL(base).pathname))return null;
+  const scopes=doc.querySelectorAll('.article-body-more');
+  if(scopes.length!==1)return null;
+  const scope=scopes[0], article=scope.closest('.article-body-inner,.article-body')||scope;
+  if(replySignalCount(article) || firstReplySlice(article))return null;
+  const quotes=[...scope.querySelectorAll(':scope > div > blockquote.twitter-tweet')];
+  if(quotes.length<8 || quotes.length>32 || scope.querySelectorAll('blockquote').length!==quotes.length)return null;
+  const permalink=/^https:\/\/(?:www\.)?(?:x|twitter)\.com\/[a-z0-9_]{1,15}\/status\/(\d{8,21})(?:[?#][^\s]*)?$/i;
+  const hidden=el=>/display\s*:\s*none|visibility\s*:\s*hidden/i.test(el.getAttribute('style')||'');
+  const ids=new Set();
+  for(const post of quotes){
+    if(post.parentNode!==quotes[0].parentNode ||
+       post.closest('nav,footer,aside,form,.adsbygoogle,.related-articles,.ad,.comments,[hidden],[aria-hidden="true"]'))return null;
+    const text=post.querySelector(':scope > p');
+    const links=post.querySelectorAll('a[href]');
+    if(links.length!==1 || !text || !cleanText(text.textContent) ||
+       post.querySelector('script,style,[hidden],[aria-hidden="true"],iframe,form,img') ||
+       [scope,post.parentNode,post,text,...post.querySelectorAll('[style]')].some(hidden))return null;
+    const match=permalink.exec(links[0].getAttribute('href'));
+    if(!match || ids.has(match[1]))return null;
+    ids.add(match[1]);
+  }
+  const box=prepareCandidate(scope,base,title);
+  if(!box || replySignalCount(box))return null;
+  const found=new Set();
+  for(const a of box.querySelectorAll('a[href]')){
+    const href=a.getAttribute('href');
+    if(a.querySelector('img') && /^https?:\/\/livedoor\.blogimg\.jp\/[^?#]+\.(?:jpe?g|webp|png|gif)(?:[?#][^\s]*)?$/i.test(href))continue;
+    const id=permalink.exec(href)?.[1];
+    if(!ids.has(id) || found.has(id))return null;
+    found.add(id);
+  }
+  if(found.size!==ids.size)return null;
+  // Keep each tweet as an independent article item. A single wrapper
+  // around all its links is indistinguishable from a footer to old readers.
+  const parent=box.querySelector(':scope > div > blockquote')?.parentElement;
+  if(!parent || parent.querySelectorAll(':scope > blockquote').length!==ids.size)return null;
+  parent.replaceWith(...parent.childNodes);
+  return {box,ids:[...ids]};
+}
+
 function preparedEditorialBody(doc,base){
   if(!PREPARING)return null;
   if(isAlfalfalfaUrl(base)){
@@ -6645,7 +6733,7 @@ function canonicalMediaKey(raw='') {
     return x.toString();
   }catch{return u;}
 }
-function dedupeArticleMedia(root){
+function dedupeArticleMedia(root,keepImgurLinks=false){
   if(!root)return;
   // X cards/blockquote/placeholders: same status id only once. Generated static card wins by DOM order.
   const xseen=new Set();
@@ -6689,6 +6777,12 @@ function dedupeArticleMedia(root){
     const scoped=replyKey(img)+'|'+key;
     if(seen.has(scoped)){img.remove();continue;}seen.add(scoped);
   }
+  // The first-reply integrity check compares source URLs. Leave a resolved
+  // Imgur link in place until after that check, or it restores the raw links
+  // in place of their already prepared images.
+  if(!keepImgurLinks)removeResolvedImgurLinks(root);
+}
+function removeResolvedImgurLinks(root){
   // Imgur page-link + resolved/direct image: once the image exists, keep the image and drop the redundant page link.
   const imgurImageKeys=new Set([...root.querySelectorAll('img')].map(img=>canonicalMediaKey(img.getAttribute('data-original')||img.getAttribute('data-src')||img.currentSrc||img.src||img.getAttribute('src')||'')).filter(k=>k.startsWith('imgur:')));
   for(const a of [...root.querySelectorAll('a[href]')]){
@@ -7321,8 +7415,12 @@ async function extractArticle() {
       if (second && (simpleReplyCount(second) > bestSimple || cleanText(second.textContent).length > cleanText(best?.textContent).length*2)) best=second;
     }
   }
+  const kanasoku=splitKanasokuImages(doc,finalUrl,title);
+  if(kanasoku)best=kanasoku.box;
   const editorial=preparedEditorialBody(doc,finalUrl);
   if(editorial)best=editorial;
+  const quotedNews=!best && quotedNews4vipBody(doc,finalUrl,title);
+  if(quotedNews)best=quotedNews.box;
   if (!best) throw new Error("本文を見つけられませんでした。");
 
   // Once the complete source thread was found, never mark a reply-1-only
@@ -7431,11 +7529,11 @@ async function extractArticle() {
     throw new Error("本文抽出結果が短すぎます。");
   }
 
-  await expandImgurLinks(contentEl);
+  await expandImgurLinks(contentEl,kanasoku?.previews);
   await expandDirectImageLinks(contentEl);
   try { expandYouTubeLinks(contentEl); } catch {}
   try { expandDirectVideoLinks(contentEl); removeDuplicateVideoMedia(contentEl); } catch {}
-  try { dedupeArticleMedia(contentEl); } catch {}
+  try { dedupeArticleMedia(contentEl,!!kanasoku); } catch {}
   // Run the reply-1 integrity check AFTER page stitching, expansion and dedupe.
   // Those late steps may remove media that was present at candidate-selection time.
   if(PREPARING && protectedRawFirst){
@@ -7456,6 +7554,7 @@ async function extractArticle() {
        (source.video && !final.video) || (source.x && !final.x))
       throw new Error('レス1の本文・画像・動画が失われました。再準備します。');
   }
+  if(kanasoku)removeResolvedImgurLinks(contentEl);
   if(PREPARING && is1000mgUrl(finalUrl)){
     const sourceCount=Number(site1000mgRoot?.dataset.site1000mgSourceMedia||0);
     const readyCount=contentEl.querySelectorAll('video,iframe,.prepared-video,.youtube-inline-card,.x-static-card,a[data-video-embed-fallback],a[href*="video.twimg.com"],a[href*="youtube.com"],a[href*="youtu.be"],a[href*="vimeo.com"],a[href*="streamable.com"],a[href*="x.com/"],a[href*="twitter.com/"]').length;
@@ -7514,7 +7613,7 @@ async function extractArticle() {
     restoreArticleTweets(contentEl,doc,finalUrl);
   }
   const jinPostIds=PREPARING&&restoreJin115NestedPosts(contentEl,doc,finalUrl);
-  if (PREPARING) return await prepareSnapshot({title,finalUrl,date,jinPostIds,
+  if (PREPARING) return await prepareSnapshot({title,finalUrl,date,jinPostIds,newsPostIds:quotedNews?.ids,kanasoku,
     thumb:metaContent(doc,['meta[property="og:image"]','meta[name="twitter:image"]'])});
   initHoverGifs(contentEl);
   for (const img of contentEl.querySelectorAll("img")) {

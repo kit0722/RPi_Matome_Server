@@ -675,9 +675,17 @@ async function prepareSnapshot(info) {
   cleanupXEmbedDuplicates(root);
   if(!cleanText(root.textContent)&&!root.querySelector('img[src],video,audio,iframe[src],.prepared-video,.youtube-inline-card'))
     throw new Error('整形後の本文が空です。既存の完成本文を維持して再試行します。');
-  if(info.jinPostIds?.length){
+  if(info.kanasoku){
+    for(const id of info.kanasoku.ids){
+      const image=info.kanasoku.previews.get(id);
+      if(!image || !root.contains(image) || !image.getAttribute('src')?.startsWith('/prepared/assets/'))
+        throw new Error('カナ速の埋め込み画像が整形中に失われました');
+    }
+  }
+  if(info.jinPostIds?.length || info.newsPostIds?.length){
     const found=new Set([...root.querySelectorAll('.x-static-card[data-x-static-url],.x-fallback-card a[href]')].map(e=>xStatusId(e.dataset.xStaticUrl||e.href)));
-    if(info.jinPostIds.some(id=>!found.has(id)))throw new Error('JINの複数X投稿が整形中に失われました');
+    if(info.jinPostIds?.some(id=>!found.has(id)))throw new Error('JINの複数X投稿が整形中に失われました');
+    if(info.newsPostIds?.some(id=>!found.has(id)))throw new Error('NEWS4VIPの複数X投稿が整形中に失われました');
   }
   inheritQualityReplyInk(root,info.finalUrl);
   const makeNoImageThumb=()=>prepareBlob(new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#eee"/><text x="160" y="96" text-anchor="middle" fill="#777" font-size="24">画像なし</text></svg>'],{type:'image/svg+xml'}));
