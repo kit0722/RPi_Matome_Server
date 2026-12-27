@@ -3401,6 +3401,76 @@ function pickJin115ArticleRoot(doc, baseUrl="") {
   return best;
 }
 
+// Some JIN book lists start with a short campaign quote. The following
+// sibling quotes each pair book names with first-party covers. Do not copy
+// the shop links, original markup, standalone promotions or event handlers.
+function restoreJin115BookGroups(root,doc,title,base) {
+  if(!PREPARING || !isJin115Url(base) || !/セール|全巻/.test(title) ||
+     !/書籍|コミック|漫画|マンガ|全巻|[0-9０-９]+巻|Kindle/i.test(title))return;
+  const parts=doc.querySelectorAll('#contents > .article > .article_bodymore');
+  if(parts.length!==1 || root.querySelector('[data-jin-book-groups]'))return;
+  const more=parts[0];
+  const quotes=more.querySelectorAll(':scope > blockquote');
+  if(!quotes.length || quotes.length>20)return;
+  // In the single-list template the heading can survive without the books.
+  // Keep b294's long, labelled list requirement for that case.
+  const single=quotes.length===1 && cleanText(quotes[0].textContent).length>=100 &&
+    cleanText(quotes[0].querySelector('b')?.textContent||'').length>=8 &&
+    quotes[0].querySelector('a[href^="https://www.amazon.co.jp/amz-books/"],a[href^="https://amazon.co.jp/amz-books/"]') &&
+    quotes[0].querySelectorAll('a[href*="amazon.co.jp/dp/"]').length>=3;
+  if(quotes.length===1 && !single)return;
+  const seen=new Set(),groups=[];
+  for(const q of quotes){
+    const rows=new Map();
+    for(const a of q.querySelectorAll('a[href]')){
+      if(a.closest('blockquote')!==q || a.closest('aside,footer,nav,form,.adsbygoogle,[hidden]'))continue;
+      const match=/^https:\/\/(?:www\.)?amazon\.co\.jp\/(?:[^/?#]+\/)?dp\/([a-z0-9]{10})(?:[/?#]|$)/i.exec(a.getAttribute('href'));
+      if(!match)continue;
+      const key=match[1].toUpperCase();
+      if(seen.has(key) || rows.has(key))continue;
+      const image=a.querySelector('img');
+      if(!image || image.closest('[hidden]'))continue;
+      const cover=image.getAttribute('src')||'';
+      if(!/^https:\/\/livedoor\.blogimg\.jp\/jin115\/imgs\/(?:[\w-]+\/)*[\w-]+\.(?:jpeg|jpg|png|webp)$/i.test(cover))continue;
+      const label=a.querySelector('b,strong');
+      if(!label || label.closest('[hidden]') || label.querySelector('script,style,iframe,form,[hidden]'))continue;
+      const name=cleanText(label.textContent||'');
+      if(!name || name.length>160 || /https?:|広告|スポンサーリンク|購入はこちら|アフィリエイト/i.test(name))continue;
+      rows.set(key,{name,cover});
+    }
+    if(rows.size<3)continue;
+    for(const key of rows.keys())seen.add(key);
+    groups.push([...rows.values()]);
+  }
+  if(groups.length<(single?1:2) || seen.size>100)return;
+  const body=document.createElement('div');
+  if(groups.length>1)body.dataset.jinBookGroups='1';
+  body.dataset.requiredReply='1';
+  const existing=new Set([...root.querySelectorAll('img')].filter(img=>!img.closest('a[href]'))
+    .flatMap(img=>[img.getAttribute('src'),img.dataset.src]));
+  const current=cleanText(root.textContent);
+  for(const group of groups){
+    const section=document.createElement('section');
+    for(const {name,cover} of group){
+      // Different editions can share a cover. Keep each title, even if only
+      // one bitmap needs to be added. The single-list path may already have both.
+      if(existing.has(cover) && current.includes(name))continue;
+      const label=document.createElement('b');
+      label.textContent=name;
+      section.append(label,document.createElement('br'));
+      if(existing.has(cover))continue;
+      const img=document.createElement('img');
+      img.alt='作品一覧の画像';
+      img.dataset.requiredMedia='1';
+      img.dataset.src=cover;
+      section.append(img,document.createElement('br'));
+      existing.add(cover);
+    }
+    if(section.childElementCount)body.append(section);
+  }
+  if(body.childElementCount)root.append(body);
+}
+
 function makeJin115BodyBundle(doc) {
   if(!doc?.body)return null;
   // v0.1.94: JIN実ページは article_body と article_bodymore をDOM順に連結して固定採用。
@@ -7439,7 +7509,10 @@ async function extractArticle() {
       }
     }
   }
-  if(PREPARING)restoreArticleTweets(contentEl,doc,finalUrl);
+  if(PREPARING){
+    restoreJin115BookGroups(contentEl,doc,title,finalUrl);
+    restoreArticleTweets(contentEl,doc,finalUrl);
+  }
   const jinPostIds=PREPARING&&restoreJin115NestedPosts(contentEl,doc,finalUrl);
   if (PREPARING) return await prepareSnapshot({title,finalUrl,date,jinPostIds,
     thumb:metaContent(doc,['meta[property="og:image"]','meta[name="twitter:image"]'])});
