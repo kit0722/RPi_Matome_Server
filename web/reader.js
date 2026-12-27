@@ -3502,7 +3502,56 @@ function makeJin115BodyBundle(doc) {
   return wrap;
 }
 
-function makeItsokuBodyBundle(doc, title='') {
+// On dedicated IT速報 book lists the title itself lives in the shop link.
+// Recover plain titles in the detached candidate before the usual ad filter.
+// Never promote a generic product card, tracking link or retailer image.
+function itsokuBookNames(body,heading,title,base){
+  if(!PREPARING || !/^https:\/\/(?:www\.)?itsoku\.org\/archives\/\d+\.html(?:[?#]|$)/i.test(base) ||
+     !heading || !body || !/Kindle/i.test(title) || !/セール/.test(title) ||
+     /【(?:PR|広告)】|スポンサー|タイアップ|\[PR\]/i.test(title))return null;
+  const actual=rabbitTitleKey(cleanText(heading.textContent));
+  const expected=rabbitTitleKey(String(title).replace(/\s*[:：|｜-]\s*IT速報\s*$/i,''));
+  if(!actual || actual!==expected)return null;
+  const hidden=node=>{
+    for(let p=node;p;p=p.parentElement){
+      if(p.matches('[hidden],[inert],[aria-hidden="true" i],aside,footer,nav,form,template,.adsbygoogle') ||
+         /^(none)$/i.test(p.style.display) || /^(hidden|collapse)$/i.test(p.style.visibility) ||
+         p.style.opacity==='0')return true;
+    }
+    return false;
+  };
+  if(hidden(heading) || hidden(body) ||
+     body.querySelector('.t_b,.t_h,.resBody,blockquote,iframe,video,[data-required-reply]'))return null;
+  const cards=[...body.querySelectorAll(':scope > div.amazon')];
+  const lead=body.querySelector(':scope > p');
+  if(cards.length<5 || cards.length>50 || !lead || hidden(lead) ||
+     !(lead.compareDocumentPosition(cards[0]) & Node.DOCUMENT_POSITION_FOLLOWING))return null;
+  // Leave mixed paragraphs, illustrations and independent links to normal extraction.
+  if(lead.querySelector(':not(br,a)') || lead.querySelectorAll('a').length>1 ||
+     [...lead.querySelectorAll('a')].some(a=>!/^https:\/\/(?:www\.)?amazon\.co\.jp\//i.test(a.getAttribute('href')||'')))return null;
+  const intro=cleanText([...lead.childNodes].filter(n=>n.nodeType===3).map(n=>n.textContent).join(' '));
+  if(intro.length<40 || intro.length>1200 || !/Kindle/i.test(intro) || !/セール|対象|割引|還元/.test(intro) ||
+     /https?:|www\.|tag=|アフィリエイト|広告|スポンサー|タイアップ|【PR】|\[PR\]/i.test(intro))return null;
+  const code=a=>/^https:\/\/(?:www\.)?amazon\.co\.jp\/(?:[^/?#]+\/)?dp\/([a-z0-9]{10})\/?(?:[?#]|$)/i
+      .exec(a.getAttribute('href')||'')?.[1].toUpperCase();
+  const names=new Map();
+  for(const card of cards){
+    const labels=card.querySelectorAll(':scope > .itemTitle > a[href]');
+    const anchors=[...card.querySelectorAll('a[href]')];
+    const label=labels[0],cover=anchors.find(a=>a!==label);
+    if(labels.length!==1 || anchors.length!==2 || !cover?.querySelector('img') || label.children.length ||
+       hidden(label) || hidden(cover) || card.querySelector('script,style,template,form'))return null;
+    const key=code(label),name=cleanText(label.textContent);
+    if(!key || code(cover)!==key || !name || name.length>160 ||
+       /https?:|www\.|広告|スポンサーリンク|購入はこちら|アフィリエイト|tag=|[<>]/i.test(name))return null;
+    if(names.has(key) && names.get(key)!==name)return null;
+    names.set(key,name);
+  }
+  if(names.size<5)return null;
+  return {names:[...names.values()],intro};
+}
+
+function makeItsokuBodyBundle(doc, title='', base='') {
   if(!doc?.body)return null;
   const wanted=rabbitTitleKey(title);
   let titleNode=null;
@@ -3525,7 +3574,36 @@ function makeItsokuBodyBundle(doc, title='') {
   }
   if(!parts.length)return null;
   parts.sort((a,b)=>(a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING)?-1:1);
-  const wrap=doc.createElement('div');wrap.dataset.itsokuBodyBundle='1';for(const el of parts)wrap.appendChild(el.cloneNode(true));return wrap;
+  const wrap=doc.createElement('div');
+  wrap.dataset.itsokuBodyBundle='1';
+  const lists=entry?.querySelectorAll('.article-body > .article-body-inner');
+  const books=lists?.length===1 && parts.length===1 && parts[0]===lists[0] &&
+    itsokuBookNames(lists[0],entry.querySelector('h1.article-title'),title,base);
+  for(const el of parts){
+    const copy=el.cloneNode(true);
+    if(books){
+      const lead=copy.querySelector(':scope > p');
+      lead.textContent=books.intro;
+      const items=copy.querySelectorAll(':scope > div.amazon');
+      // The short affiliate notice belongs to the outgoing links.
+      for(const note of copy.querySelectorAll(':scope > p')){
+        if(note===lead || !(note.compareDocumentPosition(items[0]) & Node.DOCUMENT_POSITION_FOLLOWING))continue;
+        const label=cleanText(note.textContent);
+        if(label.length<=100 && /広告|アフィリエイト|スポンサーリンク/.test(label) &&
+           !note.querySelector('img,iframe,video,blockquote'))note.remove();
+      }
+      const list=doc.createElement('ol');
+      for(const name of books.names){
+        const row=doc.createElement('li');
+        row.textContent=name;
+        list.append(row);
+      }
+      items[0].before(list);
+      for(const item of items)item.remove();
+    }
+    wrap.append(copy);
+  }
+  return wrap;
 }
 
 function rabbitTitleKey(text) {
@@ -7369,7 +7447,7 @@ async function extractArticle() {
   // Import those comments after body selection so a comment-heavy page cannot disturb body scoring.
   if (isVipperOreUrl(finalUrl)) { try { await augmentVipperOreCommentDocument(doc, finalUrl); } catch {} }
   const itaiRoot = isItaiNewsUrl(finalUrl) ? makeItaiNewsBodyBundle(doc, title) : null;
-  const itsokuRoot = isItsokuUrl(finalUrl) ? makeItsokuBodyBundle(doc, title) : null;
+  const itsokuRoot = isItsokuUrl(finalUrl) ? makeItsokuBodyBundle(doc, title, finalUrl) : null;
   const esuteruRoot = isEsuteruUrl(finalUrl) ? makeEsuteruBodyBundle(doc, title) : null;
   const gossipRoot = isGossip1Url(finalUrl) ? makeGossip1BodyBundle(doc, title) : null;
   const hamusokuRoot = isHamusokuUrl(finalUrl) ? (()=>{
