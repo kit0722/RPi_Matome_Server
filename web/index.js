@@ -531,8 +531,95 @@ function tightCardForAnchor(anchor, timeRe, maxDepth=9) {
   return best;
 }
 
+// Current aggregator pages have separate fields for the title, site and time.
+// A snippet, preview or other row can contain a different time or a site link.
+function onlyField(row, selector) {
+  const fields = row.querySelectorAll(selector);
+  if (fields.length !== 1 || fields[0].closest('[hidden],[aria-hidden="true"]')) return null;
+  return fields[0];
+}
+
+function antennaTime(value, iso=false) {
+  // NewSoku and MatomeAnt use Japan time; Owata embeds an absolute timestamp.
+  const m = iso
+    ? value.match(/^(20\d\d-\d\d-\d\d)T(\d\d:\d\d:\d\d)(\.\d{3})?(Z|\+09:00)$/)
+    : value.match(/^(20\d\d(?:-\d\d-\d\d|\/\d\d\/\d\d)) (\d\d:\d\d(?::\d\d)?)$/);
+  if (!m) return NaN;
+  const date = m[1].replaceAll('/', '-') + 'T' + m[2] + (m[2].length === 5 ? ':00' : '');
+  const wall = Date.parse(date + (m[3] || '') + 'Z');
+  if (!Number.isFinite(wall) || new Date(wall).toISOString().slice(0,19) !== date) return NaN;
+  return m[4] === 'Z' ? wall : wall - 9 * 3600000;
+}
+
+function antennaArticle(anchor, site, feed, base) {
+  const raw = anchor.getAttribute('href') || '';
+  const root = new URL(feed.url);
+  // Different blogs may share a host. Match the complete registered blog path.
+  const dir = root.pathname.endsWith('/index.rdf') ? new URL('.',root).pathname : '/';
+  let link;
+  try {
+    link = new URL(raw, base);
+    if (link.username || link.password || link.port) return '';
+    if (base === NEW_SOKU && link.origin === new URL(base).origin) {
+      // The current /r.php row carries the public article path after a protocol
+      // marker. Never follow the intermediary or use its opaque prefix as a URL.
+      if (link.pathname !== '/r.php' || link.hash || [...link.searchParams].length !== 1) return '';
+      const m = (link.searchParams.get('url') || '').match(
+        /^[a-zA-Z0-9_+/-]{1,160}={0,2}-prtcl-([sp])\.([a-z0-9.-]+)(\/(?:[\w-]+\/){0,4}[\w-]+\.html)$/);
+      if (!m) return '';
+      const home = new URL(site.getAttribute('href'), base);
+      if (home.username || home.password || home.port || home.search || home.hash ||
+          home.protocol !== (m[1] === 's' ? 'https:' : 'http:') ||
+          home.hostname !== root.hostname || home.hostname !== m[2] || home.pathname !== dir) return '';
+      link = new URL(m[3], home);
+    }
+    if (base === MATOMEANT && anchor.hasAttribute('data-real') &&
+        new URL(anchor.getAttribute('data-real'),base).href !== link.href) return '';
+  } catch { return ''; }
+  if (!/^https?:$/.test(link.protocol) || link.hostname !== root.hostname ||
+      !link.pathname.startsWith(dir) || link.pathname === dir || link.pathname === root.pathname) return '';
+  return canonicalUrl(link.href);
+}
+
+function antennaRows(rows, base, origin, timeTrust) {
+  const items = [], seen = new Set(), now = Date.now();
+  for (const row of rows) {
+    if (row.closest('[hidden],[aria-hidden="true"]')) continue;
+    let anchor, site, stamp;
+    if (base === NEW_SOKU) {
+      anchor = onlyField(row, '.list_line_li_articletitle a[href]');
+      site = onlyField(row, '.list_line_li_blogservice a[href]');
+      stamp = antennaTime(cleanText(onlyField(row, '.list_line_li_date')?.textContent));
+    } else if (base === OWATA) {
+      anchor = onlyField(row, 'a[data-one-action][href]');
+      site = onlyField(row, 'a[href]:not([data-one-action])');
+      stamp = antennaTime(onlyField(row, 'time[datetime]')?.getAttribute('datetime') || '', true);
+    } else {
+      anchor = onlyField(row, '.title-wrap a[href]');
+      site = onlyField(row, '.c-site a[href]');
+      const pub = onlyField(row, '.old-flag[data-pub]')?.getAttribute('data-pub') || '';
+      if (pub.slice(11,16) !== cleanText(onlyField(row, '.c-time')?.textContent)) continue;
+      stamp = antennaTime(pub);
+    }
+    if (!anchor || !site || !looksLikeArticleTitle(anchor.textContent) || !Number.isFinite(stamp) ||
+        stamp > now || now - stamp > 7 * 86400000) continue;
+    const source = canonicalAllowedSource(site.textContent);
+    const feed = EXTRA_FEEDS.find(f => f.name === source);
+    if (!feed) continue;
+    const link = antennaArticle(anchor, site, feed, base);
+    if (!link || seen.has(link)) continue;
+    seen.add(link);
+    items.push({title:cleanText(anchor.textContent), link, source, timestamp:stamp,
+                time:jstTime(stamp), origin, timeTrust});
+  }
+  return items;
+}
+
 function parseNewSoku(html) {
   const doc = new DOMParser().parseFromString(html, "text/html");
+  if (doc.querySelector('tr.list_line_li .list_line_li_articletitle')) {
+    return antennaRows(doc.querySelectorAll('tr.list_line_li'), NEW_SOKU, 'ニュー速', 3);
+  }
   const items = [];
   const seen = new Set();
   const baseDate = pageDateParts(doc);
@@ -588,6 +675,9 @@ function parseNewSoku(html) {
 
 function parseMatomeAnt(html) {
   const doc = new DOMParser().parseFromString(html, "text/html");
+  if (doc.querySelector('.row-item .old-flag[data-pub]')) {
+    return antennaRows(doc.querySelectorAll('.row-item'), MATOMEANT, 'まとめあんてな', 2);
+  }
   const items = [];
   const seen = new Set();
   const ownHost = new URL(MATOMEANT).hostname;
@@ -637,6 +727,9 @@ function parseMatomeAnt(html) {
 
 function parseOwata(html) {
   const doc = new DOMParser().parseFromString(html, "text/html");
+  if (doc.querySelector('ul.feed-rows > li a[data-one-action]')) {
+    return antennaRows(doc.querySelectorAll('ul.feed-rows > li'), OWATA, 'オワタあんてな', 4);
+  }
   const items = [];
   const seen = new Set();
   const ownHost = new URL(OWATA).hostname;
@@ -2821,10 +2914,14 @@ function consumeMobileLastOpenedRead() {
   return true;
 }
 
-consumeMobileLastOpenedRead();
-void syncSharedReads({rerender:true});
+// The collection worker only parses sources. It must not publish or import
+// reader history, or clear a search when its browser context resumes.
 const _returningToIndex = sessionStorage.getItem('matomeRestorePending') === '1';
-if (!_returningToIndex) resetToLatestView();
+if (!WORKER_MODE) {
+  consumeMobileLastOpenedRead();
+  void syncSharedReads({rerender:true});
+  if (!_returningToIndex) resetToLatestView();
+}
 statusEl.textContent = _returningToIndex ? "前回位置を復元中..." : "起動更新中...";
 updatedEl.textContent = "";
 showUpdateBadge(lastListDisplayTime());
@@ -2902,6 +2999,7 @@ function refreshMobileReadHidingOnReturn() {
 
 let lastDeviceResumeSyncAt=0;
 function syncOnDeviceResume(){
+  if (WORKER_MODE) return;
   const now=Date.now();
   if(now-lastDeviceResumeSyncAt<450)return;
   lastDeviceResumeSyncAt=now;
@@ -2936,6 +3034,7 @@ window.addEventListener('message',e=>{
 
 // Chromeの「戻る」でBFCacheから復元された時も、画像取得キューを再確認する。
 window.addEventListener("pageshow", e => {
+  if (WORKER_MODE) return;
   refreshMobileReadHidingOnReturn();
   void syncSharedReads({rerender:true});
   void checkForNewOnly(false,true);

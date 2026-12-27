@@ -13,6 +13,7 @@ ChatGPT・Codex・Claude・手動担当で同じ検査を使う。開発開始�
 - モバイル一覧は [長い見出しと5ch勢いの検査](tests/EDGE_311.md) で文字とタップ先の重なり、非表示時の幅、タブレットの表示を確認する。
 - 新着の公開時刻は [DB遅延の検査](tests/CLOCK_310.md) に従って別接続から検査する。書き込み完了前と接続終了後の遅延を混同しない。
 - ページ切り替え後の一覧の位置は [ジェスチャー検査](tests/SCROLL_309.md) で確認する。最初に先頭へ戻ること、その後の移動を維持することの両方が必要。
+- 集約サイトの新着が少ない時は[記事の参照先と日時の照合](tests/ANTENNA_315.md)を参照し、`~/.local/bin/kit-ssd-run browser --seconds 180 tests/antenna_rows.playwright.cjs` で確認する。候補数、本文の保存、公開とiPhoneの保存は分けて判定する。
 - RSSの取得・再接続は [正常なフィードの保持](tests/FEEDS_308.md) で確認する。HTTP 200、古いキャッシュでの復旧、新たな記事の保存を区別する。
 - 本文の作り直し・画像整理は [並行更新と失敗の回帰検査](tests/BODY_305.md)、広告・写真・返信と資材更新は [本文の回帰検査](tests/PHOTOS_306.md)、公開間隔と手動操作の競合は [時刻の回帰検査](tests/TIMING_307.md)、大量記事の更新は [実時間の回帰検査](tests/SOAK_304.md) を使う。運用先へ一覧や消費の要求を送信しない。
 - iOS側は `/Volumes/KIT-SSD/KIT-Mini/Projects/Mac-Development/KIT-Regression-01a2b0b5/kit-tool/mac/regression/検査.command matome`。保存先は同じ検査ルートの `results/<実行ID>/`。[共通手順](https://github.com/kit0722/kit-tool/tree/dev/guide-audit-01a2b0b5/mac/regression)の候補指定はiOSのリポジトリを使う。Piの検査や背景保存確認とは合否を分ける。
