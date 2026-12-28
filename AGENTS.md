@@ -1,3 +1,9 @@
+## Pi配信の待機接続の回帰検査
+
+Build 316 は稼働版 Build 311 に対する独立した保守候補。画面は同じ版を維持し、ほかの開発ブランチを置き換えない。公開用の `ViewerHandler` は応答終了から次の要求の先頭までの待機だけを300秒に制限する。記事準備用の `PreparationHandler` は元の `Handler` のままとする。
+
+隔離したコピーで `python3 -B -m unittest discover -s tests -p 'test_viewer_idle.py' -v` を実行し、続いて既存の全件検査と公開間隔検査を行う。初回・継続要求、本文、長い応答、一括送信、終了、再接続を区別する。本番の接続操作、サービスの再起動、正式反映は検査に含めない。
+
 ## 2chまとめの回帰検査
 
 ChatGPT・Codex・Claude・手動担当で同じ検査を使う。開発開始時に最新main、作業中のブランチ、[既存の検査と件数](tests/AUDIT_303.md)、[先読みの再現手順](tests/PASSIVE_304.md)を照合して再利用する。Mac miniの無音・常駐・SSD・容量・IPAの前提と排他を先に確認する。専用ツリーと一時領域は登録KIT-SSDの `KIT-Mini/Projects/Mac-Development` 配下に置く。
