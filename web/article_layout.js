@@ -1246,6 +1246,25 @@ function isReaderStoreCitation(a){
   }catch{return false}
 }
 
+// Older articles lost the publisher's "hidden" class during sanitization.
+// Limit the display repair to the known two-span shape, origin, URL and
+// headline. Never strip an ordinary link or a reader's discussion of it.
+function removeStoredShareLabel(root,base,title){
+  if(!base||!title)return;
+  let host;
+  try{host=new URL(base).hostname;}catch{return;}
+  if(!['ideal2ch.livedoor.biz','waranote.livedoor.biz'].includes(host))return;
+  for(const address of root.querySelectorAll('div.matome-normal-flow > span.matome-normal-flow:first-child')){
+    if(address.childElementCount||address.textContent.trim()!==base)continue;
+    const box=address.parentElement,caption=address.nextElementSibling;
+    if(box.childElementCount!==2||!caption?.matches('span.matome-normal-flow')||
+       caption.childElementCount||caption.textContent.trim()!==title.trim())continue;
+    if([...box.childNodes].some(n=>n.nodeType===3 && n.textContent.trim()))continue;
+    if(box.closest('a,blockquote,pre,code,.t_b,.site-feedback-section,.site-feedback-card,.comment-body,[data-reader-post],[data-reader-head]'))continue;
+    box.remove();
+  }
+}
+
 function cleanStoredArticleLinks(root,base){
   for(const a of root.querySelectorAll('a[href]')){
     const raw=a.getAttribute('href').trim();

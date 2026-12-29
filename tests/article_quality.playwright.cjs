@@ -1070,6 +1070,25 @@ async function main(){
   });
   assert.deepEqual(shares,['','記事名','引用元 https://blog.example/1.html','https://blog.example/1.html記事名',1,'記事名']);
   passed('PASS discard only hidden share metadata before sanitization without erasing quotations or reader comments');
+  const shareTitles=await p.evaluate(()=>{
+    const address='https://ideal2ch.livedoor.biz/archives/1234.html',title='記事のタイトル';
+    function fixture(url,caption,wrapper,extra='',display=address){
+      const root=document.createElement('div'),block=document.createElement(wrapper);
+      block.innerHTML='<div class="matome-normal-flow">\n<span class="matome-normal-flow">'+url+
+        '</span><span class="matome-normal-flow">'+caption+'</span>'+extra+'</div>';
+      root.append(block);
+      removeStoredShareLabel(root,display,title);
+      const kept=block.childElementCount;removeStoredShareLabel(root,display,title);
+      return [kept,block.childElementCount];
+    }
+    const other='https://unrelated.example/article';
+    return [fixture(address,title,'article'),fixture(address,title,'blockquote'),
+      fixture(address,'別の内容','article'),fixture(address+'#4',title,'article'),
+      fixture(address,title,'div','<span>続き</span>'),fixture(other,title,'article','',other),
+      fixture(address,'<strong>'+title+'</strong>','div'),fixture(address,title,'article','本文')];
+  });
+  assert.deepEqual(shareTitles,[[0,0],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1],[1,1]]);
+  passed('PASS remove only the exact same-article hidden share pair from previously prepared HTML');
   const missingMovie=await p.evaluate(()=>{
     const item=document.createElement('article');
     item.innerHTML='<div class="youtube-inline-card" data-youtube-id="test0000001">'+
@@ -2795,7 +2814,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,140,'article quality check count');
+  assert.equal(completed.size,141,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

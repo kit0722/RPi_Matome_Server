@@ -1622,6 +1622,21 @@ class ReadyStore:
         except OSError:
             return None
 
+    @staticmethod
+    def asset_media_type(prefix, declared):
+        """Use the actual raster type for already admitted image formats."""
+        if declared not in ('image/jpeg','image/png','image/gif','image/webp'):
+            return declared
+        if prefix.startswith(b'\xff\xd8\xff'):
+            return 'image/jpeg'  # Includes JPEG cameras with an MPO auxiliary image.
+        if prefix.startswith(b'\x89PNG\r\n\x1a\n'):
+            return 'image/png'
+        if prefix.startswith((b'GIF87a',b'GIF89a')):
+            return 'image/gif'
+        if prefix[:4]==b'RIFF' and prefix[8:12]==b'WEBP':
+            return 'image/webp'
+        return declared
+
     def save_asset(self, data, mime, source='', article=''):
         source=self._source_key(source)
         types = {'image/jpeg':'jpg','image/png':'png','image/gif':'gif','image/webp':'webp',
@@ -1629,6 +1644,7 @@ class ReadyStore:
         mime = mime.split(';')[0].strip().lower()
         if mime not in types or not data:
             raise ValueError('unsupported/empty media: ' + mime)
+        mime = self.asset_media_type(data[:12],mime)
         name = hashlib.sha256(data).hexdigest() + '.' + types[mime]
         public = '/prepared/assets/' + name
         path = self.asset_path(public)

@@ -11,6 +11,58 @@ from unittest.mock import patch
 from ready_store import ReadyStore, SCHEMA
 
 
+class PreparedImageTypeTests(unittest.TestCase):
+    def test_mislabeled_raster_keeps_original_bytes(self):
+        from PIL import Image
+        from io import BytesIO
+        with tempfile.TemporaryDirectory() as tmp:
+            db=ReadyStore(tmp)
+            for fmt,hint,actual,suffix in (('JPEG','image/png','image/jpeg','.jpg'),
+                                           ('WEBP','image/jpeg','image/webp','.webp'),
+                                           ('PNG','image/jpeg','image/png','.png'),
+                                           ('GIF','image/png','image/gif','.gif')):
+                with self.subTest(fmt=fmt):
+                    fp=BytesIO()
+                    Image.new('RGB',(64,40),'navy').save(fp,format=fmt)
+                    data=fp.getvalue()
+                    result=db.save_asset(data,hint)
+                    self.assertEqual(result['mime'],actual)
+                    self.assertTrue(result['path'].endswith(suffix))
+                    self.assertEqual(db.asset_path(result['path']).read_bytes(),data)
+            self.assertEqual(ReadyStore.asset_media_type(b'RIFF1234WAVE','image/jpeg'),'image/jpeg')
+            self.assertEqual(ReadyStore.asset_media_type(b'GIF89a','image/svg+xml'),'image/svg+xml')
+            self.assertEqual(ReadyStore.asset_media_type(b'GIFjunk','image/png'),'image/png')
+            with self.assertRaises(ValueError):
+                db.save_asset(data,'text/html')
+
+    def test_old_file_served_by_signature_for_get_head_and_nonzero_range(self):
+        import ast, io, mimetypes, re
+        from types import SimpleNamespace
+        text=(Path(__file__).resolve().parents[1]/'server.py').read_text()
+        tree=ast.parse(text)
+        handler=next(n for n in tree.body if isinstance(n,ast.ClassDef)and n.name=='Handler')
+        tree.body=[n for n in handler.body if getattr(n,'name','')=='prepared_asset']
+        with tempfile.TemporaryDirectory() as tmp:
+            from PIL import Image
+            f=Path(tmp)/'legacy.png'
+            Image.new('RGB',(27,15),'navy').save(f,format='JPEG')
+            payload=f.read_bytes()
+            scope=dict(READY=SimpleNamespace(asset_path=lambda _:f),ReadyStore=ReadyStore,
+                       mimetypes=mimetypes,re=re)
+            exec(compile(tree,'server.py','exec'),scope)
+            for verb,rng,code,expected in [('GET','',200,payload),('GET','bytes=18-35',206,payload[18:36]),
+                                          ('HEAD','',200,b''),('HEAD','bytes=-11',206,b'')]:
+                headers={};codes=[]
+                request=SimpleNamespace(headers={'Range':rng},command=verb,wfile=io.BytesIO(),
+                    send_header=headers.__setitem__,send_response=codes.append,end_headers=lambda:None)
+                scope['prepared_asset'](request,'legacy.png')
+                self.assertEqual(codes,[code])
+                self.assertEqual(headers['Content-Type'],'image/jpeg')
+                self.assertEqual(headers['X-Content-Type-Options'],'nosniff')
+                self.assertEqual(request.wfile.getvalue(),expected)
+                self.assertEqual(f.read_bytes(),payload)
+
+
 class AssetLifecycle(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
