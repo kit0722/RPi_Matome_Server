@@ -1246,6 +1246,24 @@ function isReaderStoreCitation(a){
   }catch{return false}
 }
 
+// A literal inner product in this publisher's math replies was parsed as
+// an unknown element. Reinsert only the original token as inert text.
+function restoreInnerProductText(root,base,html){
+  if(!html||!html.includes('内積')||!/<[a-z]\w{0,6},[a-z]\w{0,6}>\s*=\s*[-+]?\d/.test(html))return;
+  try{if(new URL(base).hostname.replace(/^www\./,'')!=='matometanews.com')return;}catch{return;}
+  const tokens=new Set(html.match(/<[a-z]\w{0,6},[a-z]\w{0,6}>(?=\s*=\s*[-+]?\d)/g));
+  if(tokens.size>16)return;
+  for(const token of tokens){
+    const key=token.slice(1,-1);
+    for(const node of root.querySelectorAll(CSS.escape(key))){
+      if(node.localName!==key||node.attributes.length||node.closest('a,pre,code,script,style,nav,aside,.site-feedback-card,.comment-body')||
+         !/^\s*=\s*[-+]?\d/.test(node.firstChild?.nodeValue||'')||
+         !node.parentElement?.textContent.includes('内積'))continue;
+      node.replaceWith(node.ownerDocument.createTextNode(token),...node.childNodes);
+    }
+  }
+}
+
 // Older articles lost the publisher's "hidden" class during sanitization.
 // Limit the display repair to the known two-span shape, origin, URL and
 // headline. Never strip an ordinary link or a reader's discussion of it.
@@ -1826,16 +1844,25 @@ function pairReaderClip(card,record,article){
     photo?.matches('a')&&!photo.textContent.trim()&&photo.children.length===1?photo.querySelector(':scope > img'):null;
   if(!image||readerMediaOwner(image)!==owner||image.dataset.preparedGif||
      !/^\/prepared\/assets\/[0-9a-f]{64}\.jpe?g$/i.test(readerPhotoSource(image)))return;
+  const expected=readerPhotoSource(image);
   const pair=()=>{
-    if(after()!==photo||!card.querySelector('.prepared-video-play')||
-       !readerHasPlayGlyph(image))return;
+    if(after()!==photo||image.parentNode===null||!photo.contains(image)||
+       readerPhotoSource(image)!==expected||readerMediaOwner(card)!==readerMediaOwner(image)||
+       !card.querySelector('.prepared-video-play')||!readerHasPlayGlyph(image))return false;
     const shell=card.ownerDocument.createElement('span');
     shell.className='reader-clip-preview';
     card.before(shell);
     shell.append(card,photo);
+    return true;
   };
-  if(image.complete)pair();
-  else image.addEventListener('load',pair,{once:true});
+  // A lazy image can report complete before a bitmap is available. WebKit
+  // may also defer the first canvas read until the async decode finishes.
+  function ready(){
+    if(pair()||!image.naturalWidth||typeof image.decode!=='function')return;
+    image.decode().then(pair,()=>{});
+  }
+  if(image.complete&&image.naturalWidth)ready();
+  else image.addEventListener('load',ready,{once:true});
 }
 
 function bindReaderVideos(root,article){

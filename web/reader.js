@@ -1791,6 +1791,7 @@ async function fetchAdditionalArticlePages(firstDoc, firstUrl, firstTitle, maxPa
     }
 
     await recoverNewsQuotes(nextDoc,fetched.finalUrl);
+    restoreInnerProductText(nextDoc,fetched.finalUrl,fetched.text);
     removeTemplateFurniture(nextDoc,fetched.finalUrl);
     const archive=readArchiveBody(nextDoc,fetched.finalUrl);
     const records=archive?.records||threadParts(nextDoc,fetched.finalUrl);
@@ -3802,6 +3803,20 @@ function bindReplyMedia(doc,base,host){
 
 function removeTemplateFurniture(doc,base){
   const host=mediaHost(base);
+  // An explicit paid book cover sits just outside the first post. Drop
+  // the tagged link before the photo is marked as required by the opener.
+  if(host==='nwknews.jp'){
+    for(const ad of doc.querySelectorAll('.article-body-inner a[rel~="sponsored" i][href]')){
+      if(ad.closest('blockquote,pre,code,.site-feedback-card,.comment-body,[itemprop="comment"],[data-reader-head]')||
+         ad.querySelector('video,iframe,blockquote')||!ad.querySelector('img'))continue;
+      let u;
+      try{u=new URL(ad.getAttribute('href'),base);}catch{continue;}
+      if(!/^(?:www\.)?amazon\.co\.jp$/.test(u.hostname)||!u.searchParams.get('tag')||
+         !/^\/(?:dp|gp\/product)\/[a-z0-9]{10}\/?$/i.test(u.pathname))continue;
+      const text=cleanText(ad.textContent);
+      if(text.length<=240&&/【PR】/i.test(text)&&/Amazonで(?:見る|購入)/i.test(text))ad.remove();
+    }
+  }
   bindReplyMedia(doc,base,host);
   removePublisherNavigation(doc,base);
   if(isHeartLogUrl(base))normalizeHeartOpeners(doc);
@@ -4090,7 +4105,11 @@ function embeddedNews4vipBody(doc,base){
   if(!first||!raw||raw.length>32000)return null;
   const inert=document.createElement('template');inert.innerHTML=raw;
   const head=inert.content.querySelectorAll('#post>blockquote.twitter-tweet');
-  const tail=section.querySelectorAll(':scope>div>blockquote.twitter-tweet');
+  // This publisher also places the reactions directly under the continuation.
+  // Only these two layouts qualify. Keep the count and visibility checks.
+  if(section.closest('aside,nav,footer,form,.ads,.ad,.related-articles,.comments,[hidden],[aria-hidden="true"]')||
+     /display\s*:\s*none|visibility\s*:\s*hidden/i.test(section.getAttribute('style')||''))return null;
+  const tail=section.querySelectorAll(':scope>blockquote.twitter-tweet,:scope>div>blockquote.twitter-tweet');
   if(head.length!==1||tail.length<1||tail.length>32||section.querySelectorAll('blockquote').length!==tail.length)return null;
   const box=document.createElement('div'),ids=new Set();
   appendArticleLeadImages(box,frame.closest('.ently_text'),frame,base);
@@ -7859,10 +7878,11 @@ function removeMidArticleCommercialBlocks(container, baseUrl="") {
   const promoTextRe = /(?:Amazon(?:\.co\.jp)?\s*(?:で)?(?:見る|詳細を見る|購入|予約)|楽天市場(?:で)?(?:見る|詳細を見る|購入)|Yahoo!?ショッピング|価格\s*[:：]|ポイント\s*[:：]|Powered\s+by|限定(?:ゲーム内)?アイテム|発売日\s*[:：]|メーカー\s*[:：]|ブランド\s*[:：]|セールスランク\s*[:：])/i;
   const strongPromoRe = /(?:Powered\s+by|価格\s*[:：]\s*[￥¥]?\s*\d|ポイント\s*[:：]\s*\d|Amazon(?:\.co\.jp)?\s*(?:で)?(?:見る|詳細を見る|購入|予約)|楽天市場(?:で)?(?:見る|詳細を見る|購入))/i;
 
+  const unit = '[data-reader-post],[data-reader-head],[data-required-reply="1"],.site-feedback-card';
   const blocks = [...container.querySelectorAll("aside,figure,section,div,p,li,td,tr")].reverse();
   for (const el of blocks) {
     if (!container.contains(el)) continue;
-    if (hasRequiredArticleMedia(el)) continue;
+    if (el.matches(unit) || hasRequiredArticleMedia(el)) continue;
     if (replySignalCount(el) > 0) continue;
     if (el.querySelector("[data-x-embed-preserve='1'],.x-static-card,.x-static-section,[data-instagram-preserve='1'],[data-instagram-post-url],.instagram-static-card,iframe[src*='youtube.com'],iframe[src*='youtube-nocookie.com']")) continue;
 
@@ -7889,7 +7909,10 @@ function removeMidArticleCommercialBlocks(container, baseUrl="") {
     // 親にも同じ広告文だけが入っている場合は、レス本文を巻き込まない範囲で少しだけ広げる。
     let target = el;
     for (let depth=0, cur=el.parentElement; cur && cur!==container && depth<3; depth++, cur=cur.parentElement) {
-      if (threadHeaderCount(cur) > 0) break;
+      // A nested card can sit immediately after the last sentence of a
+      // reply. Only an otherwise empty wrapper belongs to the same ad.
+      if (cur.matches(unit) || cur.childElementCount !== 1 || threadHeaderCount(cur) > 0) break;
+      if ([...cur.childNodes].some(n=>n.nodeType===3 && n.textContent.trim())) break;
       const t = cleanText(cur.textContent || "");
       if (!t || t.length > 2600 || !promoTextRe.test(t)) break;
       const meaningfulMedia = cur.querySelectorAll("pre,video,iframe,blockquote[data-x-embed-preserve='1'],.x-static-card,.x-static-section,[data-instagram-preserve='1'],[data-instagram-post-url],.instagram-static-card").length;
@@ -9628,6 +9651,7 @@ async function extractArticle() {
   await recoverNewsQuotes(doc,finalUrl);
   const quoteWarnings=[...(readerQuoteWarnings.get(doc)||[])];
   const feedbackPages=[await collectPublishedFeedback(doc,finalUrl)];
+  restoreInnerProductText(doc,finalUrl,text);
   removeTemplateFurniture(doc,finalUrl);
   const forumRef=PREPARING?citedThread(doc):'';
   const archive=readArchiveBody(doc,finalUrl);

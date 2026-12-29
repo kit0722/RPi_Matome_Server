@@ -1432,6 +1432,89 @@ async function main(){
     breaks:1,lines:['本文一行','二行目 '],emphasis:'大事',safe:true,words:true,errors:2,incomplete:1,refused:true,
     calls:['cdn.syndication.twimg.com']});
   passed('PASS keep publisher post lines, citation labels, safe links and attribution at each reply after X refusal');
+  const protectedReplies=await p.evaluate(()=>{
+    const base='https://nwknews.jp/archives/1234.html';
+    const ad='<div><div><a rel="sponsored nofollow" href="https://www.amazon.co.jp/dp/B000000000?tag=shop-22">作品名 <b>Amazonで見る ›</b></a></div></div>';
+    const exercise=(markup)=>{
+      const root=document.createElement('div');
+      root.innerHTML=markup+'<div data-reader-head="2">次</div><div data-reader-post="2">'+'続き'.repeat(75)+'</div>';
+      removeMidArticleCommercialBlocks(root,base);
+      return [root.querySelector('[data-reader-post="1"]')?.textContent||'',root.querySelectorAll('[data-reader-post]').length,
+              root.querySelectorAll('[rel~=sponsored]').length,!!root.querySelector('a[href="/source"]'),!!root.querySelector('img')];
+    };
+    const plain='<div data-reader-post="1">冒頭<br>感想'+ad+'</div>';
+    const mixed='<div data-reader-post="1"><div>感想<a href="/source">出典</a><img alt="写真">'+ad+'</div></div>';
+    const footer='<section>'+ad+'</section>';
+    return [exercise(plain),exercise(mixed),exercise(footer)];
+  });
+  assert.deepEqual(protectedReplies[0],['冒頭感想',2,0,false,false]);
+  passed('PASS stop removal at a post boundary when a retail card follows the reply text');
+  assert.deepEqual(protectedReplies[1],['感想出典',2,0,true,true]);
+  passed('PASS keep nested editorial citation and photo beside an affiliate block');
+  assert.deepEqual(protectedReplies[2],['',1,0,false,false]);
+  passed('PASS remove a separate retail panel between genuine article sections');
+  const quoteLayouts=await p.evaluate(()=>{
+    const url='https://news4vip.livedoor.biz/archives/52599188.html';
+    const post=n=>'<blockquote class="twitter-tweet"><p>引用'+n+'</p><a href="https://x.com/example/status/12345678'+n+'">リンク</a></blockquote>';
+    const get=(tail,attrs='')=>{
+      const doc=new DOMParser().parseFromString('<div class="ently_text"><iframe id="nqx-2026122720-123456781"></iframe></div><div class="article-body-more" '+attrs+'>'+tail+'</div>','text/html');
+      doc.querySelector('iframe').setAttribute('srcdoc','<div id="post">'+post(1)+'</div>');
+      const q=embeddedNews4vipBody(doc,url);
+      return q?[...q.box.querySelectorAll('blockquote p')].map(e=>e.textContent):[];
+    };
+    return [get(post(2)+post(3)),get('<div>'+post(2)+post(3)+'</div>'),
+            get(post(2)+post(2)),get('<div class="ad">'+post(2)+'</div>'),
+            get(post(2),'style="display:none"'),get(post(2)+'<aside>'+post(3)+'</aside>')];
+  });
+  assert.deepEqual(quoteLayouts.slice(0,2),Array(2).fill(['引用1','引用2','引用3']));
+  passed('PASS preserve the isolated opening quote and the direct or contained reactions in page order');
+  assert.deepEqual(quoteLayouts.slice(2),[[],[],[],[]]);
+  passed('PASS reject hidden and ad reactions, ambiguous quote containers and duplicate permalinks');
+  const earlyArticle=await p.evaluate(()=>{
+    const sponsor='<a rel="sponsored nofollow" href="https://www.amazon.co.jp/dp/1234567890?tag=demo-22"><img alt="表紙"><span>【PR】作品をAmazonで見る</span></a>';
+    const base='https://nwknews.jp/archives/1234.html';
+    const doc=new DOMParser().parseFromString('<div class="article-body-inner"><div class="t_b">本文<img alt="写真"></div>'+sponsor+
+      '<a href="https://www.amazon.co.jp/dp/1234567890"><img alt="書影"></a>'+
+      '<a href="https://example.org">Amazonで見るという表現</a></div><div class="comment-body">'+sponsor+'</div>','text/html');
+    removeTemplateFurniture(doc,base);
+    const scope=doc.querySelector('.article-body-inner');
+    return [[...scope.querySelectorAll('img')].map(i=>i.alt),scope.textContent,doc.querySelectorAll('.comment-body a').length];
+  });
+  assert.deepEqual(earlyArticle,[['写真','書影'],'本文Amazonで見るという表現',1]);
+  passed('PASS exclude tagged sponsored Amazon art before marking lead photos while retaining genuine art and comments');
+  const mathMarkup=await p.evaluate(()=>{
+    const render=(content,host='matometanews.com')=>{
+      const t=document.createElement('template');t.innerHTML='<div data-reader-post="1">'+content+'</div>';
+      restoreInnerProductText(t.content,'https://'+host+'/archives/123.html',content);
+      return [t.content.textContent,t.content.querySelectorAll('em').length];
+    };
+    const formula='内積を考えると<br><v,e2>=2 <em>第二成分</em>';
+    return [render(formula),render(formula,'example.org'),render('<v,e2>=2'),render('内積<v,e2 class="widget">=2'),render('内積&lt;v,e2&gt;=2')];
+  });
+  assert.deepEqual(mathMarkup,[['内積を考えると<v,e2>=2 第二成分',1],['内積を考えると=2 第二成分',1],['=2',0],['内積=2',0],['内積<v,e2>=2',0]]);
+  passed('PASS repair the source inner product token without changing its following text or interpreting HTML');
+  const decodedPreview=await p.evaluate(async()=>{
+    const run=async(switchSource,move=false)=>{
+      const root=document.createElement('div');
+      root.innerHTML='<div data-reader-post="1"><div class="prepared-video" data-video-key="a"><button class="prepared-video-play">再生</button></div> <a><img></a></div>';
+      const img=root.querySelector('img'),card=root.querySelector('.prepared-video');
+      const src='/prepared/assets/'+'0'.repeat(64)+'.jpg';
+      img.dataset.originalSrc=src;
+      const canvas=document.createElement('canvas');canvas.width=canvas.height=400;
+      const ctx=canvas.getContext('2d');
+      ctx.fillStyle='#202020';ctx.fillRect(0,0,400,400);
+      ctx.fillStyle='#fff';ctx.beginPath();ctx.moveTo(184,172);ctx.lineTo(240,200);ctx.lineTo(184,228);ctx.fill();
+      pairReaderClip(card,{kind:'video',key:'a',url:''},{url:'https://inutomo11.com/archives/1.html'});
+      if(switchSource)img.dataset.originalSrc=src.replace('000','111');
+      if(move)card.after(document.createTextNode('別の話題'));
+      img.src=canvas.toDataURL();await img.decode();
+      await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+      return [root.querySelectorAll('.reader-clip-preview').length,root.querySelectorAll('img').length];
+    };
+    return [await run(false),await run(true),await run(false,true)];
+  });
+  assert.deepEqual(decodedPreview,[[1,1],[0,1],[0,1]]);
+  passed('PASS match the poster after deferred image decoding and leave changed sources and unrelated photos alone');
   const restoredQuoteMedia=await p.evaluate(async()=>{
     const asset=prepareAsset;
     const key=k=>'/prepared/assets/'+k.repeat(64)+'.jpg';
@@ -2903,7 +2986,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,148,'article quality check count');
+  assert.equal(completed.size,156,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

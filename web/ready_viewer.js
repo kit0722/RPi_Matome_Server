@@ -2194,6 +2194,7 @@ async function loadPreparedArticle() {
   // before mobile URLs/loading hints are installed, which avoids wasted data and speeds first paint.
   const template=document.createElement('template');template.innerHTML=readerMediaMarkup(article.html);
   repairStoredImageNotices(template.content);
+  restoreInnerProductText(template.content,article.original_url||requestedUrl,article.html);
   removeStoredShareLabel(template.content,article.original_url||requestedUrl,article.title);
   removeLegacyForumCopies(template.content,article);
   if(typeof cleanStoredArticleLinks==='function')cleanStoredArticleLinks(template.content,article.original_url||requestedUrl);
