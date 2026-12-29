@@ -1022,6 +1022,54 @@ async function main(){
     [['https://example.test/recover.jpg',''],['/actual.jpg',''],['配信元に画像がありません','2'],['/last.jpg','']],
     '配信元に画像がありません末尾',true]);
   passed('PASS isolate failed lead and trailing photos from reply headers without losing adjacent text');
+  const linkedPosters=await p.evaluate(()=>{
+    const site='https://www.youtube.com/watch?v=',image='https://i.ytimg.com/vi/';
+    const k='abcdEf01234',other='zyxWV987654';
+    const sample=(id,src,alt='',extra='',aria='')=>{
+      const el=document.implementation.createHTMLDocument('').createElement('article');
+      el.innerHTML='<span><span><a href="'+site+id+'">動画の出典</a></span><span><a href="'+site+id+'">'+
+        '<img data-required-media="1" src="'+src+'" alt="'+alt+'">'+extra+'</a></span></span>';
+      if(aria)el.querySelector('img').setAttribute('aria-label',aria);
+      const pending=new Set(el.querySelectorAll('img'));
+      expandYouTubeLinks(el);
+      pairSnapshotYouTubeThumbnails(el,pending);
+      const once=el.innerHTML;pairSnapshotYouTubeThumbnails(el,pending);
+      const target=el.querySelector('.youtube-inline-card img');
+      return [el.querySelectorAll('img').length,el.querySelectorAll('a').length,
+        el.querySelector('a').textContent,el.querySelectorAll('button').length,pending.size,
+        Array.from(pending).every(n=>el.contains(n)),target.dataset.requiredMedia||'',
+        snapshotPictureSources(animationCandidates(target)).map(v=>readerFailedPhotoURL(v)).filter(Boolean),
+        once===el.innerHTML,el.textContent.includes('出典を参照')];
+    };
+    const external=site+k;
+    return [sample(k,image+k+'/default.jpg'),sample(k,image+other+'/default.jpg'),
+      sample(k,'https://example.org/'+k+'.jpg'),sample(k,image+k+'/default.jpg','', '出典を参照'),
+      sample(k,image+k+'/0.jpg','取材現場'),sample(k,image+k+'/default.jpg','','','撮影現場'),
+      snapshotPictureSources([external]),
+      snapshotPictureSources([location.origin+'/api/proxy?url='+encodeURIComponent(external),
+        'https://img.example.org/movie-still','https://img.example.org/movie-still'])];
+  });
+  assert.deepEqual(linkedPosters[0],[1,1,'動画の出典',1,1,true,'1',
+    ['https://i.ytimg.com/vi/abcdEf01234/hqdefault.jpg','https://i.ytimg.com/vi/abcdEf01234/default.jpg'],true,false]);
+  passed('PASS same YouTube poster beside the video source resolves once, in high-to-low order, with its required marker');
+  assert.deepEqual(linkedPosters.slice(1,6).map(t=>[...t.slice(0,7),...t.slice(-2)]),
+    [false,false,true,false,false].map(caption=>[2,2,'動画の出典',1,1,true,'',true,caption]));
+  passed('PASS separate video IDs, ordinary photos, captions and distinct frames remain intact');
+  assert.deepEqual(linkedPosters.slice(6),[[],['https://img.example.org/movie-still']]);
+  passed('PASS a YouTube watch page cannot be requested as a picture, including a proxy alias');
+  const shares=await p.evaluate(()=>{
+    const el=document.createElement('article');
+    const post='<span class="ninja_onebutton_hidden">https://blog.example/1.html</span>'+
+      '<span class="ninja_onebutton_hidden">記事名</span>';
+    el.innerHTML='<div>'+post+'</div><p><a href="https://blog.example/1.html">記事名</a></p>'+
+      '<blockquote>引用元 https://blog.example/1.html</blockquote><div class="site-feedback-card">'+post+'</div>'+
+      '<div class="ninja_onebutton_hidden"><img src="/real.jpg"></div><span>記事名</span>';
+    captureArticleMedia(el,'https://blog.example/1.html');
+    return [el.firstElementChild.textContent,el.querySelector('a').textContent,el.querySelector('blockquote').textContent,
+      el.querySelector('.site-feedback-card').textContent,el.querySelectorAll('img').length,el.lastElementChild.textContent];
+  });
+  assert.deepEqual(shares,['','記事名','引用元 https://blog.example/1.html','https://blog.example/1.html記事名',1,'記事名']);
+  passed('PASS discard only hidden share metadata before sanitization without erasing quotations or reader comments');
   const missingMovie=await p.evaluate(()=>{
     const item=document.createElement('article');
     item.innerHTML='<div class="youtube-inline-card" data-youtube-id="test0000001">'+
@@ -2747,7 +2795,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,136,'article quality check count');
+  assert.equal(completed.size,140,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

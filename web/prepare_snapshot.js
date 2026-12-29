@@ -627,15 +627,50 @@ async function prepareVideoPoster(media,base,warnings){
 // A proxied source and its decoded URL represent a single attempt. The
 // request map can retry on a later article without retrying every alias now.
 function snapshotPictureSources(candidates){
-  if(candidates.length<2)return candidates;
+  if(candidates.length<2 && !/youtu/i.test(candidates[0]||''))return candidates;
   const seen=new Set();
   return candidates.filter(raw=>{
     const key=readerFailedPhotoURL(raw)||raw;
-    if(seen.has(key))return false;
+    // An extensionless image is valid, a watch page is not a picture.
+    if(seen.has(key)||(/youtu/i.test(key)&&youtubeVideoId(key)))return false;
     seen.add(key);
     return true;
   });
 }
+// Livedoor emits two adjacent spans for the same video, the source and
+// its default poster. Keep the link and one player. Only the exact CDN
+// thumbnail can become the second choice after the high quality poster.
+function pairSnapshotYouTubeThumbnails(root,pending){
+  for(const card of root.querySelectorAll('.youtube-inline-card[data-youtube-id]')){
+    const id=card.dataset.youtubeId;
+    const source=card.previousElementSibling;
+    if(!source?.matches('a[href]')||youtubeVideoId(source.href)!==id||!card.parentElement?.matches('span'))continue;
+    const next=card.parentElement.nextElementSibling;
+    if(!next?.matches('span')||next.childElementCount!==1||next.textContent.trim())continue;
+    const link=next.firstElementChild;
+    if(!link.matches('a[href]')||link.childElementCount!==1||youtubeVideoId(link.href)!==id)continue;
+    const image=link.firstElementChild,main=card.querySelector('button.youtube-inline-thumb > img');
+    if(!image.matches('img')||!main||image.alt.trim()||image.title.trim()||link.title.trim()||
+       link.hasAttribute('aria-label')||image.hasAttribute('aria-label')||image.hasAttribute('srcset'))continue;
+    const original=readerFailedPhotoURL(image.getAttribute('src'));
+    const match=original.match(/^https:\/\/i\.ytimg\.com\/vi\/([\w-]+)\/default\.jpg$/);
+    if(!match||match[1]!==id)continue;
+    const primary=readerFailedPhotoURL(main.getAttribute('src'));
+    if(!primary||!primary.endsWith('/'+id+'/hqdefault.jpg'))continue;
+    if(image.dataset.readerSources){
+      let other;
+      try{other=JSON.parse(image.dataset.readerSources);}catch{continue;}
+      if(!Array.isArray(other)||other.some(src=>![original,primary].includes(readerFailedPhotoURL(src))))continue;
+    }
+    main.dataset.readerSources=JSON.stringify([primary,original]);
+    if(pending.delete(image)){
+      main.dataset.requiredMedia='1';
+      pending.add(main);
+    }
+    next.remove();
+  }
+}
+
 function missingOriginalGif(raw){
   const url=readerFailedPhotoURL(raw);
   return url&&isGifUrl(url)&&!isReaderSpacer(url)?url:'';
@@ -718,6 +753,7 @@ async function prepareSnapshot(info) {
     }
   }
   expandYouTubeLinks(root);
+  pairSnapshotYouTubeThumbnails(root,pendingPictures);
   const wantedVideos=repairPreparedVideoLinks(root);
   removeDuplicateVideoMedia(root);
   deduplicatePreparedVideos(root);

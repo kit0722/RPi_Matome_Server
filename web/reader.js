@@ -430,6 +430,11 @@ function isReaderSpacer(source){
     /\/(?:pixel|tracking|spacer|blank|loading|lazy[-_]placeholder|transparent)(?:[-_.][\da-z_-]+)?\.(?:gif|png|webp|jpe?g)(?:[?#]|$)/i.test(source);
 }
 function captureArticleMedia(root,base){
+  // The publisher hides the title and permalink for a share widget. Once
+  // styles are stripped these otherwise reappear after the last reply.
+  for(const meta of root.querySelectorAll('span.ninja_onebutton_hidden')){
+    if(!meta.childElementCount && !meta.closest('a,blockquote,pre,code,.site-feedback-card,.site-feedback-body,.comment-body,.t_b,[data-reader-post]'))meta.remove();
+  }
   const badContainer='[hidden],.ad,.ads,.ad-unit,.ad-wrapper,.adsbygoogle,.ad-banner,.ad_rs_c,.sponsored-link,.affiliate-banner,.google-2ad-m,.nq-amazon,.related-articles,.related-posts,.plugin-recent_comments,.oj-mobile-recirculation,.share-buttons,.sns-share';
   const usable=raw=>{
     const source=normalizedImageCandidateUrl(raw,base);
