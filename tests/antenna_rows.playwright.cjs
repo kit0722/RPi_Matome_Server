@@ -37,7 +37,7 @@ const rss='<?xml version="1.0"?><rss><channel><item><title>深夜の天体観測
     await page.route('**/*',r=>{
       const u=new URL(r.request().url());
       if(u.origin!=='http://localhost'){blocked++;console.error("blocked external request");return r.abort();}
-      if(['/index.js','/index.html','/web_shim.js','/index.css'].includes(u.pathname))
+      if(['/index.js','/index.html','/article_layout.js','/web_shim.js','/index.css'].includes(u.pathname))
         return r.fulfill({path:path.resolve(__dirname,'../web',u.pathname.slice(1))});
       const target=u.searchParams.get('url');
       if(u.pathname!=='/api/proxy'||!fixtures.has(target)){blocked++;console.error("unexpected local",u.pathname,r.request().resourceType());return r.abort();}
@@ -54,6 +54,7 @@ const rss='<?xml version="1.0"?><rss><channel><item><title>深夜の天体観測
       sessionStorage.setItem('matomeArticleSearch','保持する検索条件');
     });
     await page.goto('http://localhost/index.html?worker=1');
+    assert.equal(await page.evaluate(()=>typeof readerDisplayHeadline),'function');
     await page.evaluate(()=>{
       window.dispatchEvent(new Event('focus'));
       window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));
@@ -146,7 +147,7 @@ const rss='<?xml version="1.0"?><rss><channel><item><title>深夜の天体観測
     await viewer.route('**/*',r=>{
       const u=new URL(r.request().url());
       if(u.origin!=='http://localhost'){blocked++;return r.abort();}
-      if(['/index.js','/index.html','/web_shim.js','/index.css'].includes(u.pathname))
+      if(['/index.js','/index.html','/article_layout.js','/web_shim.js','/index.css'].includes(u.pathname))
         return r.fulfill({path:path.resolve(__dirname,'../web',u.pathname.slice(1))});
       const json={ok:true};
       if(u.pathname==='/api/read-state'){
@@ -156,6 +157,7 @@ const rss='<?xml version="1.0"?><rss><channel><item><title>深夜の天体観測
       return u.pathname.startsWith('/api/')?r.fulfill({json}):r.abort();
     });
     await viewer.goto('http://localhost/index.html');
+    assert.equal(await viewer.evaluate(()=>typeof readerDisplayHeadline),'function');
     await viewer.waitForFunction(()=>readServerSince()===1000,null,{timeout:6000});
     assert.deepEqual(posted,[['https://example.test/queue','https://example.test/saved']]);
     assert.ok(pulls>=1);

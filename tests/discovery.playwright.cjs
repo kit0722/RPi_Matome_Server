@@ -9,7 +9,7 @@ const assert=require('node:assert/strict'),path=require('node:path');
   await page.route('**/*',async route=>{
    const u=new URL(route.request().url()),file=path.basename(u.pathname);
    if(u.origin!=='http://localhost')return route.abort();
-   if(['index.js','index.html','web_shim.js','index.css'].includes(file))
+   if(u.pathname==='/'+file && ['index.js','index.html','article_layout.js','web_shim.js','index.css'].includes(file))
      return route.fulfill({path:path.resolve(__dirname,'../web',file)});
    if(u.pathname!=='/api/proxy')return route.abort();
    requests++;
@@ -19,6 +19,7 @@ const assert=require('node:assert/strict'),path=require('node:path');
       headers:{'Content-Type':'application/xml','X-Upstream-URL':url,'X-RPi-Cache':mode}});
   });
   await page.goto('http://localhost/index.html?worker=1');
+  assert.equal(await page.evaluate(()=>typeof readerDisplayHeadline),'function');
   await page.evaluate(()=>HIGH_UPDATE_FEEDS.splice(1));
   const results={};
   for(mode of ['STALE','STALE-HIT','MISS','HIT','EMPTY','ERROR']){

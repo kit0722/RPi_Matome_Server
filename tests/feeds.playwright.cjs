@@ -6,12 +6,14 @@ const assert=require('node:assert/strict'), fs=require('node:fs'), path=require(
  try{
   const page=await browser.newPage();
   await page.route('**/*',route=>{
-   const file=path.basename(new URL(route.request().url()).pathname);
-   if(['index.js','index.html','web_shim.js','index.css'].includes(file))
+   const u=new URL(route.request().url()),file=path.basename(u.pathname);
+   if(u.origin!=='http://localhost')return route.abort();
+   if(u.pathname==='/'+file && ['index.js','index.html','article_layout.js','web_shim.js','index.css'].includes(file))
      return route.fulfill({path:path.resolve(__dirname,'../web',file)});
    return route.abort();
   });
   await page.goto('http://localhost/index.html?worker=1');
+  assert.equal(await page.evaluate(()=>typeof readerDisplayHeadline),'function');
   const sample=process.argv[2]?JSON.parse(fs.readFileSync(process.argv[2])):[];
   const result=await page.evaluate(sample=>{
    const url='https://example.test/feed';
