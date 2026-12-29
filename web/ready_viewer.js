@@ -1909,7 +1909,7 @@ function stripItsokuLeadMetaDisplay(root){
   }
 }
 
-function stripDisplayChrome(root){
+function stripDisplayChrome(root,base=requestedUrl){
   const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
   const mediaSel='img,video,audio,iframe,.youtube-inline-card,.prepared-video,.x-static-card,.instagram-static-card,[data-instagram-post-url]';
   const protectedContentSel=articleParts.protectedSelector;
@@ -1943,7 +1943,8 @@ function stripDisplayChrome(root){
     // Treat alt text alone as insufficient evidence inside a numbered post.
     if(img.closest('[data-reader-post]')&&!affiliate.test(href)&&!affiliate.test(src)&&
        (!a||/\.(?:png|jpe?g|gif|webp|avif)(?:[?#]|$)/i.test(href)))continue;
-    const promo=affiliate.test(href)||affiliate.test(src)||/(?:スポンサー|広告|Amazon|楽天|商品を購入|セール|ad[-_ ]?banner|affiliate|promo)/i.test(meta)||/(?:^|[\s【[(（])PR(?:$|[\s】\])）:：])/i.test(meta);
+    const evidence=typeof articlePhotoEvidence==='function'?articlePhotoEvidence(img,meta,base,true):meta;
+    const promo=affiliate.test(href)||affiliate.test(src)||/(?:スポンサー|広告|Amazon|楽天|商品を購入|セール|ad[-_ ]?banner|affiliate|promo)/i.test(evidence)||/(?:^|[\s【[(（])PR(?:$|[\s】\])）:：])/i.test(evidence);
     if (!promo) continue;
     articleParts.remove(root,img);
   }
@@ -2192,6 +2193,7 @@ async function loadPreparedArticle() {
   // before mobile URLs/loading hints are installed, which avoids wasted data and speeds first paint.
   const template=document.createElement('template');template.innerHTML=article.html;
   removeLegacyForumCopies(template.content,article);
+  if(typeof cleanStoredArticleLinks==='function')cleanStoredArticleLinks(template.content,article.original_url||requestedUrl);
   // Existing cached snapshots may include a publisher's preload, CSS or tracking
   // pixel background. Filter before attaching even when reading offline.
   for(const el of template.content.querySelectorAll('base,link,meta,script,style,object,embed'))el.remove();
@@ -2575,6 +2577,7 @@ async function loadPreparedArticle() {
       video.addEventListener('error',fallback);
       video.addEventListener('stalled',()=>{if(!settled)armTimeout(sourceGeneration);});
       card.replaceChildren(video,loading,retry,...(sourceLink?[sourceLink]:[]));
+      if(typeof preserveReaderPause==='function')preserveReaderPause(video);
       setSource(usingProxy?proxy:direct[candidateIndex]);
     };
     card.querySelector('button')?.addEventListener('click',()=>start(false),{once:true});

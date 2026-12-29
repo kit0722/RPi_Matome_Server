@@ -322,6 +322,21 @@ function mergeJinReactions(root){
   const doc=root.ownerDocument||document;
   for(const tail of root.querySelectorAll('section.jin-reaction-tail')){
     if(tail.closest('.site-feedback-card,[data-reader-post],pre,code'))continue;
+    // A previous pass can leave the quote borders, line breaks and an
+    // already expanded thumbnail link in a legacy reaction appendix.
+    const keep='picture,img,svg,pre,code,iframe,video,audio,table,.prepared-video,.x-static-card,.instagram-static-card,.site-feedback-card,[data-reader-post],[data-media-warning]';
+    const trimEmpty=()=>{
+      const empty=el=>!compact(el.textContent)&&!el.querySelector(keep+',a[href]');
+      for(const a of tail.querySelectorAll('a[data-direct-image-expanded="1"]'))if(empty(a))a.remove();
+      for(const b of Array.from(tail.querySelectorAll('blockquote')).reverse()){
+        if(!empty(b))continue;
+        if(b.nextElementSibling?.matches('br')&&b.nextSibling?.textContent.trim()==='')b.nextElementSibling.remove();
+        b.remove();
+      }
+      if(!empty(tail))return false;
+      tail.remove();return true;
+    };
+    if(trimEmpty())continue;
     const before=e=>!!(e.compareDocumentPosition(tail)&Node.DOCUMENT_POSITION_FOLLOWING)&&!e.closest(skip);
     const existing=new Set([...root.querySelectorAll('a[href]')].filter(before).map(a=>a.getAttribute('href')));
     let main='',node;
@@ -346,9 +361,8 @@ function mergeJinReactions(root){
     // Require enough context, even when the remainder is a single reply.
     if(length<60||seen.length===1&&length<100&&compact(tail.textContent).length!==length)continue;
     for(const part of seen)part.remove();
-    const keep='picture,img,pre,iframe,video,table,.prepared-video,.x-static-card,.instagram-static-card,.site-feedback-card,[data-reader-post]';
     for(const a of anchors)if(!compact(a.textContent)&&!a.querySelector(keep))a.remove();
-    if(!compact(tail.textContent)&&!tail.querySelector(keep+',a[href]'))tail.remove();
+    trimEmpty();
   }
 }
 
@@ -1177,9 +1191,36 @@ function removeLegacyForumCopies(root,article){
 // A header thumbnail is often a copy of an image in a later post. Attribute
 // a photo to its actual reply. Two separate authors can cite the same URL.
 // These are Livedoor page numbers, not the WordPress ?p=<article> form.
+// A legacy named target has no destination. URL(null,base) used to
+// turn it into a live link to a fictitious /archives/null story.
+// Retain the named target, its text, and any images on broken links.
+function cleanStoredArticleLinks(root,base){
+  for(const a of root.querySelectorAll('a[href]')){
+    const raw=a.getAttribute('href').trim();
+    if(a.hasAttribute('name')&&raw.endsWith('/null')&&!a.textContent.trim()&&!a.children.length){
+      try{if(new URL('null',base).href===raw){a.removeAttribute('href');continue}}catch{}
+    }
+    if(!raw){a.removeAttribute('href');continue}
+    if(/^https?:\/\//i.test(raw)||raw.startsWith('#'))continue;
+    // A publisher typo in a direct clip is recoverable without guessing
+    // a destination. Accept only the exact video CDN and plain MP4 link.
+    if(/^htttps:\/\/video\.twimg\.com\/(?:ext_tw_video|amplify_video)\/[a-z0-9_./-]+\.mp4(?:\?[^#\s]*)?$/i.test(raw)){
+      const target=raw.replace(/^htttps:/i,'https:');
+      a.setAttribute('href',target);
+      if(!a.children.length&&a.textContent.trim()===raw)a.textContent=target;
+      continue;
+    }
+    try{
+      if(/^https?:$/.test(new URL(raw,base).protocol))continue;
+    }catch{}
+    a.removeAttribute('href');
+  }
+}
+
 function isPublisherListing(raw){
   try{
     const u=new URL(raw),host=u.hostname.replace(/^www\./,'');
+    if(host==='blog.esuteru.com'&&/^\/(?:lite\/)?archives\/[0-9]+\/comments(?:\/|$)/.test(u.pathname))return true;
     return ['negisoku.com','rabitsokuhou.2chblog.jp'].includes(host)&&u.pathname==='/'&&
       /^\d+$/.test(u.searchParams.get('p')||'')&&
       [...u.searchParams.keys()].every(k=>k==='p'||/^(?:utm_|ref$|referrer$|fbclid$|gclid$|yclid$|from$)/i.test(k));
@@ -1544,7 +1585,82 @@ function consolidateReaderClips(root,items){
   }
   return records;
 }
+// WebKit moves old block players just outside the paragraph during
+// HTML parsing. Only restore the generated card if the very last link
+// in that paragraph was expanded from exactly the same source.
+function restoreParagraphClips(root){
+  for(const card of root.querySelectorAll('p + div.prepared-video[data-video-key]')){
+    if(readerMediaOwner(card)||!card.querySelector('.prepared-video-play'))continue;
+    const p=card.previousElementSibling;
+    const source=card.querySelector('a.prepared-video-source[href]');
+    const links=p.querySelectorAll('a[href]');
+    const link=links[links.length-1],owner=link&&readerMediaOwner(link);
+    if(!source||!link||!owner||!p.contains(owner)||link.dataset.videoExpanded!=='1'||
+       readerVideoTarget(link.href)?.key!==card.dataset.videoKey||
+       readerVideoTarget(source.href)?.key!==card.dataset.videoKey)continue;
+    const rest=root.ownerDocument.createRange();
+    rest.setStartAfter(link);rest.setEnd(p,p.childNodes.length);
+    const tail=rest.cloneContents();
+    // A partial Range clones the post wrapper too. Check the identity
+    // of the last original unit rather than testing for a cloned one.
+    const units=p.querySelectorAll('[data-reader-head],[data-reader-post]');
+    if((units.length&&units[units.length-1]!==owner)||tail.textContent.trim()||
+       tail.querySelector('img,video,.prepared-video'))continue;
+    const span=card.ownerDocument.createElement('span');
+    span.className='prepared-video';span.dataset.videoKey=card.dataset.videoKey;
+    if(card.dataset.requiredMedia==='1')span.dataset.requiredMedia='1';
+    span.append(...card.childNodes);link.after(span);card.remove();
+  }
+}
+// WebKit can return 0 for a paused inline player after a long scroll,
+// without seeking, replacing the element, or clearing its played ranges.
+// Observe only paused clips. No polling, reload, autoplay or persistent state.
+function preserveReaderPause(video){
+  if(video.tagName!=='VIDEO')return;
+  let block=video;
+  while(block.parentElement&&!block.parentElement.matches('#content,.content'))block=block.parentElement;
+  if(block.parentElement&&!block.classList.contains('site-feedback-section'))
+    block.classList.add('reader-photo-block');
+  let position=0,source='',timer=0;
+  const forget=()=>{
+    clearTimeout(timer);
+    window.removeEventListener('scroll',onScroll);
+    position=0;source='';
+  };
+  const repair=()=>{
+    if(!video.isConnected||!video.paused||video.ended||video.error||video.seeking||
+       video.currentSrc!==source||video.currentTime>0||video.readyState<2||
+       !Number.isFinite(video.duration)||position>=video.duration)return;
+    const played=video.played;
+    for(let i=0;i<played.length;i++){
+      if(played.start(i)>position||played.end(i)+.05<position)continue;
+      const target=position;
+      forget();
+      // A user seek fires seeking and discards the old checkpoint.
+      // seeked will remember the new position, including an intentional 0.
+      try{video.currentTime=target}catch{}
+      return;
+    }
+  };
+  const onScroll=()=>{
+    if(!video.isConnected)return forget();
+    clearTimeout(timer);timer=setTimeout(repair,110);
+  };
+  const remember=()=>{
+    forget();
+    if(!video.paused||video.ended||video.seeking||video.error||!video.currentSrc||
+       !(video.currentTime>.04)||!video.isConnected)return;
+    position=video.currentTime;source=video.currentSrc;
+    window.addEventListener('scroll',onScroll,{passive:true});
+  };
+  for(const event of ['play','seeking','emptied','ended','error','abort'])
+    video.addEventListener(event,forget);
+  video.addEventListener('pause',remember);
+  video.addEventListener('seeked',remember);
+}
+
 function bindReaderVideos(root,article){
+  restoreParagraphClips(root);
   const bindings=new WeakMap(),byKey=new Map(),clips=new Map(),players=new Map();
   const post='[data-reader-post],.site-feedback-card,.x-static-card,.instagram-static-card';
   function register(record){
@@ -1586,7 +1702,7 @@ function bindReaderVideos(root,article){
     const candidates=(players.get(record.key)||[]).filter(card=>scope===readerMediaOwner(card));
     let card=candidates.find(card=>card.closest(post)===here)||candidates[0];
     if(!card){
-      card=document.createElement('div');card.className='prepared-video';card.dataset.videoKey=record.key;
+      card=document.createElement(a.closest('p')?'span':'div');card.className='prepared-video';card.dataset.videoKey=record.key;
       if(record.directOnly)card.dataset.directSource=media.href;
       const button=document.createElement('button');button.type='button';button.className='prepared-video-play';
       const label=document.createElement('span');label.textContent='▶ 動画を再生';
@@ -1603,4 +1719,27 @@ function bindReaderVideos(root,article){
     }
   }
   return bindings;
+}
+
+// The local tutorial screenshot can name a retailer in the filename
+// or accessibility text. The preparation worker may already proxy its URL.
+// Leave other signals (banner, PR, affiliate, links, etc.) for both cleaners.
+function articlePhotoEvidence(img,key,base,prepared=false){
+  if(!/amazon|amzn|rakuten|楽天|アマゾン/i.test(key) ||
+     !img.closest('figure') || img.closest('a[href]'))return key;
+  try{
+    if(new URL(base,location.href).hostname.toLowerCase().replace(/^www\./,'')!=='iphone-mania.jp')return key;
+    const raw=img.getAttribute('data-src')||img.getAttribute('src');
+    let origin=new URL(raw,location.href);
+    // A saved photo has a content-addressed path, not the original URL.
+    // Restrict this exception to a captioned figure in the final viewer.
+    if(prepared && origin.origin===location.origin && /^\/prepared\/assets\/[0-9a-f]{64}\.(?:jpe?g|png|webp|avif)$/i.test(origin.pathname) &&
+       img.closest('figure').querySelector('figcaption')?.textContent.trim())
+      return key.replace(/amazon|amzn|rakuten|楽天|アマゾン/ig,'');
+    if(origin.origin===location.origin && origin.pathname==='/api/proxy')
+      origin=new URL(origin.searchParams.get('url'));
+    if(origin.hostname==='iphone-mania.jp' && origin.pathname.startsWith('/wp-content/uploads/'))
+      return key.replace(/amazon|amzn|rakuten|楽天|アマゾン/ig,'');
+  }catch{}
+  return key;
 }

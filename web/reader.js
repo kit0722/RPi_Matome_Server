@@ -2374,6 +2374,22 @@ function makeAlfalfalfaBodyBundle(doc, title='') {
       for(const part of ordered){
         if(part.matches('.article_body')){
           for(const eye of part.querySelectorAll(':scope > .eye-catch')) nodes.push(eye);
+          // The publisher's roundup template uses a separate cover. It
+          // precedes the whole collection, not the numbered first item.
+          for(const eye of part.querySelectorAll(':scope > .catch')){
+            if(!eye.nextElementSibling?.matches('.pickup_main')||
+               !eye.nextElementSibling.querySelector('.res_block')||
+               eye.querySelectorAll('img').length!==1||eye.querySelector('iframe,video')||
+               eye.textContent.trim())continue;
+            const pic=eye.querySelector(':scope > a[href] > img.pict[src]');
+            const own=url=>{
+              try{const u=new URL(url,'https://alfalfalfa.com/');
+                return /^https?:$/.test(u.protocol)&&u.hostname==='livedoor.blogimg.jp'&&
+                  /\.(?:jpe?g|webp|png|gif)$/i.test(u.pathname);
+              }catch{return false;}
+            };
+            if(pic&&own(pic.getAttribute('src'))&&own(pic.parentElement.getAttribute('href')))nodes.push(eye);
+          }
         }
         let replies=[...part.querySelectorAll(':scope > .res_block')];
         if(!replies.length) replies=[...part.querySelectorAll('.res_block')].filter(el=>!el.closest(noiseSel));
@@ -7220,6 +7236,21 @@ function protectImgurEmbeds(root, base='') {
 // Remember source reply boundaries even after sanitize removes CSS classes.
 // Keep the marker out of serialized HTML and never trust one from the page.
 const replySourceLinks = new WeakSet();
+function retainOpeningCitations(clone,base){
+  // This publication uses a quotation before the first numbered reply.
+  // Only keep a literal source beside its prose, never a commercial card
+  // or the nested "view on social network" link.
+  if(mediaHost(base)==='lifehack2ch.livedoor.biz'){
+    for(const a of clone.querySelectorAll('blockquote.AAA > a[href]')){
+      const raw=a.getAttribute('href');
+      if(!/^https?:\/\//i.test(raw)||a.children.length||a.textContent.trim()!==raw||
+         isAffiliateAdUrl(raw,base)||articleParts.affiliate.test(raw))continue;
+      const prose=Array.from(a.parentNode.childNodes).filter(n=>n.nodeType===3).map(n=>n.textContent).join('');
+      if(cleanText(prose).length>=8&&!/(?:おすすめ|関連記事|購入|スポンサー|^PR[：:])/i.test(cleanText(prose)))
+        replySourceLinks.add(a);
+    }
+  }
+}
 function stripInlineAffiliateCards(clone) {
   for (const a of clone.querySelectorAll('a[href^="https://al.fanza.co.jp/"]')) {
     const quote=a.closest('blockquote.res_quote');
@@ -7235,6 +7266,7 @@ function stripInlineAffiliateCards(clone) {
 }
 function retainReplySources(clone, base) {
   stripInlineAffiliateCards(clone);
+  retainOpeningCitations(clone,base);
   for (const a of clone.querySelectorAll(':is([data-reader-post],.t_b,.res-body,.res_body,.resbody,.res_text,.res-text,.resbody_text,.resBody,.body_text) a[href]')) {
     let u;
     try { u = new URL(a.getAttribute('href'), base); } catch { continue; }
@@ -7264,6 +7296,7 @@ function sanitize(root, base) {
   const clone = root.cloneNode(true);
   // Also cover inline stylesheets and preloads inside preserved reply wrappers.
   for(const el of clone.querySelectorAll('base,link,meta,script,style,object,embed'))el.remove();
+  cleanStoredArticleLinks(clone,base);
   captureArticleMedia(clone,base);
   retainReplySources(clone,base);
   if (new URL(base,location.href).hostname==='ideal2ch.livedoor.biz') {
@@ -7347,7 +7380,7 @@ function sanitize(root, base) {
       if (src) { if(PREPARING && el.closest("video,audio")){el.dataset.videoSource=src;el.removeAttribute("src");} else el.setAttribute("src", src); }
     }
 
-    if (el.tagName === "A") {
+    if (el.tagName === "A" && el.hasAttribute("href")) {
       const href = absUrl(el.getAttribute("href"), base);
       if (href) el.setAttribute("href", href);
       el.setAttribute("target", "_self");
@@ -7684,6 +7717,12 @@ function removeMidArticleExternalCards(container, baseUrl="") {
     // forum reply. The generic article-link cleanup must not delete that reply.
     if (isMatometaNewsUrl(baseUrl) && replySignalCount(block)>0) continue;
 
+    // A neighbouring recommendation can share a quote with a genuine
+    // source. Remove just that card, never their common parent.
+    if(block!==a&&Array.from(block.querySelectorAll('a[href]')).some(link=>
+        replySourceLinks.has(link)||isResolvedCitation(link,baseUrl))){
+      a.remove();continue;
+    }
     const clone = block.cloneNode(true);
     for (const x of [...clone.querySelectorAll("a[href]")]) x.remove();
     let leftover = cleanText(clone.textContent || "")
@@ -7773,22 +7812,6 @@ function removeMidArticleLinkModules(container, baseUrl="") {
   }
 }
 
-// The local tutorial screenshot can name a retailer in the filename
-// or accessibility text. The preparation worker may already proxy its URL.
-// Leave other signals (banner, PR, affiliate, links, etc.) for both cleaners.
-function articlePhotoEvidence(img,key,base){
-  if(!/amazon|amzn|rakuten|楽天|アマゾン/i.test(key) || mediaHost(base)!=='iphone-mania.jp' ||
-     !img.closest('figure') || img.closest('a[href]'))return key;
-  try{
-    const raw=img.getAttribute('data-src')||img.getAttribute('src');
-    let origin=new URL(raw,location.href);
-    if(origin.origin===location.origin && origin.pathname==='/api/proxy')
-      origin=new URL(origin.searchParams.get('url'));
-    if(origin.hostname==='iphone-mania.jp' && origin.pathname.startsWith('/wp-content/uploads/'))
-      return key.replace(/amazon|amzn|rakuten|楽天|アマゾン/ig,'');
-  }catch{}
-  return key;
-}
 function removeStandalonePromoImages(container, baseUrl="") {
   if (!container) return;
   const promoRe=/(?:amazon|amzn|rakuten|楽天|アマゾン|affiliate|affili|(?:^|[^a-z0-9])ad[-_./]|advert|banner|promo|sponsor|スポンサー|広告|a8\.net|valuecommerce|moshimo|trafficgate|criteo|doubleclick|googlesyndication|i-mobile|nend)/i;

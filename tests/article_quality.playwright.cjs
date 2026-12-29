@@ -1593,6 +1593,42 @@ async function main(){
   passed('PASS a dated opening message excludes the cover and a counter cannot introduce a bogus reply');
   assert.deepEqual(leads.slice(4),[2,2]);
   passed('PASS already saved duplicate covers do not hide photos intentionally quoted by two different replies');
+  const sourceAndReactions=await p.evaluate(()=>{
+    const base='https://lifehack2ch.livedoor.biz/archives/123.html';
+    const link='https://www.athome.co.jp/story/1/';
+    const raw=document.implementation.createHTMLDocument('').body;
+    raw.innerHTML='<div><blockquote class="AAA">記事の出典を以下に示します。<br><a href="'+link+'">'+link+'</a>'+
+      '<a href="https://hb.afl.rakuten.co.jp/store/">買い物に誘導</a></blockquote></div>'+
+      '<a name="more"></a><a href="javascript:void(0)">残す発言</a>'+
+      '<div data-reader-post="1">'+'十分な長さの通常の投稿です。'.repeat(30)+'</div>';
+    const out=prepareCandidate(raw,base,'確認');
+    const cached=document.createElement('div');
+    cached.innerHTML='<a name="more" href="https://lifehack2ch.livedoor.biz/archives/null"></a>'+
+      '<a href="https://example.test/null">正式なページ</a><a href="javascript:void(0)">リンクの説明</a>';
+    cleanStoredArticleLinks(cached,base);
+    const hrefs=root=>Array.from(root.querySelectorAll('a[href]'),a=>a.getAttribute('href'));
+    const checks=[hrefs(out),!!out.querySelector('a[name=more]'),out.textContent.includes('残す発言'),
+      hrefs(cached),!!cached.querySelector('a[name=more]'),cached.textContent.includes('リンクの説明')];
+    const holder=document.createElement('div');
+    const hollow='<blockquote><blockquote data-x-embed-preserve="1"> </blockquote><br>'+
+      '<a href="https://example.test/a.jpg" data-direct-image-expanded="1"></a><br></blockquote>';
+    const tail=part=>'<section class="jin-reaction-tail"><div>'+hollow+part+'</div></section>';
+    holder.innerHTML='<p>前の本文</p>'+tail('')+tail('<blockquote>元記事からの追加の感想</blockquote>')+
+      tail('<blockquote><img src="a.jpg"></blockquote>')+tail('<a href="https://example.test/source">出典</a>');
+    mergeJinReactions(holder);mergeJinReactions(holder);
+    return [checks,[holder.querySelectorAll('section').length,holder.querySelectorAll('blockquote').length,
+      holder.querySelectorAll('img').length,holder.textContent.trim(),hrefs(holder)],
+      ['https://blog.esuteru.com/lite/archives/123/comments/1823708/?p=2',
+       'https://blog.esuteru.com/archives/123.html#comments',
+       'https://example.test/lite/archives/123/comments/1823708/'].map(isPublisherListing)];
+  });
+  assert.deepEqual(sourceAndReactions[0],[['https://www.athome.co.jp/story/1/'],true,true,
+    ['https://example.test/null'],true,true]);
+  passed('PASS keep the editorial citation and named anchor without inventing a null or executable link');
+  assert.deepEqual(sourceAndReactions[1],[3,2,1,'前の本文元記事からの追加の感想出典',['https://example.test/source']]);
+  passed('PASS discard empty duplicate quotation frames after retaining unique words, source and media');
+  assert.deepEqual(sourceAndReactions[2],[true,false,false]);
+  passed('PASS keep the Esuteru comment pager as an attachment only, not a completed article');
   const videoGallery=await p.evaluate(()=>{
     const isolated=document.implementation.createHTMLDocument('');
     const root=isolated.createElement('div');
@@ -1622,6 +1658,41 @@ async function main(){
   passed('PASS a duplicate player in a quote is merged while both bitrates and the next reply survive');
   assert.deepEqual(videoGallery.slice(6),[2,2]);
   passed('PASS do not deduplicate videos across replies or duplicate a direct preview beside a quoted photo');
+  const reopened=await p.evaluate(()=>{
+    const parse=s=>new DOMParser().parseFromString(s,'text/html');
+    const photo='https://livedoor.blogimg.jp/author/imgs/7/0/cover.jpg';
+    const cover=dest=>'<div class="catch"><a href="'+dest+'"><img class="pict" width="560" height="293" src="'+photo+'"></a><br></div>';
+    const item=n=>'<div class="res_block"><div class="res_info"><span class="res_num">'+n+'</span> ： 筆者 ID:Writer</div>'+
+      '<div class="res_body">紹介する本文'+n+'</div></div>';
+    const documentFor=href=>parse('<div class="main_article_contents_inner"><div class="article_body"><div id="ad_rs"></div>'+
+       cover(href)+'<div class="pickup_main"><h2>話題の紹介</h2>'+item(1)+item(2)+item(3)+'</div></div></div>');
+    const bundle=href=>makeAlfalfalfaBodyBundle(documentFor(href));
+    const selected=bundle(photo),other=bundle('https://example.test/promos');
+    const url='https://video.twimg.com/amplify_video/113355/vid/avc1/540x540/c.mp4';
+    const key=preparedVideoKey(url),record={url,key,urls:[url],kind:'video'};
+    const movie='<div class="prepared-video" data-video-key="'+key+'">'+
+       '<button class="prepared-video-play"><span>再生</span></button><a class="prepared-video-source" href="'+url+'">元動画</a></div>';
+    const text='<span data-reader-head="1">1:</span><span data-reader-post="1"><strong>冒頭<br>'+
+       '<a href="'+url+'" data-video-expanded="1">'+url+'</a>';
+    const next='<p><span data-reader-post="2">次の投稿</span></p>';
+    // A block card inside P is moved out of the reply on HTML reparse.
+    // Reload a legacy snapshot and verify both the binding and its owner.
+    const reload=parse('<p>'+text+movie+'</strong></span></p>'+next).body;
+    const bindings=bindReaderVideos(reload,{videos:[record]});
+    const card=reload.querySelector('.prepared-video');
+    const fresh=parse('<p>'+text+'</strong></span></p>'+next).body;
+    bindReaderVideos(fresh,{videos:[record]});
+    const onceMore=parse(fresh.innerHTML).body;
+    const own=n=>n.querySelector('.prepared-video')?.closest('[data-reader-post]')?.dataset.readerPost;
+    return [selected.querySelectorAll('.catch img.pict').length,selected.querySelectorAll('.res_block').length,
+       other.querySelectorAll('.catch img').length,reload.querySelectorAll('.prepared-video').length,own(reload),
+       bindings.get(card)?.key===key,card.querySelector('a.prepared-video-source')?.getAttribute('href')===url,
+       reload.querySelector('[data-reader-post="2"]').textContent,own(onceMore)];
+  });
+  assert.deepEqual(reopened.slice(0,3),[1,3,0]);
+  passed('PASS editorial cover in the separate Alfalfalfa pickup template stays before all replies');
+  assert.deepEqual(reopened.slice(3),[1,'1',true,true,'次の投稿','1']);
+  passed('PASS keep a single player in the owning paragraph after legacy and new HTML round trips');
   const good=await read('full');
   assert.equal(good.error,undefined);
   assert.deepEqual(good.calls,[source,source+'?page=2']);
@@ -1747,6 +1818,55 @@ async function main(){
     });
     assert.deepEqual(ordinary,[1,'本人の感想']);
     passed('PASS normal photo discussing a sale inside the post',mode);
+    const preparedRetail=await page.evaluate(()=>{
+      const restore=base=>{
+        const el=document.createElement('div');
+        const photo=(tag,text,linked=false)=>'<figure>'+(linked?'<a href="https://hb.afl.rakuten.co.jp/shop/">':'')+
+          '<img alt="'+text+'" src="/prepared/assets/'+tag.repeat(64)+'.jpg">'+(linked?'</a>':'')+
+          '<figcaption>設定の確認手順</figcaption></figure>';
+        el.innerHTML=photo('a','楽天市場の利用制限画面')+photo('b','楽天 商品を購入')+
+          photo('c','楽天 広告')+photo('d','Amazonの設定例')+photo('e','楽天市場',true)+
+          '<figure><img alt="楽天" src="/prepared/assets/unverified.jpg"></figure>';
+        document.body.append(el);
+        try{
+          stripDisplayChrome(el,base);
+          return Array.from(el.querySelectorAll('img'),i=>i.alt);
+        }finally{el.remove()}
+      };
+      return [restore('https://iphone-mania.jp/news-12345/'),restore('https://example.test/other')];
+    });
+    assert.deepEqual(preparedRetail,[['楽天市場の利用制限画面','Amazonの設定例'],[]]);
+    passed('PASS final reader keeps local tutorial figures but rejects ads, purchase links and unrelated hosts',mode);
+    const paused=await page.evaluate(async()=>{
+      const scenarios=['offscreen','rewind','ended','error','replaced','playing','different','unplayed','detached'];
+      const group=scenarios.map(kind=>{
+        const box=document.createElement('div'),video=document.createElement('video');
+        document.getElementById('content').append(box);
+        box.append(video);
+        let now=.81,writes=0,playing=false;
+        let source='clip.mp4';
+        const emit=name=>video.dispatchEvent(new Event(name));
+        Object.defineProperties(video,{
+          currentTime:{get:()=>now,set:value=>{now=value;writes++}},
+          readyState:{get:()=>4},duration:{get:()=>8},paused:{get:()=>!playing},
+          currentSrc:{get:()=>source},played:{get:()=>({length:kind==='unplayed'?0:1,start:()=>0,end:()=>.81})}
+        });
+        preserveReaderPause(video);
+        emit('pause');
+        now=kind==='different'?2:0;
+        if(kind==='rewind'){emit('seeking');emit('seeked')}
+        if(kind==='ended'||kind==='error')emit(kind);
+        if(kind==='playing'){playing=true;emit('play')}
+        if(kind==='replaced')source='other.mp4';
+        if(kind==='detached')box.remove();
+        return ()=>{emit('emptied');box.remove();return [now,writes]};
+      });
+      for(let i=0;i<3;i++)window.dispatchEvent(new Event('scroll'));
+      await new Promise(resolve=>setTimeout(resolve,270));
+      return group.map(read=>read());
+    });
+    assert.deepEqual(paused,[[.81,1],[0,0],[0,0],[0,0],[0,0],[0,0],[2,0],[0,0],[0,0]]);
+    passed('PASS paused scroll position recovers only a spontaneous reset in the same played clip',mode);
     const indent=await page.evaluate(()=>{
       const test=document.createElement('div');
       test.innerHTML='<span>見出し<br>欄外'+'　'.repeat(12)+'━━<br>文末</span><span>標準</span><pre>'+'　'.repeat(12)+'</pre>';
@@ -2176,7 +2296,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,106,'article quality check count');
+  assert.equal(completed.size,115,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

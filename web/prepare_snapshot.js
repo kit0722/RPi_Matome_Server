@@ -744,7 +744,9 @@ async function prepareSnapshot(info) {
       tweet_id:tweetId,tweet_token:tweetId?((Number(tweetId)/1e15)*Math.PI).toString(36).replace(/(0+|\.)/g,''):'',
       media_id:media.dataset.mediaId || '',kind:media.tagName.toLowerCase()};
     preparedVideos.push(record);
-    const card=document.createElement('div');card.className='prepared-video';card.dataset.videoKey=key;if(requiredVideo)card.dataset.requiredMedia='1';
+    // A DIV closes an enclosing P on reparse. The player has block
+    // layout via CSS, but must remain phrasing content inside a paragraph.
+    const card=document.createElement(media.closest('p')?'span':'div');card.className='prepared-video';card.dataset.videoKey=key;if(requiredVideo)card.dataset.requiredMedia='1';
     const button=document.createElement('button');button.type='button';button.className='prepared-video-play';
     if(poster){const img=document.createElement('img');img.src=poster;img.alt='動画サムネ';button.append(img);}
     const label=document.createElement('span');label.textContent='▶ 動画を再生';button.append(label);card.append(button);

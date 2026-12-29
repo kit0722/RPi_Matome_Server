@@ -156,8 +156,11 @@ ASSET_RE = re.compile(r"^/prepared/assets/([a-f0-9]{64}\.[a-z0-9]{1,8})$")
 def _publisher_listing(url):
     # On these two Livedoor publications the root query paginates the blog.
     # Keep WordPress permalinks and queries on actual article paths intact.
-    return bool(re.fullmatch(r'(?:negisoku\.com|rabitsokuhou\.2chblog\.jp)\?p=[0-9]+',
-                             _story_address(url)))
+    address = _story_address(url)
+    # Comment pagination supplies the parent article. It isn't a second
+    # story even if the page has a title, date and an HTTP success status.
+    return bool(re.fullmatch(r'(?:negisoku\.com|rabitsokuhou\.2chblog\.jp)\?p=[0-9]+', address)
+                or re.match(r'blog\.esuteru\.com/(?:lite/)?archives/[0-9]+/comments(?:[/?]|$)', address))
 
 
 def _story_address(raw):

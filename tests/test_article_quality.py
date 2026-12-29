@@ -132,7 +132,10 @@ class ArticleQuality(unittest.TestCase):
         alias='https://www.negisoku.com/?utm_source=blog&p=4'
         story='https://www.negisoku.com/archives/123.html?p=4'
         wordpress='https://example.net/?p=2'
-        self.queue(listing,alias,story,wordpress)
+        comments='https://blog.esuteru.com/lite/archives/123/comments/1823708/?p=2'
+        self.queue(listing,alias,story,wordpress,comments)
+        with self.assertRaisesRegex(ValueError,'記事一覧'):
+            self.publish(story,original_url=comments)
         with self.db.connect() as c:
             urls={r[0] for r in c.execute('SELECT url FROM articles')}
         self.assertEqual(urls,{story,wordpress})
