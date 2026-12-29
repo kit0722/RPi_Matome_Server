@@ -4,6 +4,13 @@
 const {chromium,devices}=require('playwright');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+const completed=new Set();
+function passed(...parts){
+  const label=parts.join(' ');
+  assert.ok(!completed.has(label),'duplicate check: '+label);
+  completed.add(label);
+  console.log(label);
+}
 const web=path.resolve(__dirname,'../web');
 const server='http://matome.local';
 const source='https://gahalog.2chblog.jp/archives/100.html';
@@ -92,7 +99,7 @@ async function main(){
   });
   assert.deepEqual(postCases,[[2,true,12,0,0],[2,true,0,0,0],[2,true,0,0,0],[2,true,0,0,0],
     [2,false,2,0,0],[2,false,0,1,0],[2,false,0,2,0],[1,false,0,0,0],[1,false,0,0,0],[2,true,0,0,0]]);
-  console.log('PASS preserved numbered posts, sibling images and galleries, excluded ad lookalikes');
+  passed('PASS preserved numbered posts, sibling images and galleries, excluded ad lookalikes');
   const folded=await p.evaluate(async()=>{
     const url=host=>'https://'+host+'/archives/253.html';
     const doc=t=>new DOMParser().parseFromString('<article>'+t+'</article>','text/html');
@@ -129,7 +136,7 @@ async function main(){
       pickRabbitArticleRoot(whole,'',false)?.querySelectorAll('[data-reader-post]').length];
   });
   assert.deepEqual(folded,[2,true,true,true,'本文に残す',true,true,true,true,19]);
-  console.log('PASS first reply outside fold, cited post, attached video and source-only message');
+  passed('PASS first reply outside fold, cited post, attached video and source-only message');
   const variants=await p.evaluate(()=>{
     const parse=s=>new DOMParser().parseFromString(s,'text/html');
     const doc=(host,body)=>{
@@ -168,7 +175,7 @@ async function main(){
   });
   assert.deepEqual(variants,[[['1','本文1'],['8','本文8'],['4','本文4']],true,
      [true,true,true,true,true],0,['発言'],['本当の先頭の末尾','二番目'],1,0,1,true,2,true,true,true,false]);
-  console.log('PASS legacy reply variants, trailing dates, nested spans, first reply range, favicons and MP4 destination');
+  passed('PASS legacy reply variants, trailing dates, nested spans, first reply range, favicons and MP4 destination');
   const malformed=await p.evaluate(()=>{
     const parse=s=>new DOMParser().parseFromString('<article>'+s+'</article>','text/html');
     const base='https://inazumanews2.com/archives/1234.html';
@@ -187,7 +194,7 @@ async function main(){
       page.querySelectorAll('img').length,page.body.textContent.includes('本についての投稿')];
   });
   assert.deepEqual(malformed,[['14','6','15'],[true,false,false],['1'],2,1,true]);
-  console.log('PASS unclosed publisher wrapper has no body of its own, retain the following posts and ordinary shopping discussion');
+  passed('PASS unclosed publisher wrapper has no body of its own, retain the following posts and ordinary shopping discussion');
   const plainSource=await p.evaluate(()=>{
     const origin='http://example.5ch.net/test/read.cgi/test_2/1700000000/';
     const test=extra=>citedThread(new DOMParser().parseFromString('<div class="article-body-inner">'+
@@ -197,7 +204,7 @@ async function main(){
       test('<p>'+origin.replace('.net/','.net.fake/')+'</p>')];
   });
   assert.deepEqual(plainSource,['ch/test_2/1700000000','','','','']);
-  console.log('PASS standalone original source line, ignore inline commentary, untrusted domain and ambiguous threads');
+  passed('PASS standalone original source line, ignore inline commentary, untrusted domain and ambiguous threads');
   const firstOnly=await p.evaluate(()=>{
     const uri='https://alfalfalfa.com/articles/123.html';
     function sample(n){
@@ -220,7 +227,7 @@ async function main(){
     return [sample(2),sample(3),sample(4)];
   });
   assert.deepEqual(firstOnly,Array(3).fill([true,false,true,1,1,true,true]));
-  console.log('PASS first bare reply survives sanitizing without requiring a published second reply');
+  passed('PASS first bare reply survives sanitizing without requiring a published second reply');
   const sharedStatus=await p.evaluate(async()=>{
     const holder=document.createElement('article');
     const quote=(id,caption)=>'<blockquote data-x-embed-preserve="1" data-tweet-id="'+id+'" class="twitter-tweet"><p>'+caption+'</p><a href="https://x.com/i/status/'+id+'">日時</a></blockquote>';
@@ -240,7 +247,7 @@ async function main(){
     }finally{window.fetch=old;holder.remove();}
   });
   assert.deepEqual(sharedStatus,[[1,1,1],1,[1,'同じ引'],[1,'後の引'],[1,'読者の']]);
-  console.log('PASS repeated embedded posts retain separate captions, one request per ID');
+  passed('PASS repeated embedded posts retain separate captions, one request per ID');
   const headlines=await p.evaluate(()=>{
     const parse=s=>new DOMParser().parseFromString(s,'text/html');
     const base='https://news.2chblog.jp/archives/100.html';
@@ -262,7 +269,7 @@ async function main(){
   assert.deepEqual(headlines,[headline,'別の実記事',headline,headline,headline,headline,
     '【速報】見出しの意味は守るｗｗｗ',headline+'とIT速報',headline+'：別のブログ',
     '並んだ本：上：下','いよいよ、いよいよ','IT速報','【前編】【後編】両方の記事について']);
-  console.log('PASS article heading over site masthead, verified suffix only, preserve deliberate repetitions');
+  passed('PASS article heading over site masthead, verified suffix only, preserve deliberate repetitions');
   const inserted=await p.evaluate(()=>{
     const parse=(html,host)=>{
       const root=new DOMParser().parseFromString(html,'text/html');
@@ -280,7 +287,7 @@ async function main(){
       parse(recommend+'本文','nwknews.jp'),parse('<div class="t_b">'+recommend+'本文</div>','nwknews.jp')];
   });
   assert.deepEqual(inserted,[['1：読者はじめ途中終わり引用品名品名',3],['意見最後',0],['本文',0],['厳選サイト様記事紹介他のサイト本文',1]]);
-  console.log('PASS shopping units inside numbered replies, publisher cross-promotion and ordinary product quotations');
+  passed('PASS shopping units inside numbered replies, publisher cross-promotion and ordinary product quotations');
   const continued=await p.evaluate(()=>{
     const doc=new DOMParser().parseFromString('<div class="entrybody">'+
       '<div id="resid1"><div>1：匿名 2026/12/27 12:34</div><br><b><span></span></b>'+
@@ -292,7 +299,7 @@ async function main(){
     return threadParts(doc,link).map(m=>[m.num,m.body.textContent,m.body.querySelectorAll('img').length]);
   });
   assert.deepEqual(continued,[['1','出典続き',1],['3','前半後半',1],['5','次のレス',0]]);
-  console.log('PASS empty bold opener, sibling citation and gallery stay inside their own reply');
+  passed('PASS empty bold opener, sibling citation and gallery stay inside their own reply');
   const artwork=await p.evaluate(()=>{
     const root=document.createElement('div');
     root.innerHTML='<div data-reader-head="1"><a href="/zoom"><img src="/lead.jpg"></a><br>1：投稿者 12:34 ID:x</div>'+
@@ -308,7 +315,7 @@ async function main(){
   });
   assert.deepEqual(artwork,[[['/lead.jpg','','/zoom'],['/a.jpg','2',''],['/b.jpg','2','']],
     [['1','1','1　投稿者 12:34 ID:x'],['7','7','7　引用者 12:56 ID:y']],['本人の文章','二人目の文章'],[true,true,false,false]]);
-  console.log('PASS masthead photo and post gallery with author data, WordPress versus Livedoor pagination');
+  passed('PASS masthead photo and post gallery with author data, WordPress versus Livedoor pagination');
   const aligned=await p.evaluate(()=>{
     const uri='https://www.negisoku.com/archives/128.html';
     const h='<div class="t_h">1: 投稿主 2026/12/25 17:00</div>';
@@ -334,7 +341,7 @@ async function main(){
       test(a=>a.querySelector('[data-reader-post="6"]').dataset.readerPost='2')];
   });
   assert.deepEqual(aligned,[true,5,5,['5'],3,null,null,null,null,null]);
-  console.log('PASS per-post content, missing header, duplicate ordinal, order and truly empty source');
+  passed('PASS per-post content, missing header, duplicate ordinal, order and truly empty source');
   const controls=await p.evaluate(source=>{
     const d=t=>new DOMParser().parseFromString(t,'text/html');
     const match=(a,b,n=2)=>followsArticlePage(a,b,n);
@@ -372,7 +379,7 @@ async function main(){
   assert.deepEqual(controls.videos,[['/main.mp4','/alternate.webm'],['/second.mp4']]);
   assert.ok(controls.poster.endsWith('/movie.jpg')&&!controls.iframed);
   assert.equal(controls.portal,'https://player.vimeo.com/video/1234');
-  console.log('PASS pagination 14 controls, media order, fallback and distinct posts');
+  passed('PASS pagination 14 controls, media order, fallback and distinct posts');
   const preserved=await p.evaluate(source=>{
     const parse=s=>new DOMParser().parseFromString(s,'text/html');
     const links=Array.from({length:7},(_,i)=>'<a href="https://example.org/article/'+i+'">参考にした関連資料の見出し'+i+'</a>').join('');
@@ -421,7 +428,7 @@ async function main(){
   },source);
   assert.deepEqual(preserved,{lead:1,mid:true,menus:0,marked:['twitter-tweet'],own:'22',parent:'',quoted:false,
     printed:['','','','','','123','234'],headers:2,bodies:['地図','写真'],inline:true,gap:false,pages:[3,3],ads:0,cites:3});
-  console.log('PASS nested references, video after navigation, numbered replies, inline comments and page gaps');
+  passed('PASS nested references, video after navigation, numbered replies, inline comments and page gaps');
   const recovery=await p.evaluate(async()=>{
     const answer=[];
     const normal=window.fetch;
@@ -471,7 +478,7 @@ async function main(){
     const quoted=['good','picture','short'].includes(kind);
     assert.deepEqual(fields,[terminal?0:1,true,true,quoted,false,kind!=='good',true],kind);
   }
-  console.log('PASS 11 official text fallback, missing media, upstream refusal, unsafe and mismatched responses');
+  passed('PASS 11 official text fallback, missing media, upstream refusal, unsafe and mismatched responses');
   const sourceProof=await p.evaluate(()=>{
     const make=s=>new DOMParser().parseFromString(s,'text/html');
     const anchor=host=>'<a href="https://'+host+'/test/read.cgi/news/1234567890/l50?foo=bar">引用元</a>';
@@ -552,7 +559,7 @@ async function main(){
   });
   assert.deepEqual(quotes,[[1,'公開された見出し',1,1],[1,'公開された見出し',0,1],
     [1,'error'],[1,'error'],[1,'error'],[0,undefined,0,2]]);
-  console.log('PASS legacy templates, isolated labels and publisher citations');
+  passed('PASS legacy templates, isolated labels and publisher citations');
   const commerce=await p.evaluate(()=>{
     const doc=t=>new DOMParser().parseFromString(t,'text/html');
     const base=h=>'https://'+h+'/archives/441.html';
@@ -581,7 +588,7 @@ async function main(){
   });
   assert.deepEqual(commerce,{summary:[true,true,false,false,false],count:['読みたい本はここです。出典末尾',1,0],
     reference:['引用元本文',1,1],real:['開始元記事終了',1,0],sale:['画像の見え方本の名前',0,0]});
-  console.log('PASS tagged catalogues vs articles, external sources and mid-post feeds');
+  passed('PASS tagged catalogues vs articles, external sources and mid-post feeds');
   const distinct=await p.evaluate(()=>{
     const example='https://gossip1.net/article/12345.html';
     const msg='地図の新しい路線について';
@@ -620,7 +627,7 @@ async function main(){
             [original.present,original.images,original.video,final.present,final.images,final.video,replaced,later.present,later.images,later.video,eighth]];
   });
   assert.deepEqual(distinct,[[['1','2'],0,0,false,false],[['1','2'],1,1,false,true],[['1','2'],1,1,false,true],['3','8'],[true,1,false,true,1,false,true,true,1,false,1]]);
-  console.log('PASS numbered definitions, forum and reader comments in their own sections');
+  passed('PASS numbered definitions, forum and reader comments in their own sections');
   const packed=await p.evaluate(n=>{
     const cells=Array.from({length:n},(_,i)=>{
       const seq=i+1;
@@ -638,7 +645,7 @@ async function main(){
       last:box.querySelector('.site-feedback-card:last-child')?.dataset.commentNumber};
   },32);
   assert.deepEqual(packed,{count:32,appended:32,isolated:true,last:'32'});
-  console.log('PASS packed comments, independent headers, equal reactions, duplicate block');
+  passed('PASS packed comments, independent headers, equal reactions, duplicate block');
   const fidelity=await p.evaluate(async()=>{
     const read=(text,url='https://news.2chblog.jp/archives/912.html')=>{
       const doc=new DOMParser().parseFromString(text,'text/html');
@@ -667,7 +674,7 @@ async function main(){
   assert.deepEqual(fidelity.opaque,[['','筆者 2026年1月2日 15:00','本文',0]]);
   assert.deepEqual(fidelity.f,[['','寄稿者 2026年1月2日 14:55','絵文字',1]]);
   assert.deepEqual(fidelity.same.map(r=>[r[0],r[2]]),[['17','同じ'],['8','同じ']]);
-  console.log('PASS publisher ordinals, opaque keys, same-text readers, inline rating and emoji');
+  passed('PASS publisher ordinals, opaque keys, same-text readers, inline rating and emoji');
   const vip='https://news23vip.livedoor.blog/archives/5902234.html';
   const older=n=>n+' 名前：<b>寄稿者</b> 2026/12/23(水) 14:00:00 ID:AB'+n+'<br>'+
      '<span>実際に読んで感じたことを記載した長めの投稿です。本文の順番も確認します。'+n+'</span><br>';
@@ -691,7 +698,7 @@ async function main(){
   },{raw:pageOf(older(1)+older(12)+older(9),rated(4)+rated(1)),vip});
   assert.deepEqual(vipProbe,[3,3,[['4','感想本文4',true],['1','感想本文1',true]],'今週の人気記事今週の人気記事',0]);
   assert.equal(log.attempts.filter(u=>u==='https://parts.blog.livedoor.jp/img/star/3.gif').length,1);
-  console.log('PASS reconstructed forum, distinct reader section, shared rating and adjacent popular widget');
+  passed('PASS reconstructed forum, distinct reader section, shared rating and adjacent popular widget');
   await start();
   const streams=await p.evaluate(async()=>{
     const parse=t=>new DOMParser().parseFromString(t,'text/html');
@@ -735,7 +742,7 @@ async function main(){
   assert.equal(streams.good[0],2);
   assert.deepEqual(streams.good.slice(1).map(x=>[x[0],x[2]]),[['1','返事1'],['13','返事13'],['6','返事6']]);
   assert.deepEqual(streams.missing,[2,'missing']);assert.match(streams.repeat[1],/重複/);
-  console.log('PASS read-only public comments, nested lists, page boundaries, redirect and truncation');
+  passed('PASS read-only public comments, nested lists, page boundaries, redirect and truncation');
   const tpl=await p.evaluate(()=>{
     const parent='<div id="comments-list"><div class="comment-box"><div class="comment-header"><span class="comment-number">8</span> '+
       '<span class="comment-author">作者</span> <span class="comment-datetime">2026年12月28日 09:30</span></div><div class="comment-body">逆順</div></div></div>';
@@ -751,7 +758,7 @@ async function main(){
   });
   assert.deepEqual(tpl,[['8','8 作者 2026年12月28日 09:30','逆順'],['2','2: 読者 2026年12月28日 09:31','意見'],
     ['15','15 26/12/28 11:29','短文'],['4','4 ：読者：2026/12/28 11:29:47 ID:111','本文のみ']]);
-  console.log('PASS publisher-specific comments, visible list numbers, names, IDs, timestamps');
+  passed('PASS publisher-specific comments, visible list numbers, names, IDs, timestamps');
   const checks=await p.evaluate(()=>{
     const cards=[{number:'6',meta:'筆者',body:'見本の例'}, {number:'3',meta:'読者',body:'異なる投稿'}];
     const broken=['swap','clip','meta','same','media'].map(t=>{
@@ -777,7 +784,7 @@ async function main(){
       catalogue:parse('<div class="article-body">導入'+offer+'<div class="t_b">投稿'+offer+'</div>結び</div>','kasemato.net')};
   });
   assert.deepEqual(checks,{broken:[true,true,true,true,true],quote:['引用文引用続き',0,1],catalogue:['導入投稿購入結び',0,1]});
-  console.log('PASS content and order independent of count, targeted affiliate removal within a quote');
+  passed('PASS content and order independent of count, targeted affiliate removal within a quote');
   const images=await p.evaluate(()=>{
     const extract=(host,html)=>{
       const doc=new DOMParser().parseFromString(html,'text/html');
@@ -802,7 +809,7 @@ async function main(){
   });
   for(const row of images.slice(0,-1))assert.deepEqual(row,[['cover.jpg','',false],['post.jpg','',false]]);
   assert.deepEqual(images.at(-1),[['share.jpg','',false]]);
-  console.log('PASS mastheads, shared buttons, reader images and PageSpeed lazy sources');
+  passed('PASS mastheads, shared buttons, reader images and PageSpeed lazy sources');
   const detached=await p.evaluate(async()=>{
     const parse=async(site,markup)=>{
       const source='https://'+site+'/archives/232.html';
@@ -839,7 +846,7 @@ async function main(){
   });
   assert.deepEqual(detached,{akb:[['読者の感想'],'引用した本文',false],jin:[['読者の感想'],'引用した本文',false],
      anige:[['引用した本文','引用した本文'],'引用した本文',false],preserved:true,quote:true,marker:false,books:[12,0],untrusted:'offer'});
-  console.log('PASS captured list appears once, quoted comments remain, title list contains no retailer links');
+  passed('PASS captured list appears once, quoted comments remain, title list contains no retailer links');
   const read=async(mode)=>{
     await start();
     return p.evaluate(async({mode,source,raw1,raw2})=>{
@@ -868,7 +875,7 @@ async function main(){
     const missing=await read(mode);
     assert.ok(!missing.article);assert.match(missing.error,pattern);
   }
-  console.log('PASS two pages, four replies, three comments and three negative controls');
+  passed('PASS two pages, four replies, three comments and three negative controls');
   for(const mode of ['light','dark']){
     const page=await browser.newPage({...devices['iPhone 13'],locale:'ja-JP',serviceWorkers:'block'});
     await stub(page,article,log);
@@ -896,7 +903,7 @@ async function main(){
       }finally{holder.remove()}
     });
     assert.deepEqual(sharedMedia,[[0,0,0],[3,1,1],[1,1,1],[1,1,1],[1,0,0]]);
-    console.log('PASS poster, GIF identity and per-reply photo association',mode);
+    passed('PASS poster, GIF identity and per-reply photo association',mode);
     const weights=await page.evaluate(()=>{
       const root=document.createElement('div');root.id='content';root.className='content';
       const lines=['全部同じテンプレート','強調は<strong>この語句</strong>だけ','最後のレス'];
@@ -911,7 +918,7 @@ async function main(){
       }finally{root.remove();mixed.remove()}
     });
     assert.equal(weights[0],'400');assert.ok(+weights[1]>=600 && +weights[2]>=600);
-    console.log('PASS automatic template weight, nested emphasis and a distinct bold reply',mode);
+    passed('PASS automatic template weight, nested emphasis and a distinct bold reply',mode);
     const ordinary=await page.evaluate(()=>{
       const holder=document.createElement('div');
       holder.innerHTML='<div data-reader-post="2"><div><a href="https://livedoor.blogimg.jp/source/cover.jpg">'+
@@ -923,7 +930,7 @@ async function main(){
       }finally{holder.remove()}
     });
     assert.deepEqual(ordinary,[1,'本人の感想']);
-    console.log('PASS normal photo discussing a sale inside the post',mode);
+    passed('PASS normal photo discussing a sale inside the post',mode);
     const indent=await page.evaluate(()=>{
       const test=document.createElement('div');
       test.innerHTML='<span>見出し<br>欄外'+'　'.repeat(12)+'━━<br>文末</span><span>標準</span><pre>'+'　'.repeat(12)+'</pre>';
@@ -1018,10 +1025,11 @@ async function main(){
     });
     assert.deepEqual(intact,[[14,true,false,0],[0,true,false,0],[0,true,false,0],[0,true,false,1],[0,true,false,0],[1,true,false,0]]);
     await page.close();
-    console.log('PASS final reader',mode,'anchors, emphasis, post order and width');
+    passed('PASS final reader',mode,'anchors, emphasis, post order and width');
   }
   assert.deepEqual(log.errors,[]);assert.equal(log.external,0);
-  console.log('PASS ARTICLE_QUALITY 32');
+  assert.equal(completed.size,35,'article quality check count');
+  console.log('PASS ARTICLE_QUALITY 35');
  }finally{await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});
