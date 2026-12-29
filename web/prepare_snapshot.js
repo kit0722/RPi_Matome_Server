@@ -48,14 +48,22 @@ function preparedYouTubeCard(id) {
 async function prepareInstagramPosts(root,warnings=[]) {
   const articleHasText=cleanText(root?.textContent||'').length >= 160;
   const blocks=[...root.querySelectorAll('[data-instagram-post-url]')];
-  const seen=new Set();
+  const seen=new Set(),scoped=readerMediaKeys(),cards=new Map();
   for(const block of blocks){
     const required=block.dataset?.requiredMedia==='1' || block.dataset?.requiredReply==='1' || !!block.closest('[data-required-reply="1"]');
     const kind=String(block.dataset.instagramKind||'').toLowerCase();
     const postUrl=String(block.dataset.instagramPostUrl||'').trim();
     const postId=String(block.dataset.instagramPostId||'').trim();
     if(!postUrl||!postId){block.remove();continue;}
-    if(seen.has(postId)){block.remove();continue;}seen.add(postId);
+    const ref=scoped(block,postId);
+    if(seen.has(ref)){block.remove();continue;}seen.add(ref);
+    if(cards.has(postId)){
+      const copy=cards.get(postId).cloneNode(true);
+      for(const img of copy.querySelectorAll('img,video')){
+        if(required)img.dataset.requiredMedia='1';else delete img.dataset.requiredMedia;
+      }
+      block.replaceWith(copy);continue;
+    }
     const card=document.createElement('div');card.className='instagram-static-card';card.dataset.instagramPostId=postId;card.dataset.instagramPostUrl=postUrl;
     let resolved=null;
     try{
@@ -87,6 +95,7 @@ async function prepareInstagramPosts(root,warnings=[]) {
       const msg=document.createElement('p');msg.className='instagram-static-fallback';msg.textContent='Instagram投稿画像を取得できませんでした';card.append(msg);
     }
     const link=document.createElement('a');link.href=postUrl;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Instagramで見る';card.append(link);
+    cards.set(postId,card);
     block.replaceWith(card);
   }
 }
@@ -183,16 +192,20 @@ async function restoreXSourceImages(card,blocks,required,warnings) {
 
 async function prepareXPosts(root, warnings=[]) {
   const targets=new Map();
+  const fallbackBudget={remaining:2};
   for (const el of root.querySelectorAll('iframe[src],a[href],.x-static-card[data-x-static-url],[data-x-embed-preserve="1"]')) {
-    let raw=el.dataset.xStaticUrl || el.getAttribute('href') || el.getAttribute('src') || '';
-    if (!raw && el.matches?.('[data-x-embed-preserve="1"]')) raw=el.querySelector?.('a[href*="/status/"]')?.getAttribute('href') || '';
-    let id=xStatusId(raw);
-    if (!id && /(?:platform\.twitter\.com|platform\.x\.com)/i.test(raw)) id=new URL(raw,location.href).searchParams.get('id') || '';
-    if (!/^\d+$/.test(id)) continue;
-    const block=el.closest('.x-static-card,[data-x-embed-preserve="1"],.x-official-embed-wrap') || el;
+    const block=el.closest('.x-static-card,[data-x-embed-preserve="1"],.x-official-embed-wrap')||el;
+    // A native quote includes its own links. Resolve the quote once by its
+    // owner, without converting a referenced status into the whole quote.
+    if(el!==block && block.matches('blockquote,.x-static-card'))continue;
+    const raw=el.dataset.xStaticUrl || el.getAttribute('href') || xStatusUrlFromElement(el);
+    const id=xStatusId(raw);
+    if(!id)continue;
     const required=block.dataset?.requiredMedia==='1' || !!block.closest?.('[data-required-reply="1"]') || el.dataset?.requiredMedia==='1';
     if (!targets.has(id)) targets.set(id, {blocks:new Set(),required:false});
-    targets.get(id).blocks.add(block);
+    const record=targets.get(id);
+    record.blocks.add(block);
+    if(!record.url)record.url=xCanonicalPost(raw);
     if(required)targets.get(id).required=true;
   }
   async function makeCard(tweet, depth=0, required=false) {
@@ -275,8 +288,22 @@ async function prepareXPosts(root, warnings=[]) {
     try {
       const token=((Number(id)/1e15)*Math.PI).toString(36).replace(/(0+|\.)/g,'');
       const res=await fetch(`https://cdn.syndication.twimg.com/tweet-result?id=${id}&lang=ja&token=${token}`);
-      if (!res.ok) throw new Error('X投稿の取得失敗: '+id);
-      card=await makeCard(await res.json(),0,required);
+      if(!res.ok){
+        const status=await xResponseStatus(res);
+        const canRead=required&&[404,410,500,502,503,504].includes(status);
+        const post=canRead&&await fetchXPostOEmbed(target.url,fallbackBudget);
+        if(!post)throw new Error('X投稿の取得失敗 ('+(status||'不明')+')');
+        card=await makeCard({id_str:id,text:post.text,user:{name:post.author,screen_name:post.handle}},0,required);
+        card.dataset.xSource='oembed';
+        if(post.mediaHint){
+          warnings.push({media_type:'x',failed_url:post.url,required_reply:required,
+            reason:'Xの本文のみ取得。リンク先の画像・動画は未確認',completed:false});
+        }
+      }else{
+        const tweet=await res.json();
+        if(String(tweet?.id_str||'')!==id)throw new Error('X投稿の参照先が一致しません');
+        card=await makeCard(tweet,0,required);
+      }
     } catch (e) {
       const articleText=cleanText(root.textContent||'').length;
       const otherMedia=root.querySelectorAll('img,video,iframe,blockquote,.x-static-card,.instagram-static-card').length;
@@ -292,34 +319,59 @@ async function prepareXPosts(root, warnings=[]) {
       const link=document.createElement('a');link.href=card.dataset.xStaticUrl;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Xで見る';
       card.append(msg);if(note.textContent)card.append(note);card.append(link);
     }
-    const existing=[...blocks].filter(el=>el.isConnected);
-    await restoreXSourceImages(card,existing,required,warnings);
-    if (existing.length) { existing[0].replaceWith(card); for (const extra of existing.slice(1)) extra.remove(); }
+    // Resolve a status only once. Its quoted text and embedded images belong
+    // to the quoting reply, including when the remote endpoint is unavailable.
+    const groups=new Map();
+    for(const el of blocks){
+      if(!el.isConnected)continue;
+      const owner=readerMediaOwner(el);
+      if(!groups.has(owner))groups.set(owner,[]);
+      groups.get(owner).push(el);
+    }
+    const prototype=card;
+    for(const existing of groups.values()){
+      const card=groups.size===1?prototype:prototype.cloneNode(true);
+      const required=groups.size===1 ? !!target.required :
+        existing.some(el=>el.dataset?.requiredMedia==='1'||el.closest('[data-required-reply="1"]'));
+      if(!required&&target.required){
+        delete card.dataset.requiredMedia;
+        for(const media of card.querySelectorAll('[data-required-media]'))delete media.dataset.requiredMedia;
+      }
+      if(card.classList.contains('x-static-fallback')){
+        const preserved=cleanText(existing[0].textContent||'');
+        card.querySelector('p').textContent=preserved||'X投稿を取得できませんでした';
+        const note=card.querySelector('small');
+        if(!preserved)note?.remove();
+        else if(!note){
+          const info=document.createElement('small');
+          info.textContent='Xの追加情報を取得できませんでした';card.querySelector('p').after(info);
+        }
+      }
+      await restoreXSourceImages(card,existing,required,warnings);
+      existing[0].replaceWith(card);
+      for(const extra of existing.slice(1))extra.remove();
+    }
   }
 }
 function cleanupXEmbedDuplicates(root) {
-  const idOf=el=>{
-    const raw=el?.dataset?.xStaticUrl || el?.querySelector?.('a[href*="/status/"]')?.href || el?.getAttribute?.('src') || '';
-    return typeof xStatusId==='function' ? xStatusId(raw) : (String(raw).match(/status\/(\d+)/)?.[1]||'');
-  };
-  const keepById=new Map();
+  const idOf=el=>xStatusId(el?.dataset?.xStaticUrl||xStatusUrlFromElement(el));
+  const keepById=new Map(),scoped=readerMediaKeys();
   for (const card of [...root.querySelectorAll('.x-static-card[data-x-static-url]')]) {
     const id=idOf(card); if(!id)continue;
-    if(!keepById.has(id)) keepById.set(id,card); else card.remove();
+    const key=scoped(card,id);if(!keepById.has(key)) keepById.set(key,card); else card.remove();
   }
   for (const el of [...root.querySelectorAll('blockquote[data-x-embed-preserve="1"],[data-x-embed-preserve="1"]')]) {
     if(!el.isConnected || el.classList?.contains('x-static-card'))continue;
     const id=idOf(el); if(!id)continue;
-    const keep=keepById.get(id);
+    const keep=keepById.get(scoped(el,id));
     if(keep){
       if(el.contains(keep)) el.replaceWith(keep); else el.remove();
     }
   }
   for (const f of [...root.querySelectorAll('iframe[src]')]) {
-    const src=f.getAttribute('src')||'';
-    if (/(?:x\.com|twitter\.com|platform\.(?:x|twitter)\.com)/i.test(src)) {
-      const wrap=f.closest('.x-official-embed-wrap,blockquote,[data-x-embed-preserve="1"]')||f;
-      const id=idOf(f); const keep=id?keepById.get(id):null;
+    if(isXEmbedIframe(f)){
+      const wrap=f.closest('.x-official-embed-wrap,[data-x-embed-preserve="1"]')||f;
+      const id=idOf(f); const keep=id?keepById.get(scoped(f,id)):null;
       if(keep && wrap.contains?.(keep)) wrap.replaceWith(keep); else wrap.remove();
     }
   }
@@ -385,6 +437,7 @@ function stripNonArticleChromeBeforePrepare(root){
   const {affiliate}=articleParts;
   const early=[...root.querySelectorAll('nav,div,p,ul,ol,li,span')].slice(0,120);
   for(const el of early){
+    if(el.closest('[data-reader-post],[data-reader-head]')||el.querySelector('[data-reader-post]'))continue;
     if(!el.isConnected)continue; if(el.matches?.('[data-required-reply="1"],[data-gossip-reply-unit="1"],[data-instagram-preserve="1"],[data-instagram-post-url],.instagram-static-card,.site-feedback-section,.site-feedback-card')||el.closest?.('[data-required-reply="1"],[data-gossip-reply-unit="1"],.site-feedback-section')||el.querySelector?.('[data-required-reply="1"],[data-gossip-reply-unit="1"],[data-required-media="1"],[data-instagram-preserve="1"],[data-instagram-post-url],.instagram-static-card,.site-feedback-section,.site-feedback-card'))continue; const t=clean(el.textContent); if(!t||t.length>420)continue;
     if(/^\d+\s*(?:コメ|コメント)$/.test(t)&&!el.querySelector(mediaSel)){el.remove();continue;}
     if(/^(?:Date|Category)\s*[:：]?/i.test(t)&&t.length<100&&!el.querySelector(mediaSel)){el.remove();continue;}
@@ -447,6 +500,10 @@ function trimAllJungleHeader(root){
 
 async function prepareSnapshot(info) {
   const root=contentEl;
+  // Comment cards are never evidence that the article itself is readable.
+  if(info.feedbackPages?.some(rows=>rows.length)){
+    for(const section of root.querySelectorAll('.site-feedback-section'))section.remove();
+  }
   const requiredExpected=root.querySelectorAll('img[data-required-media="1"]').length;
   let requiredResolved=0;
   const warnings=[];
@@ -466,6 +523,10 @@ async function prepareSnapshot(info) {
   removeFloatingDuplicates(root);
   await prepareInstagramPosts(root,warnings);
   await prepareXPosts(root,warnings);
+  if(warnings.some(w=>w.media_type==='x'&&w.reason==='X投稿の参照先が一致しません')){
+    const context=info.newsPostIds?.length?'NEWS4VIPの複数X投稿':info.jinPostIds?.length?'JINの複数X投稿':'X投稿';
+    throw new Error('記事品質: '+context+'の参照先が一致しません');
+  }
   cleanupXEmbedDuplicates(root);
   deduplicateYouTubeEmbeds(root);
   // Some summary sites embed a direct Imgur/image URL in an iframe. It is an image, not an active frame.
@@ -584,6 +645,10 @@ async function prepareSnapshot(info) {
         break;
       } catch (e) { lastError=e; }
     }
+    if(chosen && lastError && img.dataset.readerSources){
+      warnings.push({media_type:'image-alternate',failed_url:candidates[0]||'',
+        reason:'第一候補の画像を取得できないため別の解像度を使用',completed:true});
+    }
     if (!chosen) {
       const required=img.dataset.requiredMedia==='1';
       const raw=String(candidates[0]||img.getAttribute('src')||'').trim();
@@ -594,8 +659,8 @@ async function prepareSnapshot(info) {
       if(required && textLen<60 && otherMedia===0){
         throw new Error('重要画像を取得できません'+(raw?': '+raw:''));
       }
-      if(required) warnings.push({media_type:'image',failed_url:raw,required_reply:firstReplyMedia,
-        reason:String(lastError?.message||lastError||'取得失敗'),completed:!firstReplyMedia});
+      warnings.push({media_type:'image',failed_url:raw,required_reply:firstReplyMedia,
+        reason:String(lastError?.message||lastError||'取得失敗'),completed:!firstReplyMedia&&!required});
       // Keep the article publishable when one image fails and useful body/other media remains.
       // Semantic images in reply #1 / image-only replies are handled above and stay retryable.
       const fallback=document.createElement(raw?'a':'span');
@@ -663,16 +728,25 @@ async function prepareSnapshot(info) {
     }
     media.replaceWith(card);
   }
+  // Raw post restoration and site-specific inserts may bypass the first pass.
+  for(const el of root.querySelectorAll('base,link,meta,script,style,object,embed'))el.remove();
+  const notes=document.createTreeWalker(root,NodeFilter.SHOW_COMMENT);
+  const discarded=[];
+  while(notes.nextNode())discarded.push(notes.currentNode);
+  for(const note of discarded)note.remove();
   for (const source of root.querySelectorAll('picture source')) source.remove();
   for (const el of root.querySelectorAll('*')) {
     for (const attr of [...el.attributes]) {
-      if (attr.name.startsWith('on') || attr.name==='srcset' || /url\s*\(/i.test(attr.value) && attr.name==='style') el.removeAttribute(attr.name);
+      if (attr.name.startsWith('on') || ['srcset','srcdoc','ping','background'].includes(attr.name) || /url\s*\(/i.test(attr.value) && attr.name==='style') el.removeAttribute(attr.name);
     }
     if (el.getAttribute('src')?.startsWith(location.origin+'/prepared/')) el.setAttribute('src',new URL(el.src).pathname);
     if (el.getAttribute('poster')?.startsWith(location.origin+'/prepared/')) el.setAttribute('poster',new URL(el.poster).pathname);
   }
   stripArticleFooterJunk(root);
   cleanupXEmbedDuplicates(root);
+  // The same bytes may have several source URLs. Compare the resolved files
+  // after preparation, with GIFs keyed by their animation and not the poster.
+  retainReaderPhotos(root,canonicalMediaKey,readerMediaKeys());
   if(!cleanText(root.textContent)&&!root.querySelector('img[src],video,audio,iframe[src],.prepared-video,.youtube-inline-card'))
     throw new Error('整形後の本文が空です。既存の完成本文を維持して再試行します。');
   if(info.kanasoku){
@@ -695,8 +769,29 @@ async function prepareSnapshot(info) {
   if (!thumb) thumb=await makeNoImageThumb();
   try { const thumbProbe=new Image();thumbProbe.src=thumb;await thumbProbe.decode();if(!thumbProbe.naturalWidth)throw new Error('thumbnail decode failed'); }
   catch { thumb=await makeNoImageThumb();const thumbProbe=new Image();thumbProbe.src=thumb;await thumbProbe.decode(); }
-  const commentStats=root.dataset?.esuteruCommentAppended!=null?{kind:'esuteru',expected:Number(root.dataset.esuteruCommentExpected||0),primary:Number(root.dataset.esuteruCommentPrimary||0),fallback:Number(root.dataset.esuteruCommentFallback||0),appended:Number(root.dataset.esuteruCommentAppended||0),final:Number(root.querySelectorAll?.('.site-feedback-card')?.length||0),fetch_pages:Number(root.dataset.esuteruCommentFetchPages||0),fetch_errors:Number(root.dataset.esuteruCommentFetchErrors||0),bytes:Number(root.dataset.esuteruCommentFetchBytes||0),loose:Number(root.dataset.esuteruCommentLoose||0),errors:String(root.dataset.esuteruCommentFetchErrorDetails||'')}:(root.dataset?.gossipCommentAppended!=null?{kind:'gossip1',marker:String(root.dataset.gossipCommentMarker||''),roots:Number(root.dataset.gossipCommentRoots||0),primary:Number(root.dataset.gossipCommentPrimary||0),marker_items:Number(root.dataset.gossipCommentMarkerItems||0),expected:Number(root.dataset.gossipCommentExpected||0),appended:Number(root.dataset.gossipCommentAppended||0),final:Number(root.querySelectorAll?.('.site-feedback-card')?.length||0)}:null);
+  splitReaderHeaderPhotos(root);
+  const threadStats=info.threadRecords && inspectThreadParts(root,info.threadRecords,info.structured);
+  const commentStats=(info.feedbackPages && appendReaderFeedback(root,info.feedbackPages)) || (root.dataset?.esuteruCommentAppended!=null?{kind:'esuteru',expected:Number(root.dataset.esuteruCommentExpected||0),primary:Number(root.dataset.esuteruCommentPrimary||0),fallback:Number(root.dataset.esuteruCommentFallback||0),appended:Number(root.dataset.esuteruCommentAppended||0),final:Number(root.querySelectorAll?.('.site-feedback-card')?.length||0),fetch_pages:Number(root.dataset.esuteruCommentFetchPages||0),fetch_errors:Number(root.dataset.esuteruCommentFetchErrors||0),bytes:Number(root.dataset.esuteruCommentFetchBytes||0),loose:Number(root.dataset.esuteruCommentLoose||0),errors:String(root.dataset.esuteruCommentFetchErrorDetails||'')}:(root.dataset?.gossipCommentAppended!=null?{kind:'gossip1',marker:String(root.dataset.gossipCommentMarker||''),roots:Number(root.dataset.gossipCommentRoots||0),primary:Number(root.dataset.gossipCommentPrimary||0),marker_items:Number(root.dataset.gossipCommentMarkerItems||0),expected:Number(root.dataset.gossipCommentExpected||0),appended:Number(root.dataset.gossipCommentAppended||0),final:Number(root.querySelectorAll?.('.site-feedback-card')?.length||0)}:null));
   // v0.1.138: persist Esuteru comments separately from article HTML as plain structured records.
+  // The body, thumbnail and numbering have already been validated. Resolve
+  // only the distinct icons, then reuse their local paths at every occurrence.
+  const glyphs=[...root.querySelectorAll('.site-feedback-section[data-reader-feedback] img.reader-glyph[data-comment-source]')];
+  if(glyphs.length){
+    const resolved=new Map();
+    for(const img of glyphs){
+      const url=img.dataset.commentSource;
+      img.removeAttribute('data-comment-source');
+      if(!resolved.has(url)){
+        if(resolved.size>=64)throw new Error('読者コメントの画像取得上限を超えました');
+        const file=await prepareAsset(url);
+        const probe=new Image();probe.src=file;await probe.decode();
+        if(!probe.naturalWidth||probe.naturalWidth>256||probe.naturalHeight>256)
+          throw new Error('読者コメント用の画像を確認できません');
+        resolved.set(url,file);
+      }
+      img.setAttribute('src',resolved.get(url));
+    }
+  }
   const siteFeedback=(root.dataset?.esuteruCommentAppended!=null)?[...root.querySelectorAll('.site-feedback-card')].map(card=>({
     number:String(card.dataset.commentNumber||''),
     meta:cleanText(card.querySelector('.site-feedback-meta')?.textContent||''),
@@ -734,7 +829,9 @@ async function prepareSnapshot(info) {
     prepared:Number(root.dataset.matometanewsPreparedReplies||0),
     final:Number(root.dataset.matometanewsFinalReplies||0)
   }:null;
-  return {schema:33,complete:true,title:info.title,original_url:info.finalUrl,
+  const quality={version:1,forum:threadStats||null,...(info.forumRef?{forum_ref:info.forumRef}:{}),pages:Number(articleEl.dataset.joinedPages||1),
+    reader_comments:root.querySelectorAll('.site-feedback-card').length};
+  return {schema:33,complete:true,title:info.title,original_url:info.finalUrl,quality,
     source_date:info.date,meta:metaEl.textContent,html:root.innerHTML,thumb,assets:[...preparedAssets],videos:preparedVideos,warnings,comment_stats:commentStats,site_feedback:siteFeedback,gossip_body_stats:gossipBodyStats,alfalfa_body_stats:alfalfaBodyStats,reply_stats:matometaReplyStats};
 }
 

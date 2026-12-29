@@ -108,7 +108,8 @@ class FeedRecovery(unittest.TestCase):
         feeds=[url for name,url in fields if name in enabled]
         core=re.findall(r'const (?:OWATA|HUB_2CH|NEW_SOKU|MATOMEANT) = "(.*?)";',page)
         self.assertEqual(len(core),4)
-        self.assertEqual(len(enabled),63)
+        self.assertEqual(len(enabled),67)
+        self.assertEqual(enabled,{name for name,_ in fields})
         self.assertEqual(len(feeds),len(set(feeds)))
         self.assertEqual(len(feeds),len(enabled))
         for url in feeds+core:

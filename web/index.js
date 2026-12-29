@@ -16,6 +16,8 @@ const LIST_CACHE_KEY = "matome_ready_items_v38";
 const LIST_CACHE_META_KEY = "matome_ready_meta_v38";
 const FAST_CORE_TIMEOUT_MS = 12000;
 
+// Use each publisher's verified feed address. No automatic fallback
+// from a failed HTTPS connection. The display names remain stable.
 const EXTRA_FEEDS = [
   // スマホで読んでいる主要サイトはアンテナ経由だけにせず、
   // 各サイトのRSS/RDFも直接読む。これでサイト別の件数が数件だけになるのを防ぐ。
@@ -25,43 +27,43 @@ const EXTRA_FEEDS = [
   { name: "なんJ PRIDE", url: "https://nanjpride.blog.jp/index.rdf" },
   { name: "アルファルファモザイク", url: "https://alfalfalfa.com/index.rdf" },
   { name: "ニュー速クオリティ", url: "https://news4vip.livedoor.biz/index.rdf" },
-  { name: "日刊やきう速報", url: "https://blog.livedoor.jp/yakiusoku/index.rdf" },
+  { name: "日刊やきう速報", url: "http://blog.livedoor.jp/yakiusoku/index.rdf" },
   { name: "痛いニュース(ﾉ∀`)", url: "https://itainews.com/index.rdf" },
-  { name: "はちま起稿", url: "https://blog.esuteru.com/index.rdf" },
-  { name: "VIPPER速報", url: "https://vippers.jp/index.rdf" },
-  { name: "ぶる速-VIP", url: "https://burusoku-vip.com/index.rdf" },
+  { name: "はちま起稿", url: "http://blog.esuteru.com/index.rdf" },
+  { name: "VIPPER速報", url: "http://vippers.jp/index.rdf" },
+  { name: "ぶる速-VIP", url: "http://burusoku-vip.com/index.rdf" },
   { name: "ネギ速", url: "https://www.negisoku.com/index.rdf" },
   { name: "カナ速", url: "https://kanasoku.info/index.rdf" },
   { name: "ハムスター速報", url: "https://hamusoku.com/index.rdf" },
   { name: "ガハろぐNews", url: "https://gahalog.2chblog.jp/index.rdf" },
   { name: "なんJクエスト", url: "https://inutomo11.com/index.rdf" },
-  { name: "キニ速", url: "https://blog.livedoor.jp/kinisoku/index.rdf" },
-  { name: "ゴールデンタイムズ", url: "https://blog.livedoor.jp/goldennews/index.rdf" },
+  { name: "キニ速", url: "http://blog.livedoor.jp/kinisoku/index.rdf" },
+  { name: "ゴールデンタイムズ", url: "https://goldennews.blog.jp/index.rdf" },
   { name: "もみあげチャ～シュ～", url: "https://michaelsan.livedoor.biz/index.rdf" },
-  { name: "VIPPERな俺", url: "https://blog.livedoor.jp/news23vip/index.rdf" },
-  { name: "ふぇー速", url: "https://fesoku.net/index.rdf" },
-  { name: "暇人＼(^o^)／速報", url: "https://himasoku.com/index.rdf" },
+  { name: "VIPPERな俺", url: "https://news23vip.livedoor.blog/index.rdf" },
+  { name: "ふぇー速", url: "http://fesoku.net/index.rdf" },
+  { name: "暇人＼(^o^)／速報", url: "http://himasoku.com/index.rdf" },
   { name: "暇つぶしニュース", url: "https://blog.livedoor.jp/rbkyn844/index.rdf" },
-  { name: "大艦巨砲主義！", url: "https://military38.com/index.rdf" },
+  { name: "大艦巨砲主義！", url: "https://taikankyohou.com/index.rdf" },
   { name: "うしみつ", url: "https://usi32.com/index.rdf" },
   { name: "流速VIP", url: "https://ryusoku.com/index.rdf" },
-  { name: "まとめたニュース", url: "https://matometanews.com/index.rdf" },
-  { name: "はーとログ", url: "https://blog.livedoor.jp/love120331/index.rdf" },
-  { name: "スコールちゃんねる", url: "https://squallchannel.com/index.rdf" },
+  { name: "まとめたニュース", url: "http://matometanews.com/index.rdf" },
+  { name: "はーとログ", url: "http://blog.livedoor.jp/love120331/index.rdf" },
+  { name: "スコールちゃんねる", url: "http://squallchannel.com/index.rdf" },
   { name: "ラビット速報", url: "https://rabitsokuhou.2chblog.jp/index.rdf" },
   // 2026-09 高更新枠として追加。ジャンルを限定せず更新量を優先。
-  { name: "NEWSまとめもりー", url: "https://www.akb48matomemory.com/index.rdf" },
+  { name: "NEWSまとめもりー", url: "http://www.akb48matomemory.com/index.rdf" },
   { name: "おーるじゃんる", url: "https://crx7601.com/index.rdf" },
   { name: "オレ的ゲーム速報@刃", url: "https://jin115.com/index.rdf" },
-  { name: "わんこーる速報！", url: "https://onecall2ch.com/index.rdf" },
+  { name: "わんこーる速報！", url: "http://onecall2ch.com/index.rdf" },
   { name: "アニゲー速報", url: "https://www.anige-sokuhouvip.com/?xml" },
-  { name: "オタク.com", url: "https://otakomu.jp/index.rdf" },
-  { name: "今日速2ch", url: "https://kyousoku.net/index.rdf" },
+  { name: "オタク.com", url: "http://otakomu.jp/index.rdf" },
+  { name: "今日速2ch", url: "http://kyousoku.net/index.rdf" },
   { name: "NEWSぽけまとめーる", url: "https://pokemon-goh.doorblog.jp/index.rdf" },
   { name: "不思議.net", url: "https://world-fusigi.net/index.rdf" },
-  { name: "稲妻速報", url: "https://inazumanews2.com/index.rdf" },
+  { name: "稲妻速報", url: "http://inazumanews2.com/index.rdf" },
   { name: "2ろぐちゃんねる", url: "https://2logch.com/feed" },
-  { name: "カオスちゃんねる", url: "https://chaos2ch.com/index.rdf" },
+  { name: "カオスちゃんねる", url: "http://chaos2ch.com/index.rdf" },
   { name: "ワラノート", url: "https://waranote.livedoor.biz/index.rdf" },
   { name: "ガジェット2ch", url: "https://www.gadget2ch.com/index.rdf" },
   { name: "ガジェットライフ速報", url: "http://gadgetlife2ch.blomaga.jp/index.rdf" },
@@ -69,15 +71,15 @@ const EXTRA_FEEDS = [
   { name: "いたしん！", url: "http://itaishinja.com/index.rdf" },
   { name: "気になるまとめ", url: "https://reiwa.2chblog.jp/index.rdf" },
   { name: "理想ちゃんねる", url: "https://ideal2ch.livedoor.biz/index.rdf" },
-  { name: "稼げるまとめ速報", url: "https://kasegeru.blog.jp/index.rdf" },
+  { name: "稼げるまとめ速報", url: "https://kasemato.net/index.rdf" },
   { name: "投資ちゃんねる", url: "https://toushichannel.net/index.rdf" },
   { name: "PS5速報！", url: "https://openworldnews.net/index.rdf" },
-  { name: "アニはつ", url: "https://anihatsu.com/index.rdf" },
+  { name: "アニはつ", url: "http://anihatsu.com/index.rdf" },
   { name: "超・マンガ速報", url: "https://chomangasokuho.blog.jp/index.rdf" },
   { name: "1000mg", url: "https://1000mg.jp/feed" },
   { name: "ニュース30over", url: "https://www.news30over.com/index.rdf" },
   { name: "2chコピペ情報局", url: "https://news.2chblog.jp/index.rdf" },
-  { name: "常識的に考えた", url: "https://blog.livedoor.jp/jyoushiki43/index.rdf" },
+  { name: "常識的に考えた", url: "http://blog.livedoor.jp/jyoushiki43/index.rdf" },
   { name: "watch＠２ちゃんねる", url: "https://www.watch2chan.com/index.rdf" },
   { name: "情報屋さん。", url: "https://jyouhouya3.net/feed" },
   { name: "ぁゃιぃ(*ﾟーﾟ)NEWS 2nd", url: "http://ayacnews2nd.com/index.rdf" },
@@ -92,6 +94,7 @@ const EXTRA_FEEDS = [
 // 手動更新時にアンテナ4系統と同時取得する直RSS。
 // タブは実際に記事が取れたサイトだけ生成されるので、死んだRSSは画面に残らない。
 const HIGH_UPDATE_NAMES = new Set([
+  "大艦巨砲主義！", "うしみつ", "はーとログ", "スコールちゃんねる",
   "iPhone Mania", "ガハろぐNews", "もみあげチャ～シュ～", "流速VIP",
   "哲学ニュースnwk", "IT速報", "なんJ PRIDE", "アルファルファモザイク", "ニュー速クオリティ",
   "日刊やきう速報", "痛いニュース(ﾉ∀`)", "はちま起稿", "VIPPER速報", "ぶる速-VIP",
@@ -458,6 +461,9 @@ async function fetchDecoded(url, opts={}) {
 
 function looksLikeArticleTitle(text) {
   const t = cleanText(text);
+  // Explicit paid-placement markers only, not words such as PR担当者.
+  const label=t.normalize('NFKC').replace(/[\u200b-\u200f\ufeff]/g,'').trim();
+  if(/^(?:【\s*(?:PR|広告|提供|タイアップ)\s*】|\[\s*(?:PR|広告|提供)\s*\]|(?:PR|広告|スポンサー提供)\s*:)|(?:【\s*PR\s*】|\[\s*PR\s*\])$/i.test(label))return false;
   return t.length >= 7 && t.length <= 220 &&
     !/^(トップページ|人気記事|新着|フォローブログ|続きを読む|もっと見る|RSS|サイトを訪問)$/.test(t);
 }
@@ -848,9 +854,11 @@ function firstLocal(el, names) {
 function htmlImage(raw, base) {
   if (!raw) return "";
   try {
-    const d = new DOMParser().parseFromString(raw, "text/html");
-    const img = d.querySelector("img");
-    return img ? absUrl(img.getAttribute("src") || img.getAttribute("data-src"), base) : "";
+    const inert = document.createElement("template");
+    inert.innerHTML = raw;
+    const img = inert.content.querySelector("img");
+    const candidate=img?.getAttribute("data-src")||img?.getAttribute("src");
+    return candidate ? absUrl(candidate, base) : "";
   } catch { return ""; }
 }
 
@@ -868,11 +876,13 @@ function parseFeed(xml, cfg, finalUrl) {
 
     let link = directChildText(n, ["link"]);
     if (!link) {
-      const linkEl = [...n.children].find(x => (x.localName || x.nodeName || "").toLowerCase().split(":").pop() === "link");
+      const linkEl = [...n.children].find(x => (x.localName || x.nodeName || "").toLowerCase().split(":").pop() === "link" &&
+        /^(?:alternate)?$/i.test(x.getAttribute("rel") || ""));
       link = linkEl?.getAttribute("href") || "";
     }
+    if (!link || link.startsWith('#')) continue;
     link = canonicalUrl(absUrl(link, finalUrl));
-    if (!link) continue;
+    if (!/^https?:\/\//i.test(link) || link === canonicalUrl(finalUrl)) continue;
 
     const dateText = directChildText(n, ["pubdate", "published", "updated", "date"]);
     let ts = Date.parse(dateText);
@@ -894,7 +904,7 @@ function parseFeed(xml, cfg, finalUrl) {
     const mediaUrl = mediaNode?.getAttribute?.("url") || "";
     const descNode = firstLocal(n, ["encoded", "description", "summary", "content"]);
     const desc = cleanText(descNode?.textContent || "");
-    const thumb = absUrl(enclosure || mediaUrl, finalUrl) || htmlImage(desc, finalUrl);
+    const thumb = ((enclosure || mediaUrl) && absUrl(enclosure || mediaUrl, finalUrl)) || htmlImage(desc, finalUrl);
 
     items.push({title, link, source, timestamp: ts, time: jstTime(ts), thumb, origin:cfg.name, timeTrust:10});
   }
@@ -991,48 +1001,12 @@ function isNearDuplicateTitle(a, b) {
 }
 
 function dedupeSimilarTopics(items) {
-  // 新しい順に見ていくので、重複が見つかった時点で先に入った方を残せば
-  // 「新しい方優先」になる。同時刻だけ画像ありを先に並べて優先する。
-  const sorted = [...items].sort((a, b) =>
-    (b.timestamp || 0) - (a.timestamp || 0) ||
-    Number(Boolean(b.thumb)) - Number(Boolean(a.thumb)) ||
-    (b.timeTrust || 0) - (a.timeTrust || 0)
-  );
-
-  const kept = [];
-  const buckets = new Map();
-  for (const item of sorted) {
-    const norm = normalizeTopicTitle(item.title);
-    if (!norm) {
-      kept.push(item);
-      continue;
-    }
-
-    const bucketKey = norm.slice(0, 2);
-    const bucket = buckets.get(bucketKey) || [];
-    const ts = Number(item.timestamp || 0);
-    let duplicate = false;
-
-    // bucket は新しい順。48時間外の相手は飛ばし、後ろにある48時間内候補も確認する。
-    for (const prev of bucket) {
-      const prevTs = Number(prev.timestamp || 0);
-      // bucket is ordered newest -> older.  A very-new entry may be >48h away
-      // while a later entry in this same bucket is still within 48h, so do not break.
-      if (ts && prevTs && prevTs - ts > TOPIC_DUP_WINDOW_MS) continue;
-      if (isNearDuplicateTitle(norm, prev._topicNorm)) {
-        duplicate = true;
-        break;
-      }
-    }
-
-    if (duplicate) continue;
-    const stored = {...item, _topicNorm:norm};
-    bucket.push(stored);
-    buckets.set(bucketKey, bucket);
-    kept.push(stored);
-  }
-
-  return kept.map(({_topicNorm, ...item}) => item);
+  // Before extraction we only know a URL and a headline. Merge URL aliases in
+  // mergeItems, then let the Pi compare the articles, images and responses.
+  return [...items].sort((a,b) =>
+    (b.timestamp||0)-(a.timestamp||0) ||
+    Number(Boolean(b.thumb))-Number(Boolean(a.thumb)) ||
+    (b.timeTrust||0)-(a.timeTrust||0));
 }
 
 function mergeItems(groups) {
@@ -1801,7 +1775,7 @@ function render(force=false, {preserveReader=false} = {}) {
     const a = document.createElement("a");
     a.className = "article-title";
     if (reads.has(item.link)) a.classList.add("read");
-    a.textContent = item.title;
+    a.textContent = readerHeadline(item.title,item.source,item.link);
     if (mobileList) a.style.fontSize = `${clampFontSize(localStorage.getItem(FONT_SIZE_MOBILE_KEY) || defaultFontSize())}px`;
     a.href = articleFrameUrl(item);
     const openVerified = async () => {
@@ -1931,24 +1905,162 @@ async function fetchFastCore() {
   return discoveryResult(settled);
 }
 
-async function fetchHighUpdateFeeds() {
+// A rotating pair of registered home pages supplements (never certifies)
+// discovery. The worker supplies a cursor and owns the existing HTTP pool.
+// Do not fetch site indexes from a phone or use a ranking as a news feed.
+function publisherHome(cfg) {
+  const u=new URL(cfg.url);
+  u.search='';u.hash='';
+  u.pathname=u.pathname.replace(/(?:index\.(?:rdf|xml)|feed\/?)$/i,'');
+  return u;
+}
+function publisherLink(raw,site,base) {
+  if(!raw || raw.trim().startsWith('#'))return '';
+  try {
+    const u=new URL(raw,base), host=h=>h.hostname.toLowerCase().replace(/^www\./,'');
+    const matches=host(u)===host(site)||(host(site)==='kasegeru.blog.jp'&&host(u)==='kasemato.net');
+    if(!matches||!/^https?:$/.test(u.protocol)||u.port||u.username||u.password)return '';
+    if(site.pathname!=='/'&&!u.pathname.startsWith(site.pathname))return '';
+    const localPath=u.pathname.slice(site.pathname.length);
+    if(!/^(?:archives?\/(?:post-)?[\da-z_-]+(?:\.html?)?|articles?\/[\da-z_-]+(?:\.html?)?|blog-entry-\d+\.html?|[\w-]+-\d{4,}|\d{5,}|20\d\d\/\d{2}\/[\w\/-]+(?:\.html?)?)\/?$/i.test(localPath) &&
+       !(localPath===''&&/^\?p=\d+$/.test(u.search)))return '';
+    if(/(?:^|\/)(?:cat(?:egory)?[_-]|tag[_-]|archives\/20\d{2}(?:-|\d{2}\.html))|\b(?:comment|page)\/?/i.test(localPath))return '';
+    return canonicalUrl(u.href);
+  }catch{return '';}
+}
+function listingTime(value) {
+  // Home-page text has no zone. All supported local dates here are JST.
+  // Refuse partial dates and rollover, even when Date.parse accepts them.
+  const s=cleanText(value);
+  const m=s.match(/(?:^|[^\d])(20\d{2})(?:年|[-/.])\s*(\d{1,2})(?:月|[-/.])\s*(\d{1,2})日?(?:\([日月火水木金土]\))?(?:[ T]+|(?<=日))(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?(?![\d:])/);
+  if(!m)return NaN;
+  const [year,month,day,hour,minute,second]=m.slice(1,7).map(n=>Number(n||0));
+  if(month<1||month>12||day<1||day>new Date(Date.UTC(year,month,0)).getUTCDate()||
+     hour>23||minute>59||second>59)return NaN;
+  const pad=n=>String(n).padStart(2,'0');
+  return Date.parse(year+'-'+pad(month)+'-'+pad(day)+'T'+pad(hour)+':'+pad(minute)+':'+pad(second)+(m[7]||'+09:00'));
+}
+function parsePublisherListing(html,cfg,finalUrl,now=Date.now()) {
+  if(!html||html.length>3000000)return [];
+  const site=publisherHome(cfg);
+  const template=document.createElement('template');
+  template.innerHTML=html; // keep remote media, frames and custom elements inert
+  const roots='article,.article-outer,.hentry,.index_article,.blogbody2,.article-list-main,.aj-news-item';
+  const titles='h1 a[href],h2 a[href],h3 a[href],.article-title a[href],.article-title-outer>a[href],.postTitle>a[href],.aj-news-title a[href]';
+  const dates='time[datetime],abbr.updated[title],.article-date-outer,.article-date,.date-data,time,.posted1,.posted3';
+  const items=[],seen=new Set();
+  // Itainews groups multiple items beneath one calendar date. Never take
+  // the timestamps printed inside the thread as publication time.
+  let groupDay='',lastPosted=Infinity;
+  for(const el of template.content.querySelectorAll(roots)){
+    if(items.length>=60)break;
+    if(el.closest('nav,.widget,.widget-sidebar,.ranking,.related-posts,.popularArticlesWithImage,.ad,.sponsored,[hidden],[aria-hidden="true"]'))continue;
+    const own=n=>n.closest(roots)===el&&!n.closest('.comment-body,.article-body-more,.popular,.related,.widget,nav');
+    const datedGroup=site.hostname==='itainews.com'&&el.matches('.hentry');
+    if(datedGroup){
+      const stamp=[...el.querySelectorAll('.datebody abbr.updated[title],.datetop abbr.updated[title]')].find(own);
+      if(stamp){
+        const iso=stamp.title.match(/^(20\d\d-\d\d-\d\d)T\d\d:\d\d(?::\d\d)?\+09:?00$/);
+        groupDay=iso?.[1]||'';
+        lastPosted=listingTime(stamp.title);
+      }
+    }
+    const headings=[...el.querySelectorAll(titles)].filter(own);
+    if(headings.length!==1)continue;
+    const a=headings[0], title=cleanText(a.textContent);
+    if(!looksLikeArticleTitle(title))continue;
+    const link=publisherLink(a.getAttribute('href'),site,finalUrl);
+    if(!link||seen.has(link))continue;
+    let timestamp=NaN;
+    for(const node of el.querySelectorAll(dates)){
+      if(!own(node)||node.closest('.article-body,.entry-content,.post-content')&&!node.closest('.post-cate'))continue;
+      timestamp=listingTime(node.getAttribute('datetime')||node.getAttribute('title')||node.textContent);
+      if(Number.isFinite(timestamp))break;
+    }
+    if(!Number.isFinite(timestamp)&&datedGroup&&groupDay){
+      const footer=[...el.querySelectorAll('.posted.vcard.author')].find(own);
+      const m=cleanText(footer?.textContent||'').match(/\bat\s+(\d\d?:\d\d)(?![:\d])/i);
+      const clock=m?listingTime(groupDay+' '+m[1]):NaN;
+      // A missing day separator must not move yesterday's posts to today.
+      if(Number.isFinite(clock)&&clock<=lastPosted)lastPosted=timestamp=clock;
+      else if(m)groupDay='';
+    }
+    if(!Number.isFinite(timestamp)&&site.hostname==='lifehack2ch.livedoor.biz'){
+      const entry=el.querySelector(':scope > .entrylistbody');
+      const stamp=[...(entry?.childNodes||[])].find(n=>n.nodeType===3&&n.nodeValue.trim());
+      if(stamp)timestamp=listingTime(stamp.nodeValue);
+    }
+    if(!Number.isFinite(timestamp)&&site.hostname==='1000mg.jp'){
+      const date=el.querySelector('.article-outer-3');
+      if(date)timestamp=listingTime(date.textContent);
+    }
+    if(!Number.isFinite(timestamp)||timestamp>now+10*60000||timestamp<now-7*86400000)continue;
+    seen.add(link);
+    items.push({title,link,source:cfg.name,timestamp,time:jstTime(timestamp),thumb:'',origin:cfg.name,timeTrust:8,listing:true});
+  }
+  return items;
+}
+async function fetchPublisherListing(cfg) {
+  const url=publisherHome(cfg).href;
+  const x=await fetchDecoded(url,{timeout:8000,cache:'no-cache'});
+  const items=parsePublisherListing(x.text,cfg,x.finalUrl||url);
+  return {items,stale:x.stale};
+}
+
+async function fetchHighUpdateFeeds(cursor=null) {
   // Raspberry Pi版では数十RSSを一斉にTLS接続すると失敗しやすい。
-  // 既存のpoolを使い、最大6本ずつ取得する。
+  // 既存のpoolを使い、一覧と合計で最大4本ずつ取得する。
   const tasks = HIGH_UPDATE_FEEDS.map(cfg => async () => {
     const x = await fetchDecoded(cfg.url, {timeout: 45000, cache: "no-cache"});
     const items = parseFeed(x.text, cfg, x.finalUrl || cfg.url);
     if (!items.length) throw new Error(`empty feed: ${cfg.name}`);
     return {items,stale:x.stale};
   });
-  return discoveryResult(await runPool(tasks, FEED_CONCURRENCY));
+  const feedCount=tasks.length;
+  if(WORKER_MODE && Number.isSafeInteger(cursor) && cursor>=0 && feedCount){
+    for(let i=0;i<Math.min(2,feedCount);i++){
+      const cfg=HIGH_UPDATE_FEEDS[(cursor+i)%feedCount];
+      tasks.push(()=>fetchPublisherListing(cfg));
+    }
+  }
+  const responses=await runPool(tasks,FEED_CONCURRENCY);
+  const feeds=discoveryResult(responses.slice(0,feedCount));
+  return {...feeds,listing:discoveryResult(responses.slice(feedCount))};
 }
 
-async function fetchFullFastSet() {
+// A feed is a discovery hint, not an arbitrary URL queue. In particular,
+// distinct authors on blog.livedoor.jp do not share a publication root.
+function eligibleFeedArticles(items,now=Date.now()){
+  const byName=new Map(EXTRA_FEEDS.map(cfg=>[cfg.name,new URL(cfg.url)]));
+  const host=p=>p.hostname.replace(/^www\./i,'');
+  return items.filter(row=>{
+    if(!Number.isFinite(row.timestamp)||row.timestamp<now-30*86400000||row.timestamp>now+20*60000)return false;
+    const feed=byName.get(row.source);
+    if(!feed)return false;
+    try{
+      const link=new URL(row.link);
+      if(!/^https?:$/.test(link.protocol)||link.username||link.password||link.port||host(feed)!==host(link))return false;
+      // Only the article route of this registered blog is valid for a
+      // plain HTTP feed. Reject indexes, comments and cross-blog links.
+      if(feed.protocol==='http:')return !!publisherLink(link.href,publisherHome({url:feed.href}),feed.href);
+      const prefix=feed.pathname.replace(/(?:index\.rdf|feed\/?)$/i,'');
+      if(!link.pathname.startsWith(prefix)||link.pathname===feed.pathname)return false;
+      return link.pathname!==prefix||/^\?p=\d+$/.test(link.search);
+    }catch{return false}
+  });
+}
+
+async function fetchFullFastSet(cursor=null) {
   // アンテナ系統と直RSSは独立しているため同時開始する。
   // v0.1.46まではコメントに反して直列awaitだったため、遅い側の待ち時間が加算されていた。
-  const [core,direct] = await Promise.all([fetchFastCore(),fetchHighUpdateFeeds()]);
+  const [core,direct] = await Promise.all([fetchFastCore(),fetchHighUpdateFeeds(cursor)]);
+  const fresh=eligibleFeedArticles(direct.items);
   return {
-    items: keepAllowedMatomeItems(mergeItems([core.items, direct.items])),
+    feedExcluded:direct.items.length-fresh.length,
+    items: keepAllowedMatomeItems(mergeItems([core.items, fresh, direct.listing.items])),
+    listingOk:direct.listing.ok,
+    listingTotal:direct.listing.total,
+    listingStale:direct.listing.stale,
     coreOk: core.ok,
     coreStale: core.stale,
     feedStale: direct.stale,
@@ -2554,7 +2666,12 @@ function applySettingsPanelScale(v,persist=true){
 }
 function loadSettingsPanelScale(){ let v=100; try{v=localStorage.getItem(settingsPanelScaleKey())||100}catch{} return applySettingsPanelScale(v,false); }
 function applyDarkMode(on,persist=true){
-  const dark=document.documentElement.classList.contains('mobile-ui')||document.documentElement.classList.contains('tablet-ui');
+  const tablet=document.documentElement.classList.contains('tablet-ui');
+  let dark=tablet||document.documentElement.classList.contains('mobile-ui');
+  if(!tablet)try{
+    const value=localStorage.getItem('matome_theme_dark_v1');
+    if(value!==null)dark=value!=='0';
+  }catch{}
   document.documentElement.classList.toggle('setting-dark-mode',dark);
   document.documentElement.classList.toggle('setting-light-mode',!dark);
   document.body?.classList.toggle('setting-dark-mode',dark);

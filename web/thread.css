@@ -331,3 +331,9 @@ html, body { touch-action: pan-x pan-y; }
     object-fit: contain !important;
   }
 }
+
+/* Threads share the pane. The fixed tab belongs to the parent document. */
+html.mobile-ui main, html.tablet-ui main, body.embedded main { max-width:100%; }
+@media (max-height:540px) {
+  body.embedded main { padding-bottom:calc(28vh + 86px); }
+}

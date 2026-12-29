@@ -185,7 +185,7 @@ h1 {
 
 body.embedded header { padding: 10px 14px; }
 body.embedded #backBtn { display:none; }
-body.embedded main { width: min(100%, 980px); max-width: 100%; padding: 16px 18px 60px; }
+body.embedded main { width: 100%; max-width: 100%; padding: 16px 18px 60px; }
 body.embedded h1 { white-space: normal; overflow: visible; text-overflow: clip; }
 body.embedded .content { font-size: 15px; line-height: 1.6; }
 body.embedded .content pre { white-space: pre-wrap; overflow-wrap: normal; word-break: normal; }
@@ -806,7 +806,34 @@ html.mobile-ui body.reader-back-exit {
 @media (prefers-reduced-motion: reduce) {
   html.mobile-ui body.reader-back-animating { transition:none !important; }
 }
-\n\n/* v0.1.209: mobile reader theme follows the per-device dark-mode setting. */\nhtml.mobile-ui:not(.setting-dark-mode),\nhtml.mobile-ui:not(.setting-dark-mode) body { color-scheme:light; background:#fff!important; color:#222!important; }\nhtml.mobile-ui:not(.setting-dark-mode) #readerHeader { background:#fff!important; color:#222!important; border-bottom-color:#ddd!important; }\nhtml.mobile-ui:not(.setting-dark-mode) #readerHeader button,\nhtml.mobile-ui:not(.setting-dark-mode) .reader-font-size-control input,\nhtml.mobile-ui:not(.setting-dark-mode) .reader-font-size-control .reader-font-step { background:#fff!important; color:#222!important; border-color:#bbb!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .reader-font-size-control { color:#666!important; }\nhtml.mobile-ui:not(.setting-dark-mode) main,\nhtml.mobile-ui:not(.setting-dark-mode) .content { background:#fff!important; color:#222!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .content a { color:#1265b0!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .content blockquote { background:#f7f7f7!important; border-left-color:#bbb!important; color:#333!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .mobile-thread-meta,\nhtml.mobile-ui:not(.setting-dark-mode) .reply-meta,\nhtml.mobile-ui:not(.setting-dark-mode) .gossip-reply-meta { color:#777!important; -webkit-text-fill-color:#777!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .content .x-static-card,\nhtml.mobile-ui:not(.setting-dark-mode) .content .x-fallback-card,\nhtml.mobile-ui:not(.setting-dark-mode) .content .site-feedback-card,\nhtml.mobile-ui:not(.setting-dark-mode) .content .instagram-static-card { background:#fff!important; border-color:#ddd!important; color:#222!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .content .site-feedback-body { color:#222!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .content .site-feedback-meta,\nhtml.mobile-ui:not(.setting-dark-mode) .content .x-static-card .x-static-meta,\nhtml.mobile-ui:not(.setting-dark-mode) .content .x-fallback-note { color:#777!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .reader-source-badge { background:#f5e9df!important; color:#8a4d16!important; border-color:#d8b28f!important; }\nhtml.mobile-ui:not(.setting-dark-mode) #originalLink { background:#fff3c9!important; color:#765500!important; border-color:#d6bc68!important; }\n
+
+
+/* v0.1.209: mobile reader theme follows the per-device dark-mode setting. */
+html.mobile-ui:not(.setting-dark-mode),
+html.mobile-ui:not(.setting-dark-mode) body { color-scheme:light; background:#fff!important; color:#222!important; }
+html.mobile-ui:not(.setting-dark-mode) #readerHeader { background:#fff!important; color:#222!important; border-bottom-color:#ddd!important; }
+html.mobile-ui:not(.setting-dark-mode) #readerHeader button,
+html.mobile-ui:not(.setting-dark-mode) .reader-font-size-control input,
+html.mobile-ui:not(.setting-dark-mode) .reader-font-size-control .reader-font-step { background:#fff!important; color:#222!important; border-color:#bbb!important; }
+html.mobile-ui:not(.setting-dark-mode) .reader-font-size-control { color:#666!important; }
+html.mobile-ui:not(.setting-dark-mode) main,
+html.mobile-ui:not(.setting-dark-mode) .content { background:#fff!important; color:#222!important; }
+html.mobile-ui:not(.setting-dark-mode) .content a { color:#1265b0!important; }
+html.mobile-ui:not(.setting-dark-mode) .content blockquote { background:#f7f7f7!important; border-left-color:#bbb!important; color:#333!important; }
+html.mobile-ui:not(.setting-dark-mode) .mobile-thread-meta,
+html.mobile-ui:not(.setting-dark-mode) .reply-meta,
+html.mobile-ui:not(.setting-dark-mode) .gossip-reply-meta { color:#777!important; -webkit-text-fill-color:#777!important; }
+html.mobile-ui:not(.setting-dark-mode) .content .x-static-card,
+html.mobile-ui:not(.setting-dark-mode) .content .x-fallback-card,
+html.mobile-ui:not(.setting-dark-mode) .content .site-feedback-card,
+html.mobile-ui:not(.setting-dark-mode) .content .instagram-static-card { background:#fff!important; border-color:#ddd!important; color:#222!important; }
+html.mobile-ui:not(.setting-dark-mode) .content .site-feedback-body { color:#222!important; }
+html.mobile-ui:not(.setting-dark-mode) .content .site-feedback-meta,
+html.mobile-ui:not(.setting-dark-mode) .content .x-static-card .x-static-meta,
+html.mobile-ui:not(.setting-dark-mode) .content .x-fallback-note { color:#777!important; }
+html.mobile-ui:not(.setting-dark-mode) .reader-source-badge { background:#f5e9df!important; color:#8a4d16!important; border-color:#d8b28f!important; }
+html.mobile-ui:not(.setting-dark-mode) #originalLink { background:#fff3c9!important; color:#765500!important; border-color:#d6bc68!important; }
+
 /* v0.1.209: explicit mobile light reader overrides historical forced-dark mobile rules. */
 html.mobile-ui.setting-light-mode,
 html.mobile-ui.setting-light-mode body { color-scheme:light !important; background:#fff !important; color:#222 !important; }
@@ -1047,3 +1074,127 @@ html.mobile-ui .content {
   border-radius: 8px;
 }
 .content .x-static-card .x-static-text a { overflow-wrap: anywhere; }
+
+/* A phone in landscape and a wide split reader use the available pane. */
+html.mobile-ui main, html.tablet-ui main { width:100%; max-width:100%; }
+@media (max-height:540px) {
+  body.embedded main { padding-bottom:calc(28vh + 86px); }
+}
+
+/* Shared reader typography. Do not reserve horizontal space for floating tabs. */
+html #content {
+  --reader-rule:#d8dde3;
+  --reader-secondary:#525d69;
+  --reader-link:#125d9c;
+  overflow-wrap:anywhere;
+  min-width:0;
+}
+html.setting-dark-mode #content {
+  --reader-rule:#393e45;
+  --reader-secondary:#b6c0ca;
+  --reader-link:#88caff;
+}
+html #content :where(.reply-meta,.mobile-thread-meta,.site-feedback-meta):not(.meta-press-preview) {
+  color:var(--reader-secondary) !important;
+  -webkit-text-fill-color:var(--reader-secondary) !important;
+  font-size:var(--reader-meta-size,12px) !important;
+  font-weight:400 !important;
+  white-space:normal !important;
+  overflow-wrap:anywhere !important;
+  line-height:1.45 !important;
+}
+html #content [data-reader-head] {
+  display:block !important;
+  border-top:1px solid var(--reader-rule);
+  padding:.72rem 0 .22rem !important;
+  margin:.78rem 0 0 !important;
+  scroll-margin-top:4.6rem;
+}
+html #content > [data-reader-head]:first-child {
+  border-top:0;
+  margin-top:0 !important;
+  padding-top:0 !important;
+}
+html #content [data-reader-head] > strong {
+  color:var(--reader-link) !important;
+  -webkit-text-fill-color:var(--reader-link) !important;
+  font-weight:700 !important;
+  font-size:1.12em !important;
+}
+html #content [data-reader-post] {
+  display:block;
+  min-width:0;
+  overflow-wrap:anywhere;
+}
+html #content :is(img,picture,video,.prepared-video,.youtube-inline-card,.hover-gif-wrap) {
+  max-width:100% !important;
+  box-sizing:border-box;
+}
+html #content img:not(.emoji):not(.icon) { height:auto; object-fit:contain; }
+html #content .reader-reference {
+  color:var(--reader-link) !important;
+  -webkit-text-fill-color:var(--reader-link) !important;
+  text-decoration:none;
+  font-variant-numeric:tabular-nums;
+}
+html #content :where(blockquote,pre,table) { max-width:100%; }
+html #content :where(pre,table) { display:block; overflow-x:auto; }
+html #content .site-feedback-card {
+  scroll-margin-top:4.6rem;
+  min-width:0;
+  overflow-wrap:anywhere;
+}
+html #content .site-feedback-body { white-space:pre-wrap !important; }
+
+html #content .reader-text-wrap {
+  line-break:anywhere !important;
+  overflow-wrap:anywhere !important;
+  word-break:break-all !important;
+}
+
+/* A single grapheme with hundreds of combining marks cannot be broken by
+   line-break:anywhere. Keep the entire original text locally scrollable. */
+html #content .reader-wide-cluster { max-width:100%; overflow-x:auto; }
+
+/* The old narrow-screen media rule also applies when a reader selects light. */
+html.setting-light-mode #article > #title {
+  color:#1e252d !important;
+  -webkit-text-fill-color:#1e252d !important;
+}
+html.setting-dark-mode #article > #title {
+  color:#eef1f4 !important;
+  -webkit-text-fill-color:#eef1f4 !important;
+}
+html.setting-light-mode #article > #meta,
+html.setting-light-mode #article > #meta time,
+html.setting-light-mode #loading {
+  color:#525d69 !important;
+}
+
+html #content .site-feedback-card img.reader-glyph {
+  display:inline-block!important; width:1em!important; height:1em!important;
+  min-width:0!important; max-width:100%!important; margin:0 .12em!important;
+  vertical-align:-.1em!important; border:0!important; object-fit:contain!important;
+}
+html #content .site-feedback-card img.reader-glyph.reader-rating {
+  width:auto!important; height:.86em!important;
+}
+
+/* Remove template-wide bold, retaining nested emphasis. Keep the user's
+   font size and distinguish replies without extra boxes around comments. */
+html #content .reader-template-weight { font-weight:400 !important; }
+html #content .site-feedback-card:not(.meta-press-preview) {
+  margin:.65rem 0 0 !important;
+  padding:.65rem 0 0 !important;
+  border:0 !important;
+  border-top:1px solid var(--reader-rule) !important;
+  border-radius:0 !important;
+  background:transparent !important;
+}
+html #content .site-feedback-card .site-feedback-meta:not(.meta-press-preview) {
+  margin:0 0 .22rem !important;
+}
+html #content .site-feedback-card .site-feedback-body {
+  margin:0 !important;
+  line-height:1.56 !important;
+}

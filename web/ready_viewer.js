@@ -7,23 +7,27 @@ function readerFontKey() { return readerIsMobile() ? 'matome_reader_font_size_mo
 function articleDeviceIsDark(){
   const ua=navigator.userAgent||'';
   const ipad=/iPad/i.test(ua) || (navigator.platform==='MacIntel' && navigator.maxTouchPoints>1);
-  const phone=/iPhone|iPod/i.test(ua) || (/Android/i.test(ua) && /Mobile/i.test(ua));
-  if(ipad || phone) return true;
+  if(ipad) return true;
   try{
     if(window.parent!==window && window.parent.document){
-      const de=window.parent.document.documentElement;
-      if(de.classList.contains('mobile-ui') || de.classList.contains('tablet-ui')) return true;
+      return window.parent.document.documentElement.classList.contains('setting-dark-mode');
     }
   }catch(e){}
-  return false;
+  const phone=/iPhone|iPod/i.test(ua) || (/Android/i.test(ua) && /Mobile/i.test(ua));
+  try{
+    const saved=localStorage.getItem('matome_theme_dark_v1');
+    if(saved!==null)return saved!=='0';
+  }catch(e){}
+  return !!phone;
 }
-function readerDarkKey(){ return 'matome_article_fixed_theme_v1'; }
+function readerDarkKey(){ return 'matome_theme_dark_v1'; }
 function applyReaderDark(){
   const on=articleDeviceIsDark();
   document.documentElement.classList.toggle('setting-dark-mode',on);
   document.documentElement.classList.toggle('setting-light-mode',!on);
   document.body?.classList.toggle('setting-dark-mode',on);
   document.body?.classList.toggle('setting-light-mode',!on);
+  balanceReaderInk(document.getElementById('content'));
   return on;
 }
 applyReaderDark();
@@ -778,6 +782,11 @@ function normalizeReaderArticleSpacing(root){
     if(el.matches(protectedSel)||el.closest(protectedSel))continue;
     if(el.querySelector?.(mediaSel))continue;
     el.classList.add('matome-normal-flow');
+    // Avoid first-paint overhang from wide indentation inside a post.
+    // Do not rewrite whitespace or apply break-all to ordinary Japanese.
+    for(let node=el.firstChild;node;node=node.nextSibling){
+      if(node.nodeType===3&&/\u3000{6,}/u.test(node.nodeValue)){el.classList.add('reader-text-wrap');break;}
+    }
     try{
       el.style.setProperty('line-height','inherit','important');
       el.style.setProperty('margin-top','0','important');
@@ -796,7 +805,8 @@ function normalizeReaderArticleSpacing(root){
     if(el.matches(protectedSel)||el.closest(protectedSel))continue;
     const text=String(el.textContent||'').replace(/[\u00a0\u200b\ufeff]/g,' ').trim();
     const hasMedia=!!el.querySelector(mediaSel);
-    if(!text&&!hasMedia)el.remove();
+    if(!text&&!hasMedia&&!el.matches('[data-reader-post],[data-reader-head]')&&
+       !el.querySelector('[data-reader-post],[data-reader-head]'))el.remove();
   }
 
   const trimBreaks=parent=>{
@@ -814,6 +824,47 @@ function normalizeReaderArticleSpacing(root){
   };
   trimBreaks(root);
   for(const parent of root.querySelectorAll('p,div,section,article,li,dd,dt,blockquote'))trimBreaks(parent);
+}
+
+// Japanese punctuation/AA can overhang a line even when its container fits.
+// Avoid changing kinsoku rules for the rest of the article. A range walk is
+// required only on the exceptional pages that actually extend the viewport.
+function containReaderText(root){
+  const width=document.documentElement.clientWidth;
+  if(width<1||document.documentElement.scrollWidth<=width)return;
+  const walk=document.createTreeWalker(root,NodeFilter.SHOW_TEXT),range=document.createRange();
+  const fix=new Set();
+  while(walk.nextNode()){
+    const n=walk.currentNode;
+    if(!n.data.trim()||n.parentElement.closest('pre,code,table,.prepared-video,button'))continue;
+    range.selectNodeContents(n);
+    if([...range.getClientRects()].some(b=>b.right>width||b.left < 0))
+      fix.add(n.parentElement);
+  }
+  for(const el of fix)if(!el.classList.contains('reader-text-wrap'))el.classList.add('reader-text-wrap');
+}
+
+// An offscreen block can first be laid out after initial paint or a font
+// change. Recheck only when its geometry changes; do not scan on scroll.
+let pendingTextFit=0;
+function scheduleTextFit(){
+  if(pendingTextFit)return;
+  pendingTextFit=requestAnimationFrame(()=>{
+    pendingTextFit=0;
+    if(contentEl.isConnected&&!articleEl.hidden)containReaderText(contentEl);
+  });
+}
+function fitReaderAfterLayout(){
+  if(!contentEl.dataset.fittingText){
+    contentEl.dataset.fittingText='1';
+    if(typeof ResizeObserver!=='undefined')
+      new ResizeObserver(scheduleTextFit).observe(contentEl);
+    contentEl.addEventListener('contentvisibilityautostatechange',event=>{
+      if(!event.skipped)scheduleTextFit();
+    },true);
+    window.addEventListener('resize',scheduleTextFit,{passive:true});
+  }
+  scheduleTextFit();
 }
 
 function formatThreadHeadersForDevice(root){
@@ -1286,14 +1337,15 @@ function stripGossipRecommendationDisplay(root){
 function stripArticleFooterJunkDisplay(root){
   const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
   const mediaSel='img,video,audio,iframe,.youtube-inline-card,.prepared-video,.x-static-card,.instagram-static-card,[data-instagram-post-url]';
-  const protectedGossipSel='[data-gossip-reply-unit],.site-feedback-section,.site-feedback-card';
+  const protectedGossipSel='[data-gossip-reply-unit],.site-feedback-section,.site-feedback-card,'+
+    '[data-reader-post],[data-reader-head],[data-required-reply="1"],.ent_res,.ent_body_p,.t_h,.t_b,.resBody,.res-text,.res_body,.mobile-thread-meta,.reply-meta';
   const exact=/^(?:人気記事画像RSS|最新記事[（(]外部[）)]|お勧め記事[（(]外部[）)]|おすすめ記事[（(]外部[）)]|人気記事リストRSS|人気サイトヘッドライン|楽天市場|逆アクセスランキング|Amazon人気アイテム|最新コメント|カテゴリー|アーカイブ|リンク|About|Comment\s*[（(]\s*\d+\s*[）)]|コメント\s*[（(]\s*\d+\s*[）)])$/i;
   const disclosure=/(?:Amazonアソシエイト|楽天アフィリエイト|その他ASP|プロモーションを含みます|当ブログについて|広告を掲載|アフィリエイト・プログラム)/i;
   for(const el of [...root.querySelectorAll('footer,aside,nav,div,p,li,span,a')]){
     if(!el.isConnected)continue;
     if(el.matches?.(protectedGossipSel)||el.closest?.(protectedGossipSel)||el.querySelector?.(protectedGossipSel))continue;
     const t=clean(el.textContent); if(!t||t.length>1200)continue;
-    if((exact.test(t)||disclosure.test(t))&&!el.querySelector(mediaSel)){ const wrap=el.closest('footer,aside,section,ul,ol')||el; if(clean(wrap.textContent).length<1800&&!wrap.querySelector(mediaSel))wrap.remove();else el.remove(); }
+    if((exact.test(t)||disclosure.test(t))&&!el.querySelector(mediaSel)){ const wrap=el.closest('footer,aside,section,ul,ol')||el; if(clean(wrap.textContent).length<1800&&!wrap.querySelector(mediaSel+','+protectedGossipSel))wrap.remove();else el.remove(); }
   }
   for(const list of [...root.querySelectorAll('ul,ol')]){
     if(!list.isConnected||list.matches?.(protectedGossipSel)||list.closest?.(protectedGossipSel)||list.querySelector?.(protectedGossipSel)||list.querySelector(mediaSel))continue; const vals=[...list.querySelectorAll(':scope > li')].map(li=>clean(li.textContent)).filter(Boolean); if(!vals.length||vals.length>5)continue;
@@ -1303,7 +1355,7 @@ function stripArticleFooterJunkDisplay(root){
 
   // v0.1.91: 既存完成キャッシュでも、本文途中・末尾に巻き込まれた回遊UIを表示時に除去する。
   // 引用元 / via / 元スレは本文として残す。
-  const markerRe=/^(?:[★☆⭐🔥\s]*)?(?:NEXT\s+STORY\b|次の記事を読む(?:\s*→)?|更新一覧|RSS(?:ヘッドライン|一覧)?|おすすめ(?:記事|サイト)?(?:\d+)?|オススメ(?:記事|サイト)?(?:\d+)?|関連記事|関連ニュース|ピックアップ(?:記事)?|人気記事|人気の記事|記事人気ランキング|人気ランキング|アクセスランキング|注目記事|注目ランキング|新着記事|こちらもおすすめ|あわせて読みたい|この記事を読んだ人(?:はこちら|におすすめ)?|よく読まれている(?:記事|ニュース)?|今読まれている(?:記事|ニュース)?|話題の記事|話のタネに関する最新の話題|本日のおすすめニュース|最近の人気記事|過去\d+日(?:間)?の人気記事|厳選おすすめまとめ|他の人が読んでる記事(?:（外部）|\(外部\))?|この記事をシェアする[！!]?|その他おすすめサイト|相互RSS|人気サイトヘッドライン|サイト内ランキング|最新記事一覧|カテゴリ一覧|カテゴリー|タグ(?:一覧)?|コメントありがとうございます|コメント一覧(?:\s*[（(]?\d+[）)]?)?|最新のコメントへ(?:\s*[（(]?\d+[）)]?)?|\d+コメント|不思議ネットとは|スポンサードリンク|スポンサーリンク|PR|AD|Sponsored)(?:[:：]?\s*)/i;
+  const markerRe=/^(?:[★☆⭐🔥\s]*)?(?:NEXT\s+STORY\b|次の記事を読む(?:\s*→)?|更新一覧|RSS(?:ヘッドライン|一覧)?|おすすめ(?:記事|サイト)?(?:\d+)?|オススメ(?:記事|サイト)?(?:\d+)?|関連記事|関連ニュース|ピックアップ(?:記事)?|人気記事|人気の記事|記事人気ランキング|人気ランキング|アクセスランキング|注目記事|注目ランキング|新着記事|こちらもおすすめ|あわせて読みたい|この記事を読んだ人(?:はこちら|におすすめ)?|よく読まれている(?:記事|ニュース)?|今読まれている(?:記事|ニュース)?|話題の記事|話のタネに関する最新の話題|本日のおすすめニュース|最近の人気記事|過去\d+日(?:間)?の人気記事|厳選おすすめまとめ|他の人が読んでる記事(?:（外部）|\(外部\))?|この記事をシェアする[！!]?|その他おすすめサイト|相互RSS|人気サイトヘッドライン|サイト内ランキング|最新記事一覧|カテゴリ一覧|カテゴリー|タグ(?:一覧)?|コメントありがとうございます|コメント一覧(?:\s*[（(]?\d+[）)]?)?|最新のコメントへ(?:\s*[（(]?\d+[）)]?)?|\d+コメント|不思議ネットとは|スポンサードリンク|スポンサーリンク|PR|AD|Sponsored)(?:[:：]?\s*)$/i;
   const sourceRe=/^(?:引用元|転載元|元スレ|source|via)\s*[:：]?/i;
   const replyCount=node=>{
     const txt='\n'+String(node?.innerText||node?.textContent||'');
@@ -1320,7 +1372,11 @@ function stripArticleFooterJunkDisplay(root){
   for(const label of labels){
     try{
       const after=document.createRange();after.setStartBefore(label);after.setEnd(root,root.childNodes.length);
-      const aft=document.createElement('div');aft.appendChild(after.cloneContents());if(replyCount(aft)>0)continue;
+      const aft=document.createElement('div');aft.appendChild(after.cloneContents());
+      if(aft.querySelector(protectedGossipSel+','+mediaSel)||replyCount(aft)>0){
+        removeInlineIndex(label,requestedUrl);
+        continue;
+      }
       const before=document.createRange();before.setStart(root,0);before.setEndBefore(label);
       const bef=document.createElement('div');bef.appendChild(before.cloneContents());if(clean(bef.textContent).length<180&&replyCount(bef)<1)continue;
       after.deleteContents();break;
@@ -1690,39 +1746,24 @@ function canonicalDisplayMediaKey(raw=''){
 }
 function dedupePreparedMediaDisplay(root){
   if(!root)return;
+  const scopes=new WeakMap();
+  const scoped=readerMediaKeys(scopes);
   const xseen=new Set();
   const xPreferred=[...root.querySelectorAll('.x-static-card')];
-  const xOthers=[...root.querySelectorAll('[data-tweet-id],blockquote[data-tweet-id],blockquote.twitter-tweet,[data-x-embed-preserve="1"]')].filter(el=>!xPreferred.includes(el));
+  const xOthers=[...root.querySelectorAll('[data-tweet-id],blockquote[data-tweet-id],blockquote.twitter-tweet,[data-x-embed-preserve="1"]')].filter(el=>!el.closest(".x-static-card")&&!el.matches("video,.prepared-video"));
   for(const card of [...xPreferred,...xOthers]){
-    const href=card.querySelector?.('a[href*="/status/"]')?.href||card.getAttribute?.('cite')||'';const id=card.dataset?.tweetId||((String(href).match(/\/status\/(\d+)/)||[])[1])||'';
-    if(!id)continue;if(xseen.has(id)){card.remove();continue;}xseen.add(id);
+    const href=card.dataset?.xStaticUrl||card.querySelector?.('a[href*="/status/"]')?.href||card.getAttribute?.('cite')||'';const id=card.dataset?.tweetId||((String(href).match(/\/status\/(\d+)/)||[])[1])||'';
+    if(!id)continue;const ref=scoped(card,id);if(xseen.has(ref)){card.remove();continue;}xseen.add(ref);
   }
   const iseen=new Set();
   const iPreferred=[...root.querySelectorAll('.instagram-static-card')];
   const iOthers=[...root.querySelectorAll('[data-instagram-post-id],[data-instagram-post-url],blockquote.instagram-media')].filter(el=>!iPreferred.includes(el));
   for(const card of [...iPreferred,...iOthers]){
     const raw=card.dataset?.instagramPostUrl||card.getAttribute?.('data-instgrm-permalink')||card.querySelector?.('a[href*="instagram.com/"]')?.href||'';const id=card.dataset?.instagramPostId||(((raw.match(/\/(?:p|reel|tv)\/([^/]+)/i)||[])[1]))||'';
-    if(!id)continue;if(iseen.has(id)){card.remove();continue;}iseen.add(id);
+    if(!id)continue;const ref=scoped(card,id);if(iseen.has(ref)){card.remove();continue;}iseen.add(ref);
   }
-  // Don't remove the same photo from separate comments; preserve reply #1 first.
-  const seen=new Set(),scopes=new WeakMap();let nextScope=0;
-  const scopeKey=img=>{
-    const owner=img.closest?.('[data-required-reply="1"],[data-gossip-reply-unit],.resHtml,.resBody,.t_b,.site-feedback-card');
-    if(!owner)return 'article';
-    if(!scopes.has(owner))scopes.set(owner,++nextScope);
-    return String(scopes.get(owner));
-  };
-  const first=[...root.querySelectorAll('[data-required-reply="1"] img,img[data-required-media="1"]')];
-  const preferred=[...first,...root.querySelectorAll('.x-static-card img,.instagram-static-card img,[data-instagram-post-url] img')];
-  const pset=new Set(preferred),imgs=[...new Set([...preferred,...[...root.querySelectorAll('img')].filter(img=>!pset.has(img))])];
-  for(const img of imgs){
-    if(!img.isConnected)continue;
-    const raw=img.getAttribute('data-original')||img.getAttribute('data-src')||img.currentSrc||img.src||img.getAttribute('src')||'';
-    const key=canonicalDisplayMediaKey(raw);if(!key)continue;
-    const scoped=scopeKey(img)+'|'+key;if(seen.has(scoped)){img.remove();continue;}seen.add(scoped);
-  }
-  const imgurImageKeys=new Set([...root.querySelectorAll('img')].map(img=>canonicalDisplayMediaKey(img.getAttribute('data-original')||img.getAttribute('data-src')||img.currentSrc||img.src||img.getAttribute('src')||'')).filter(k=>k.startsWith('imgur:')));
-  for(const a of [...root.querySelectorAll('a[href]')]){if(a.querySelector('img'))continue;const key=canonicalDisplayMediaKey(a.getAttribute('href')||'');if(!key.startsWith('imgur:')||!imgurImageKeys.has(key))continue;const t=String(a.textContent||'').replace(/\s+/g,' ').trim();if(!t||/^https?:\/\//i.test(t)||/^(?:Imgur画像|View post on imgur\.com)$/i.test(t))a.remove();}
+  retainReaderPhotos(root,canonicalDisplayMediaKey,scoped);
+  pruneReaderImgurLinks(root,canonicalDisplayMediaKey,scoped);
 }
 
 function stripNews4vipQualityDisplay(root){
@@ -1836,6 +1877,7 @@ function stripDisplayChrome(root){
   for (const el of early) {
     if (!el.isConnected) continue;
     if(el.matches?.(protectedContentSel)||el.closest?.(protectedContentSel)||el.querySelector?.(protectedContentSel))continue;
+    if(el.closest('[data-reader-post],[data-reader-head],[data-required-reply="1"],.ent_res,.ent_body_p,.t_h,.t_b,.resBody,.res-text,.res_body,.mobile-thread-meta,.reply-meta')||el.querySelector('[data-reader-post],[data-reader-head]'))continue;
     const t=clean(el.textContent);
     if (!t || t.length>420) continue;
     if (/^\d+\s*(?:コメ|コメント)$/.test(t) && !el.querySelector(mediaSel)) { el.remove(); continue; }
@@ -1856,6 +1898,10 @@ function stripDisplayChrome(root){
     const wrap=img.closest('figure,p,li,div') || img;
     const meta=clean(`${img.alt||''} ${img.title||''} ${a?.textContent||''} ${wrap.getAttribute?.('class')||''} ${wrap.getAttribute?.('id')||''}`);
     const href=a?.href||''; const src=img.currentSrc||img.src||'';
+    // A post can contain a screenshot discussing a sale or an advert.
+    // Treat alt text alone as insufficient evidence inside a numbered post.
+    if(img.closest('[data-reader-post]')&&!affiliate.test(href)&&!affiliate.test(src)&&
+       (!a||/\.(?:png|jpe?g|gif|webp|avif)(?:[?#]|$)/i.test(href)))continue;
     const promo=affiliate.test(href)||affiliate.test(src)||/(?:スポンサー|広告|Amazon|楽天|商品を購入|セール|ad[-_ ]?banner|affiliate|promo)/i.test(meta)||/(?:^|[\s【[(（])PR(?:$|[\s】\])）:：])/i.test(meta);
     if (!promo) continue;
     articleParts.remove(root,img);
@@ -2093,7 +2139,8 @@ async function loadPreparedArticle() {
   }
   const article=data.article;
   const mobileImageProfile=data.mobile_image || {enabled:false,max_width:720,quality:55};
-  titleEl.textContent=article.title;document.title=article.title;
+  const displayedTitle=readerDisplayHeadline(params.get("title"),article.title,siteName,requestedUrl);
+  titleEl.textContent=displayedTitle;document.title=displayedTitle;
   originalLink.href=article.original_url || requestedUrl;
   metaEl.replaceChildren();
   if (siteName) { const src=document.createElement('span'); src.className='reader-source-badge'; src.textContent=siteName; metaEl.append(src); }
@@ -2103,6 +2150,27 @@ async function loadPreparedArticle() {
   // Build in an inert template first.  Browser engines cannot start fetching original images
   // before mobile URLs/loading hints are installed, which avoids wasted data and speeds first paint.
   const template=document.createElement('template');template.innerHTML=article.html;
+  removeLegacyForumCopies(template.content,article);
+  // Existing cached snapshots may include a publisher's preload, CSS or tracking
+  // pixel background. Filter before attaching even when reading offline.
+  for(const el of template.content.querySelectorAll('base,link,meta,script,style,object,embed'))el.remove();
+  for(const el of template.content.querySelectorAll('[srcdoc],[ping],[background],[style]')){
+    el.removeAttribute('srcdoc');el.removeAttribute('ping');el.removeAttribute('background');
+    if(/url\s*\(/i.test(el.getAttribute('style')||''))el.removeAttribute('style');
+  }
+  // Earlier captures include the site logo even when there is no direct
+  // main > article > section chain. Require its two independent labels.
+  if(/^https?:\/\/(?:www\.)?crx7601\.com\//i.test(article.original_url||requestedUrl)){
+    for(const logo of template.content.querySelectorAll('header a[aria-label="おーるじゃんる トップページ"]')){
+      if(!logo.closest('article,[data-reader-post],.site-feedback-section')&&
+         logo.querySelector('img[alt="おーるじゃんる"]')&&!logo.textContent.trim())logo.remove();
+    }
+  }
+  // Prepared reader feedback is already text-only. Keep it outside legacy
+  // footer/header heuristics until they finish, including host-specific restores.
+  const feedback=template.content.querySelector('.site-feedback-section[data-reader-feedback="1"]');
+  if(feedback && article.comment_stats?.kind==='structured')feedback.remove();
+  const typedHeaders=!!template.content.querySelector('[data-reader-head][data-reader-number]');
   let preIndex=0;
   for(const img of template.content.querySelectorAll('img')){
     img.decoding='async';img.loading=(preIndex++<2?'eager':'lazy');
@@ -2149,7 +2217,7 @@ async function loadPreparedArticle() {
       if(sec && esuteruDisplayBefore>0) esuteruDisplayBackup=sec.cloneNode(true);
     }
   }catch{}
-  normalize2chCopipeDisplay(contentEl, requestedUrl||article.original_url||'');
+  if(!typedHeaders)normalize2chCopipeDisplay(contentEl, requestedUrl||article.original_url||'');
   try{
     const eh=new URL(requestedUrl||article.original_url||'').hostname.toLowerCase().replace(/^www\./,'');
     if(eh==='blog.esuteru.com'||eh.endsWith('.blog.esuteru.com')){
@@ -2197,6 +2265,7 @@ async function loadPreparedArticle() {
   loadingEl.hidden=true;articleEl.hidden=false;
   applyReaderFont(localStorage.getItem(readerFontKey())||16,false);
   fetch('/api/ready-lease?url='+encodeURIComponent(requestedUrl),{cache:'no-store'}).catch(()=>{});
+  removePublisherNavigation(contentEl,requestedUrl);
   stripDisplayChrome(contentEl);
   stripNews4vipQualityDisplay(contentEl);
   stripItsokuLeadMetaDisplay(contentEl);
@@ -2245,13 +2314,17 @@ async function loadPreparedArticle() {
       console.info('ESUTERU_DISPLAY',JSON.stringify({url:requestedUrl,before:esuteruDisplayBefore,after,restored}));
     }
   }catch{}
-  normalize2chCopipeDisplay(contentEl, requestedUrl||article.original_url||'');
+  if(!typedHeaders)normalize2chCopipeDisplay(contentEl, requestedUrl||article.original_url||'');
   dedupePreparedMediaDisplay(contentEl);
   normalizeReaderTextSizing(contentEl);
   normalizeReaderArticleSpacing(contentEl);
-  formatThreadHeadersForDevice(contentEl);
-  normalizeGossipReplyHeaders(contentEl);
-  normalizeSplitReplyMeta(contentEl);
+  // The older regular expressions fold names or dates into the number.
+  // Keep the verified publisher text for structurally identified headers.
+  if(!typedHeaders){
+    formatThreadHeadersForDevice(contentEl);
+    normalizeGossipReplyHeaders(contentEl);
+    normalizeSplitReplyMeta(contentEl);
+  }
   normalizeReaderTextSizing(contentEl);
   // v0.1.141: final Alfalfalfa integrity guard after all generic display normalization.
   try{
@@ -2314,9 +2387,16 @@ async function loadPreparedArticle() {
     contentEl.querySelectorAll('.site-feedback-section[data-site1000mg-comments="1"]').forEach(el=>el.remove());
     contentEl.append(saved1000mgComments.cloneNode(true));
   }
+  if(feedback && article.comment_stats?.kind==='structured'){
+    for(const old of contentEl.querySelectorAll('.site-feedback-section[data-reader-feedback="1"]'))old.remove();
+    contentEl.append(feedback);
+  }
   // Final pass also covers content restored by integrity guards and structured comments appended above.
   normalizeReaderTextSizing(contentEl);
   normalizeReaderArticleSpacing(contentEl);
+  formatPreparedReplies(contentEl);
+  fitReaderAfterLayout();
+  balanceReaderInk(contentEl);
   restoreReaderScroll();
   markArticleReadAsync();
   // Scroll restoration schedules its last correction at 350ms. Start guarding
@@ -2462,6 +2542,7 @@ async function loadPreparedArticle() {
   let imageIndex=0;
   for (const img of contentEl.querySelectorAll('img')) {
     img.decoding='async';
+    if(img.classList.contains('reader-glyph')){img.loading='lazy';continue;}
     img.loading=(imageIndex++ < 2 ? 'eager' : 'lazy');
     if (img.closest('.youtube-inline-card,.prepared-video')) continue;
     if (ensurePreparedGifPlayback(img)) {

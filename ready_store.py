@@ -15,6 +15,7 @@ import uuid
 from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
+from html.parser import HTMLParser
 
 SCHEMA = 33
 VIEW_SCHEMA_MIN = 33
@@ -48,10 +49,8 @@ MAX_STANDBY = max(STANDBY_CHOICES)
 MAX_PUBLISHED = MAX_BODY_CACHE + MAX_NEW_BUFFER + MAX_STANDBY
 MAX_DISCOVERY = MAX_PUBLISHED
 
-# v0.1.215 topic de-duplication policy.  The enforcement window stays at the
-# existing 48 hours; a wider 7-day observation window is kept only to measure
-# whether that window should ever change.  Audit rows are tiny, so keep 30 days
-# for later inspection without affecting article/cache retention.
+# Titles are observation hints only. Retain the established 48-hour/7-day
+# comparison windows and 30-day audit log, independently of publication.
 TOPIC_DUP_WINDOW_MS = 48 * 60 * 60 * 1000
 TOPIC_OBSERVE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
 TOPIC_AUDIT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
@@ -151,6 +150,307 @@ RETRY_MAX_SECONDS = 300
 ASSET_RE = re.compile(r"^/prepared/assets/([a-f0-9]{64}\.[a-z0-9]{1,8})$")
 
 
+# The comparison is over the published article, never the reader-comment stream.
+# All tokens are local, fixed size, and indexed. No full-table text scan on publish.
+def _publisher_listing(url):
+    # On these two Livedoor publications the root query paginates the blog.
+    # Keep WordPress permalinks and queries on actual article paths intact.
+    return bool(re.fullmatch(r'(?:negisoku\.com|rabitsokuhou\.2chblog\.jp)\?p=[0-9]+',
+                             _story_address(url)))
+
+
+def _story_address(raw):
+    try:
+        u = urllib.parse.urlsplit(str(raw or ''))
+        if u.scheme not in ('http', 'https') or not u.hostname or u.username or u.password:
+            return ''
+        query = [(k, v) for k, v in urllib.parse.parse_qsl(u.query, keep_blank_values=True)
+                 if not re.match(r'^(?:utm_.+|ref|referrer|fbclid|gclid|yclid|from)$', k, re.I)]
+        host = re.sub('^www[.]', '', u.hostname)
+        if u.port and u.port not in (80, 443):
+            host += ':' + str(u.port)
+        return host + u.path.rstrip('/') + ('?' + urllib.parse.urlencode(sorted(query)) if query else '')
+    except (ValueError, UnicodeError):
+        return ''
+
+
+def _story_hash(value):
+    return hashlib.sha256(value.encode()).hexdigest()[:24]
+
+
+class _StoryText(HTMLParser):
+    """One pass over inert, prepared markup. A video poster is not a second photo."""
+    VOID = frozenset('area base br col embed hr img input link meta param source track wbr'.split())
+    BLOCK = frozenset('div blockquote p dd dt pre li section h1 h2 h3 article br tr'.split())
+    IGNORE = frozenset(('reply-meta', 'mobile-thread-meta', 'gossip-reply-meta', 'site-feedback-section',
+                        'site-feedback-card', 'site-feedback-heading', 'prepared-video', 'youtube-inline-card',
+                        'instagram-static-fallback', 'prepared-image-fallback', 'multi-page-divider'))
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts, self.stack, self.images, self.players = [], [], set(), set()
+        self.comments = self.replies = self.suppressed = self.missing = 0
+        self.visual = self.literal = False
+        self.post_bodies, self.stamps = set(), set()
+        self.legacy_units = 0
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        cls = set((a.get('class') or '').split())
+        invisible = ('hidden' in a or a.get('aria-hidden') == 'true' or
+                     tag in ('style', 'template', 'noscript', 'script', 'nav', 'footer', 'form', 'button') or
+                     re.search(r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b', a.get('style') or '', re.I))
+        if 'site-feedback-card' in cls:
+            self.comments += 1
+        if not self.suppressed and not invisible:
+            if tag in ('video','audio','svg','canvas') or cls & {'prepared-video','youtube-inline-card'}:
+                self.visual = True
+            if tag == 'img':
+                path = a.get('data-prepared-gif') or a.get('src')
+                if path and ASSET_RE.fullmatch(path):
+                    self.images.add(path)
+            if 'prepared-image-fallback' in cls:
+                self.missing += 1
+            if 'youtube-inline-card' in cls and a.get('data-youtube-id'):
+                self.players.add('y:' + a['data-youtube-id'])
+            if 'prepared-video' in cls and a.get('data-video-key'):
+                self.players.add('v:' + a['data-video-key'])
+            if a.get('data-reader-post'):
+                self.replies += 1
+            elif 'data-gossip-reply-unit' in a:
+                self.legacy_units += 1
+            if tag in self.BLOCK:
+                self.parts.append('\n')
+        if tag not in self.VOID:
+            skip = bool(invisible or cls & self.IGNORE or 'data-reader-head' in a)
+            # Capture short replies separately. Counting text lines alone
+            # favors long quotations and misses terse discussions.
+            start = len(self.parts) if not skip and not self.suppressed and (
+                a.get('data-reader-post') or 'data-gossip-reply-unit' in a) else None
+            meta = not self.suppressed and not invisible and 'data-reader-head' in a
+            self.stack.append((tag, skip, start, meta))
+            self.suppressed += skip
+
+    def handle_endtag(self, tag):
+        if tag in self.VOID:
+            return
+        for index in range(len(self.stack) - 1, -1, -1):
+            if tag == self.stack[index][0]:
+                for _ in range(len(self.stack) - index):
+                    _, skipped, start, _ = self.stack.pop()
+                    self.suppressed -= skipped
+                    if start is not None:
+                        text = unicodedata.normalize('NFKC', ''.join(self.parts[start:])).casefold()
+                        text = re.sub(r'https?://[^\s<>]+|>>\s*\d{1,6}', '', text)
+                        text = re.sub(r'[\W_]+', '', text)
+                        if len(text)>=5 and len(set(text))>=4:
+                            self.post_bodies.add(_story_hash(text))
+                break
+        if not self.suppressed and tag in self.BLOCK:
+            self.parts.append('\n')
+
+    def handle_data(self, data):
+        if self.suppressed and self.stack and self.stack[-1][3]:
+            # Full date and time to the second. Ignore standalone day labels,
+            # names and IDs. Reader comments have a separate namespace.
+            m = re.search(r'(\d{2,4}/\d{1,2}/\d{1,2})(?:\([^)]+\))?\s*(\d{1,2}:\d\d:\d\d(?:\.\d+)?)', data)
+            if m:
+                self.stamps.add(_story_hash(m[1]+' '+m[2]))
+        if not self.suppressed:
+            self.parts.append(data)
+            if not self.literal and re.search(r'[^\s\u200b-\u200f\ufeff\u2060]',data):
+                self.literal = True
+
+    def profile(self, url, snapshot):
+        text = unicodedata.normalize('NFKC', ''.join(self.parts)).casefold()
+        quality = snapshot.get('quality') or {}
+        ref = quality.get('forum_ref')
+        thread = (_story_hash(ref) if isinstance(ref,str) and
+                  re.fullmatch(r'(?:ch|open)/[\w-]{1,50}/[0-9]{8,15}', ref, re.ASCII) else '')
+        if thread and not self.stamps:
+            # A few older layouts do not split the label and body. Only
+            # numbered, timestamped lines within an attributed forum article
+            # can supplement posts. Feedback was excluded by the parser.
+            for m in re.finditer(r'(?m)^[ \t]*\d{1,6}[ \t]*(?:名前[ \t]*)?:[^\n]{0,100}?'
+                                 r'(\d{2,4}/\d{1,2}/\d{1,2})(?:\([^) \n]{1,8}\))?[ \t]*'
+                                 r'(\d{1,2}:\d\d:\d\d(?:\.\d+)?)', text[:60000]):
+                self.stamps.add(_story_hash(m[1]+' '+m[2]))
+        text = re.sub(r'(?im)^\s*\d{1,6}\s*[:：]\s*.{0,90}?\d{2,4}/\d\d?/\d\d?.{0,26}?\d\d?:\d\d(?::\d\d(?:\.\d+)?)?(?:\s*ID:\S+)?', '', text)
+        text = re.sub(r'https?://[a-z0-9./_%#?&=+~:@!\-]+', '', text)
+        lines = [re.sub(r'[\W_]+', '', line) for line in text.splitlines()]
+        body = ''.join(lines)
+        words = len(body)
+        title = _topic_normalize(snapshot.get('title') or '')[:210]
+        # Exact body, distinct response snippets, overlapping text and shared
+        # photos. Images include only files actually referenced in the article.
+        strength = len(set(body[:1400]))
+        exact = _story_hash(body) if words >= 40 and strength >= 14 else ''
+        responses = sorted({_story_hash(s) for s in lines if len(s) >= 14 and len(set(s)) >= 8})[:40]
+        # Sampling by character instead of offset survives a different lead,
+        # header layout or reply order. Cap both work and retained samples.
+        chunks = set()
+        if words >= 110 and strength >= 20:
+            for i, char in enumerate(body[:12000]):
+                if ord(char) % 9 == 0 and i + 14 <= words:
+                    piece = body[i:i+14]
+                    if len(set(piece)) >= 7:
+                        chunks.add(_story_hash(piece))
+        photos = sorted({_story_hash(x) for x in self.images})[:32]
+        players = {x for x in self.players if x.startswith('y:')}
+        for v in snapshot.get('videos') or ():
+            if isinstance(v, dict):
+                value = _story_address(v.get('url'))
+                if value:
+                    players.add(value)
+        issues = sum(isinstance(w, dict) and w.get('completed') is False for w in snapshot.get('warnings') or ())
+        rep = max(self.replies or self.legacy_units, int((quality.get('forum') or {}).get('retained', 0)))
+        host = (urllib.parse.urlsplit(url).hostname or '').lower().removeprefix('www.')
+        # Older snapshots from these templates sometimes contain only the
+        # common navigation panel or the same short lead on different URLs.
+        # They may remain readable while being rebuilt, but are not evidence
+        # for retiring another article.
+        ambiguous = not quality and host in ('digital-thread.com', 'honwaka2ch.livedoor.biz',
+                                            '2chcopipe.com', 'news4vip.livedoor.biz')
+        address = _story_address(url)
+        # Only an explicit, validated article redirect is an alias. A redirect
+        # to a site's home page or consent screen is not a common article.
+        endpoint = _story_address(snapshot.get('original_url'))
+        if (host == 'alfalfalfa.com' and quality and
+                re.fullmatch(r'alfalfalfa\.com/articles/\d+\.html', endpoint)):
+            address = endpoint
+        required_failed = any(isinstance(w,dict) and w.get('completed') is False and w.get('required_reply')
+                              for w in snapshot.get('warnings') or ())
+        return dict(address=_story_hash(address), host=host, ambiguous=ambiguous, thread=thread,
+                    posted=sorted(self.post_bodies)[:48], times=sorted(self.stamps)[:48], required_failed=required_failed,
+                    title=title, exact=exact, words=words,
+                    lines=responses, samples=sorted(chunks)[:40], images=photos,
+                    players=sorted(map(_story_hash, players))[:16], replies=rep, comments=self.comments,
+                    missing=self.missing, warnings=issues, rendered=bool(self.visual or self.literal or self.images or self.players))
+
+    @classmethod
+    def read(cls, url, snapshot):
+        parser = cls()
+        parser.feed(snapshot['html'])
+        parser.close()
+        return parser.profile(url, snapshot)
+
+
+def _story_tokens(p):
+    yield 'u' + p['address']
+    if p.get('thread'):
+        yield 'r' + p['thread']
+    if p['exact']:
+        yield 'e' + p['exact']
+    if len(p['title']) >= 6:
+        yield 't' + _story_hash(p['title'])
+    for field, prefix in (('images', 'i'), ('players', 'v'), ('lines', 'l'), ('samples', 's')):
+        for digest in p[field][:12]:
+            yield prefix + digest
+    for field, prefix in (('posted', 'p'), ('times', 'd')):
+        for digest in p.get(field, ())[:8]:
+            yield prefix + digest
+
+
+def _story_richness(p):
+    return (min(40000, p['words']) + min(160, p['replies']) * 42 + len(p['images']) * 240 +
+            len(p['players']) * 380 + min(300, p['comments']) * 6 - min(p['warnings'], 30) * 100)
+
+
+def _story_match(a, b):
+    # Exact URL aliases are decisive. A title, similarity score or a shared
+    # quote/hero image on its own is never sufficient for cross-site removal.
+    if a['address'] == b['address'] and a['address'] != _story_hash(''):
+        return 'url'
+    if a.get('ambiguous') or b.get('ambiguous'):
+        return ''
+    def shared(key):
+        left, right = a.get(key, ()), b.get(key, ())
+        count = len(set(left).intersection(right))
+        shorter = min(len(left), len(right))
+        return count, count / max(1, shorter), shorter
+
+    messages, coverage, message_count = shared('posted')
+    stamps, synchronized, stamp_count = shared('times')
+    if a.get('thread') and a.get('thread') == b.get('thread'):
+        # A common citation alone is never a reason to retire anything.
+        # Titles sometimes describe different aspects of the same thread.
+        # Disjoint galleries and incompatible videos remain separate.
+        same_media = (set(a['players']) <= set(b['players']) or set(b['players']) <= set(a['players']))
+        galleries = min(len(a['images']),len(b['images']))>1
+        same_images = (not galleries or shared('images')[1]>=.75)
+        if same_media and same_images:
+            if (a['exact'] and a['exact']==b['exact'] and coverage==1 and messages>=8 and
+                    a['images']==b['images'] and a['players']==b['players'] and
+                    (not stamp_count or synchronized>=.95)):
+                return 'cited_body'
+            equal_lines, part_ratio, _ = shared('lines')
+            # Require evidence in the posts as well as their dates. Avoid
+            # comparing two essays which merely quote the same news item.
+            if stamps>=10 and synchronized>=.8 and (
+                (messages>=8 and coverage>=.75) or
+                (not message_count and equal_lines>=8 and part_ratio>=.60)):
+                return 'cited_replies'
+            if not stamp_count and messages>=12 and coverage>=.9 and equal_lines>=8 and part_ratio>=.75:
+                return 'cited_posts'
+    common = (messages >= 7 and coverage >= .68 and stamps >= 8 and synchronized >= .72)
+    overwhelming = (messages >= 10 and coverage >= .80 and stamps >= 10 and synchronized >= .94)
+    # A repeated image thread can have almost no text. A complete, identical
+    # set of photos plus the same dated conversation and independent captions
+    # distinguish it from another issue with the same cover art.
+    if (stamp_count >= 10 and synchronized >= .95 and messages >= 3 and coverage >= .95 and
+            len(a['images']) >= 5 and a['images']==b['images'] and a['players']==b['players'] and
+            max(a['words'], b['words']) <= 180):
+        return 'dated_gallery'
+    # Conflicting issue numbers and negations are protected except when the
+    # same timestamped conversation appears under two editorial headlines.
+    if _topic_important_conflict(a['title'], b['title']) and not overwhelming:
+        return ''
+    same = bool(_topic_match(a['title'], b['title']))
+    if a.get('host') and a.get('host') == b.get('host') and not (same or overwhelming):
+        # Identical layouts, announcements and navigation text can be much
+        # longer than a short photo post. Preserve independent issue titles.
+        return ''
+    pics = len(set(a['images']).intersection(b['images']))
+    movies = len(set(a['players']).intersection(b['players']))
+    words = min(a['words'], b['words'])
+    media_conflict = any(a[f] and b[f] and not set(a[f]).intersection(b[f]) for f in ('images', 'players'))
+    if stamp_count >= 6 and synchronized < .40:
+        return ''
+    if message_count >= 7 and coverage < .50 and synchronized < .70:
+        return ''
+    # A differently hosted editorial image should not defeat a near-exact
+    # conversation. Preserve conflicting multi-image and video selections.
+    same_conversation = (overwhelming and coverage >= .90 and messages >= 12 and
+                         stamps >= 12 and not a['players'] and not b['players'] and
+                         min(len(a['images']), len(b['images'])) <= 1 and
+                         max(len(a['images']), len(b['images'])) <= 3)
+    if common and words >= 85 and (not media_conflict or same_conversation or (
+            overwhelming and coverage >= .90 and not a['players'] and not b['players'] and
+            max(len(a['images']),len(b['images'])) <= 2)):
+        return 'timed_posts'
+    if a['exact'] and a['exact'] == b['exact'] and (same or words >= 130 or pics or movies):
+        if not media_conflict or words >= 400:
+            return 'body'
+    if same and not media_conflict and words < 75 and (pics >= 3 or movies >= 2 or (movies and pics)):
+        if words < 18 and max(a['words'], b['words']) < 75:
+            return 'gallery'
+    if words < 110 or media_conflict:
+        return ''
+    snippets = set(a['samples']).intersection(b['samples'])
+    shorter = min(len(a['samples']), len(b['samples']))
+    posts = len(set(a['lines']).intersection(b['lines']))
+    parts = min(len(a['lines']), len(b['lines']))
+    # A long news quote followed by unrelated discussions is not a repost.
+    if parts >= 5 and posts < max(3, parts * .55):
+        return ''
+    if posts >= 5 and posts >= .78 * parts and (same or pics or movies or posts >= 8):
+        return 'replies'
+    if len(snippets) >= 11 and len(snippets) >= .80 * shorter and (posts >= 3 or pics or movies):
+        if same or (posts >= 4 and len(snippets) >= .86 * shorter):
+            return 'content'
+    return ''
+
+
 def _nonempty_file(path):
     import stat
     info=path.stat()
@@ -193,6 +493,15 @@ class ReadyStore:
                     WHERE state IN ('evicted','retired') AND substr(error,1,6)='許可サイト外';
                 CREATE INDEX IF NOT EXISTS ready_order ON articles(state,ready_time DESC);
                 CREATE INDEX IF NOT EXISTS queue_due ON articles(state,retry_at,attempts,source_time DESC);
+                CREATE TABLE IF NOT EXISTS replacement_slots (
+                  url TEXT PRIMARY KEY, release_time REAL NOT NULL, ready_time REAL NOT NULL);
+                CREATE TABLE IF NOT EXISTS article_fingerprints (
+                  url TEXT PRIMARY KEY, revision TEXT NOT NULL, data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS quality_review (
+                  url TEXT PRIMARY KEY, revision TEXT NOT NULL, priority INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS article_probes (
+                  token TEXT NOT NULL, url TEXT NOT NULL, PRIMARY KEY(token,url)) WITHOUT ROWID;
+                CREATE INDEX IF NOT EXISTS probes_on_url ON article_probes(url);
                 CREATE TABLE IF NOT EXISTS superseded_bodies (
                   name TEXT PRIMARY KEY, stamp TEXT NOT NULL, collect_after REAL NOT NULL);
                 CREATE TABLE IF NOT EXISTS retention_heads (
@@ -293,7 +602,7 @@ class ReadyStore:
                         c.executemany("UPDATE articles SET release_time=0 WHERE url=?",[(r['url'],) for r in excess])
             c.execute('INSERT OR IGNORE INTO status(key,value) VALUES (?,?)',('standby_target',json.dumps(DEFAULT_STANDBY)))
             self._topic_seed_history(c)
-            c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',('topic_dedupe_policy_version',json.dumps(215)))
+            c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',('topic_dedupe_policy_version',json.dumps(317)))
 
     @contextmanager
     def connect(self):
@@ -471,7 +780,7 @@ class ReadyStore:
                 continue
             data = {'match':row,'reason':safe_match['reason'],'score':float(safe_match.get('score') or 0),'age_ms':age_ms,'details':{}}
             if age_ms <= TOPIC_DUP_WINDOW_MS:
-                data['action'] = 'skip'
+                data['action'] = 'compare_body'
                 return data
             if best_observe is None:
                 data['action'] = 'observe_window'
@@ -555,7 +864,7 @@ class ReadyStore:
             if not isinstance(item,dict):
                 continue
             url = str(item.get('link') or '')
-            if not re.match(r'^https?://', url):
+            if not re.match(r'^https?://', url) or _publisher_listing(url):
                 continue
             # Input timestamps and public timestamps are milliseconds since Unix epoch.
             try:
@@ -566,8 +875,18 @@ class ReadyStore:
                 source_time = 0
             clean[url] = (dict(item, source_time=source_time), source_time)
         discovery_limit=min(MAX_DISCOVERY,MAX_BODY_CACHE+MAX_NEW_BUFFER+self.standby_target())
-        latest = sorted(clean.items(), key=lambda x: x[1][1], reverse=True)[:discovery_limit]
+        ordered = sorted(clean.items(), key=lambda x: x[1][1], reverse=True)[:MAX_DISCOVERY]
         with self.connect() as c:
+            # A rejected publication must not keep occupying a place in the
+            # candidate window. Prefer the next valid URL from this same poll.
+            unavailable = set()
+            if len(ordered) > discovery_limit:
+                keys = [u for u, _ in ordered]
+                placeholders = ','.join('?' for _ in keys)
+                unavailable = {row['url'] for row in c.execute(
+                    f'''SELECT url FROM articles WHERE url IN ({placeholders}) AND
+                        (state='failed' OR (state IN ('evicted','retired') AND (error LIKE '本文重複:%' OR error='記事対象外:広告専用ページ')))''', keys)}
+            latest = [pair for pair in ordered if pair[0] not in unavailable][:discovery_limit]
             initial = c.execute("SELECT value FROM status WHERE key='initial_urls'").fetchone()
             initial_urls = []
             if initial:
@@ -601,12 +920,9 @@ class ReadyStore:
                         self._topic_log(c,decision['action'],dict(item,link=url),ts,decision['match'],
                                         decision['reason'],decision['score'],age_hours,decision.get('details'))
                         topic_stats[decision['action']]=topic_stats.get(decision['action'],0)+1
-                        if decision['action']=='skip':
-                            err='類似タイトル重複(48h): '+str(decision['match']['url'])
-                            c.execute("""INSERT INTO articles(url,item,source_time,state,error) VALUES (?,?,?,'evicted',?)
-                                         ON CONFLICT(url) DO NOTHING""",
-                                      (url,json.dumps(item,ensure_ascii=False),ts,err))
-                            continue
+                elif prior[0]=='evicted' and prior[1].startswith('類似タイトル重複(48h):'):
+                    # Earlier versions skipped candidates on title alone.
+                    c.execute("UPDATE articles SET state='pending',attempts=0,retry_at=0,error=NULL WHERE url=? AND body_file IS NULL", (url,))
 
                 # A temporary latest-window eviction must be reversible.  Previously an item
                 # that disappeared during a partial discovery stayed evicted forever even after
@@ -627,14 +943,18 @@ class ReadyStore:
             topic_stats['history_rows']=int(c.execute('SELECT COUNT(*) n FROM topic_history').fetchone()['n'])
             topic_stats['log_rows']=int(c.execute('SELECT COUNT(*) n FROM topic_dedupe_log').fetchone()['n'])
             c.execute('INSERT OR REPLACE INTO status VALUES (?,?)',('topic_dedupe_last',json.dumps(topic_stats,ensure_ascii=False)))
-            active_urls=[u for u, _ in latest]
+            active_urls=[u for u, _ in latest]+list(unavailable)
             # Missing URLs are only evidence of eviction when every configured discovery source
             # completed.  A partial antenna/RSS outage must not permanently discard candidates.
             if authoritative and active_urls:
                 placeholders=','.join('?' for _ in active_urls)
+                # A rotation only visits two of the publisher lists. Absence
+                # from the next RSS cycle is expected for list-only stories.
+                # Expire unprepared list candidates with the seven-day index.
                 c.execute(f"UPDATE articles SET state='evicted',error='最新待機枠の対象外' "
                           f"WHERE state IN ('pending','retry','failed') "
-                          f"AND (body_file IS NULL OR ready_time IS NULL) AND NOT (ready_time IS NOT NULL AND release_time>0 AND (view_until>strftime('%s','now') OR url IN (SELECT url FROM article_owners))) AND url NOT IN ({placeholders})", active_urls)
+                          "AND NOT (source_time>=? AND COALESCE(json_extract(item,'$.listing'),0)=1) "
+                          f"AND (body_file IS NULL OR ready_time IS NULL) AND NOT (ready_time IS NOT NULL AND release_time>0 AND (view_until>strftime('%s','now') OR url IN (SELECT url FROM article_owners))) AND url NOT IN ({placeholders})", [now_ms-7*86400000, *active_urls])
                 c.execute("DELETE FROM asset_claims WHERE EXISTS (SELECT 1 FROM articles a WHERE a.url=asset_claims.article AND a.state='evicted')")
         self.set_status('last_discovery', int(time.time()*1000))
         return len(latest)
@@ -675,23 +995,7 @@ class ReadyStore:
                     attempts ASC, source_time DESC LIMIT 1""", (time.time(),)).fetchone()
                 if not row:
                     return None
-                # Recheck duplicate topics immediately before expensive preparation.
-                # This catches two similar URLs discovered in the same batch: once the first
-                # completes and enters topic_history, the second is evicted before rendering.
-                if row['state']=='pending' and not row['body_file']:
-                    try:
-                        candidate=json.loads(row['item'])
-                        decision=self._topic_existing_match(c,candidate,float(row['source_time'] or 0))
-                    except Exception:
-                        decision=None
-                    if decision and decision.get('action')=='skip':
-                        age_hours=float(decision['age_ms'])/(60*60*1000.0)
-                        self._topic_log(c,'skip',dict(candidate,link=row['url']),float(row['source_time'] or 0),
-                                        decision['match'],decision['reason'],decision['score'],age_hours,decision.get('details'))
-                        c.execute("UPDATE articles SET state='evicted',error=? WHERE url=?",
-                                  ('類似タイトル重複(48h): '+str(decision['match']['url']),row['url']))
-                        c.execute('DELETE FROM asset_claims WHERE article=?',(row['url'],))
-                        continue
+                # Compare contents only after a complete snapshot exists.
                 c.execute("UPDATE articles SET state='preparing',attempts=attempts+1 WHERE url=?", (row['url'],))
                 break
         item=json.loads(row['item'])
@@ -702,7 +1006,8 @@ class ReadyStore:
         # v0.1.97: Alfalfalfa/GOSSIPの再準備は、古いraw HTMLを再利用すると公開後に増えた
         # コメントが永久に反映されない。retry時だけ記事HTMLをoriginから取り直す。
         if row['state']=='retry' and (
-            re.search(r'://(?:www\.)?(?:alfalfalfa\.com|gossip1\.net)/', str(item.get('link') or ''), re.I)
+            re.search(r'表示品質|分割記事|レスの欠落|未完了|本文抽出|画像を取得|読者コメント|記事品質|再準備', str(row['error'] or ''))
+            or re.search(r'://(?:www\.)?(?:alfalfalfa\.com|gossip1\.net)/', str(item.get('link') or ''), re.I)
             or re.search(r'://news23vip\.livedoor\.blog/', str(item.get('link') or ''), re.I)
             or re.search(r'://blog\.livedoor\.jp/news23vip/', str(item.get('link') or ''), re.I)
             or re.search(r'://(?:blog\.)?esuteru\.com/', str(item.get('link') or ''), re.I)
@@ -1070,6 +1375,27 @@ class ReadyStore:
             c.execute("UPDATE articles SET state=?,attempts=attempts-1 WHERE url=? AND state='preparing' AND attempts=? AND attempts>0",
                       (previous,job['link'],job['_attempt_number']))
 
+    def exclude_offer(self, job):
+        """Only the claimed product catalogue page, never a title-only match."""
+        url = job.get('link')
+        if not re.fullmatch(r'(?:honwaka2ch\.livedoor\.biz|itsoku\.org|jin115\.com)/archives/\d+\.html', _story_address(url)):
+            return False
+        with self.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            old=c.execute("""SELECT * FROM articles WHERE url=? AND state='preparing'
+                             AND attempts=?""",(url,job.get('_attempt_number'))).fetchone()
+            if not old:
+                return False
+            self._remember_vacancy(c,old)
+            self._forget_story(c,url)
+            # Keep files and current reader leases. Discovery can immediately
+            # fill this slot with the next legitimate candidate.
+            c.execute("""UPDATE articles SET state='retired',error='記事対象外:広告専用ページ',
+                      view_until=MAX(view_until,?),retry_at=0 WHERE url=?""",(time.time()+600,url))
+            c.execute('DELETE FROM asset_claims WHERE article=?',(url,))
+            self._refill_duplicates(c)
+            return True
+
     def fail(self, url, error, *, observed=None):
         """Record a failed article preparation and return structured retry metadata.
 
@@ -1081,15 +1407,24 @@ class ReadyStore:
                 # A new generation may have committed while the reader or
                 # maintenance pass was examining the old one.
                 c.execute('BEGIN IMMEDIATE')
-            row = c.execute('SELECT attempts,body_file,ready_time,error,state,revision FROM articles WHERE url=?', (url,)).fetchone()
+            row = c.execute('SELECT url,attempts,body_file,ready_time,release_time,error,state,revision,schema_version FROM articles WHERE url=?', (url,)).fetchone()
             if observed is not None and (not row or row['state']!='ready' or
                     (row['body_file'],row['revision'])!=observed):
                 return None
+            if observed is not None:
+                # A confirmed missing file is not an ordinary failed refresh.
+                # Keep the last bytes/ownership and revision, but remove this
+                # generation from all public counts immediately.
+                self._remember_vacancy(c,row)
+                self._forget_story(c,url)
+                c.execute("""UPDATE articles SET state='retry', attempts=0, retry_at=0, schema_version=0,
+                             error=? WHERE url=?""", ('優先再抽出: 再準備 '+str(error)[:335], url))
+                return {'state':'retry','attempts':0,'retry_at':0,'delay_seconds':0,'kept_old_ready':False}
             attempts=int(row['attempts'] or 0) if row else 1
             priority=bool(row and ((row['error'] or '')=='表示品質チェックによる優先再抽出' or (row['error'] or '').startswith('優先再抽出:')))
             if attempts >= MAX_RETRY_ATTEMPTS and not priority:
                 now=time.time()
-                if row and row['body_file'] and row['ready_time']:
+                if row and row['body_file'] and row['ready_time'] and row['schema_version']>=VIEW_SCHEMA_MIN:
                     c.execute("UPDATE articles SET state='ready',retry_at=0,error=? WHERE url=?",
                               ('再準備を5回失敗したため旧完成版を継続表示: '+str(error)[:380], url))
                     return {'state':'ready','attempts':attempts,'retry_at':0,'delay_seconds':0,'kept_old_ready':True}
@@ -1334,7 +1669,204 @@ class ReadyStore:
                       (body['revision'],json.dumps(sorted(assets)),body['thumb'],url,expected))
             return True
 
+    @staticmethod
+    def _forget_story(c, url):
+        c.execute('DELETE FROM quality_review WHERE url=?', (url,))
+        c.execute('DELETE FROM article_probes WHERE url=?', (url,))
+        c.execute('DELETE FROM article_fingerprints WHERE url=?', (url,))
+
+    @staticmethod
+    def _remember_story(c, url, revision, profile):
+        """This index has the same lifetime as the corresponding publication."""
+        ReadyStore._forget_story(c, url)
+        c.execute('INSERT INTO article_fingerprints VALUES (?,?,?)',
+                  (url, revision, json.dumps(profile, ensure_ascii=False, separators=(',', ':'))))
+        c.executemany('INSERT OR IGNORE INTO article_probes VALUES (?,?)',
+                      [(token, url) for token in _story_tokens(profile)])
+
+    def _matching_stories(self, c, url, profile):
+        tokens = list(_story_tokens(profile))
+        placeholders = ','.join('?' for _ in tokens)
+        candidates = c.execute(f'''SELECT a.url,a.item,a.source_time,a.ready_time,a.release_time,
+                                    a.title,a.state,a.revision,f.data,count(*) AS hits
+            FROM article_probes k JOIN article_fingerprints f ON f.url=k.url
+            JOIN articles a ON a.url=k.url AND a.revision=f.revision
+            WHERE k.token IN ({placeholders}) AND k.url<>? AND a.state='ready'
+              AND a.schema_version>=? AND a.body_file IS NOT NULL AND a.ready_time IS NOT NULL
+            GROUP BY k.url ORDER BY hits DESC, a.ready_time ASC LIMIT 32''',
+                                   [*tokens, url, VIEW_SCHEMA_MIN]).fetchall()
+        matches = []
+        for row in candidates:
+            other = json.loads(row['data'])
+            reason = _story_match(profile, other)
+            if reason:
+                matches.append((row, other, reason))
+        return matches
+
+    def _retain_richest(self, c, source, profile, now):
+        """Return the inherited position or None when a better copy already exists.
+        Retirement keeps current readers' leases and asset ownership intact.
+        """
+        url = source['url']
+        matches = self._matching_stories(c, url, profile)
+        if not matches:
+            return {}
+        row, other, reason = max(matches, key=lambda m: _story_richness(m[1]))
+        keep_old = _story_richness(other) >= _story_richness(profile)
+        self._topic_log(c, 'content_skip' if keep_old else 'content_replace',
+                        dict(json.loads(source['item']), link=url), source['source_time'],
+                        dict(row, source=json.loads(row['item']).get('source', '')), reason, 1,
+                        abs(source['source_time']-row['source_time']) / 3600000,
+                        {'kept_score': max(_story_richness(other), _story_richness(profile))})
+        if keep_old and not source['body_file']:
+            c.execute("UPDATE articles SET state='evicted',error=?,retry_at=0 WHERE url=?",
+                      ('本文重複:' + row['url'], url))
+            c.execute('DELETE FROM asset_claims WHERE article=?', (url,))
+            return None
+        incumbent = bool(source['body_file'] and source['ready_time'])
+        if keep_old and incumbent:
+            # A previously published URL may be open or cached: retain its
+            # lease, revision, backing body and read status.
+            losers, winner = [source], row['url']
+        else:
+            losers, winner = [m[0] for m in matches], url
+        # When an existing standby copy is richer, move it to the slot
+        # readers already see. Do this in either indexing order. Never
+        # invent a release timestamp or move a visible winner into standby.
+        winner_row = row if keep_old else source
+        inherits = not incumbent or not (winner_row['release_time'] or 0)
+        donor = max(losers, key=lambda old: old['release_time'] or 0) if inherits else None
+        if incumbent and donor and donor['release_time']:
+            c.execute('UPDATE articles SET release_time=? WHERE url=?', (donor['release_time'], winner))
+            c.execute('DELETE FROM replacement_slots WHERE url=?', (donor['url'],))
+        for old in losers:
+            if donor is None or donor['url'] != old['url']:
+                self._remember_vacancy(c,old)
+            c.execute("""UPDATE articles SET state='retired',error=?,view_until=MAX(view_until,?),retry_at=0
+                         WHERE url=?""", ('本文重複:' + winner, now/1000 + 600, old['url']))
+            c.execute('DELETE FROM asset_claims WHERE article=?', (old['url'],))
+            c.execute('''INSERT INTO shared_reads(url,read_at) SELECT ?,read_at FROM shared_reads WHERE url=?
+                         ON CONFLICT(url) DO UPDATE SET read_at=MAX(read_at,excluded.read_at)''',
+                      (winner, old['url']))
+            self._forget_story(c, old['url'])
+        if keep_old:
+            return None
+        inherited = donor if donor is not None else winner_row
+        return dict(ready_time=inherited['ready_time'], release_time=inherited['release_time'])
+
+    def _remember_vacancy(self, c, old):
+        cutoff = self._buffer_cutoff(c)
+        slot = old['release_time'] or 0
+        if cutoff and 0 < slot <= cutoff and old['ready_time']:
+            c.execute('INSERT OR IGNORE INTO replacement_slots VALUES (?,?,?)',
+                      (old['url'], slot, old['ready_time']))
+
+    def _refill_duplicates(self, c):
+        # Fill only verified losses of committed articles (duplicate or invalid).
+        # Never consume a new article or bypass the viewer's release cadence.
+        slots = c.execute('SELECT * FROM replacement_slots ORDER BY release_time DESC LIMIT 20').fetchall()
+        cutoff = self._buffer_cutoff(c) if slots else None
+        if not cutoff:
+            return 0
+        total = c.execute('''SELECT COUNT(*) FROM articles WHERE state IN ('ready','retry','preparing')
+                           AND body_file IS NOT NULL AND schema_version>=? AND release_time>0 AND release_time<=?''',
+                          (VIEW_SCHEMA_MIN, cutoff)).fetchone()[0]
+        updated = 0
+        for slot in slots:
+            if total < MAX_BODY_CACHE:
+                next_item = c.execute('''SELECT url FROM articles WHERE state='ready' AND body_file IS NOT NULL
+                       AND release_time=0 AND ready_time IS NOT NULL AND schema_version>=?
+                       ORDER BY source_time DESC,ready_time DESC,url LIMIT 1''', (VIEW_SCHEMA_MIN,)).fetchone()
+                if not next_item:
+                    break
+                c.execute('UPDATE articles SET release_time=? WHERE url=?',
+                          (min(slot['release_time'], cutoff), next_item['url']))
+                updated += 1
+                total += 1
+            # The old bytes remain leased. If repair completes later, keep
+            # that generation as hidden standby instead of filling this slot twice.
+            c.execute('''UPDATE articles SET release_time=0 WHERE url=? AND schema_version<?
+                         AND ready_time=? AND release_time=?''',
+                      (slot['url'], VIEW_SCHEMA_MIN, slot['ready_time'], slot['release_time']))
+            c.execute('DELETE FROM replacement_slots WHERE url=?', (slot['url'],))
+        return updated
+
+    def index_existing(self, limit=24):
+        """Incrementally index older snapshots without rescanning all HTML on each poll."""
+        with self.connect() as c:
+            rows = c.execute('''SELECT a.url,a.revision,a.body_file FROM articles a
+                  LEFT JOIN article_fingerprints f ON a.url=f.url AND a.revision=f.revision
+                  WHERE a.state='ready' AND a.schema_version>=? AND a.body_file IS NOT NULL
+                    AND f.url IS NULL ORDER BY a.release_time DESC,a.ready_time DESC LIMIT ?''',
+                             (VIEW_SCHEMA_MIN, max(1, min(int(limit), 64)))).fetchall()
+        count = 0
+        for entry in rows:
+            url = entry['url']
+            path = self.bodies/entry['body_file']
+            try:
+                if entry['body_file'] not in self._body_names(url) or path.is_symlink():
+                    raise ValueError('invalid body file')
+                if path.stat().st_size > 16000000:
+                    raise ValueError('oversized body')
+                body = json.loads(path.read_bytes())
+                if (body.get('url') != url or body.get('revision') != entry['revision'] or
+                        not body.get('complete') or not body.get('html') or
+                        self._snapshot_revision(body, body.get('assets') or []) != entry['revision']):
+                    raise ValueError('inconsistent generation')
+                profile = _StoryText.read(url, body)
+            except (ValueError, OSError, KeyError, AttributeError, TypeError, UnicodeError, RecursionError):
+                self.fail(url,'本文の完全性が未確認',observed=(entry['body_file'],entry['revision']))
+                continue
+            with self.connect() as c:
+                c.execute('BEGIN IMMEDIATE')
+                row = c.execute("""SELECT * FROM articles WHERE url=? AND body_file=? AND revision=? AND state='ready'""",
+                                (url, entry['body_file'], entry['revision'])).fetchone()
+                if not row:
+                    continue
+                # A valid old body is still readable until replacement. A bad
+                # body has no place in discovery, counts or the new buffer.
+                if not profile['rendered'] or profile['missing'] or profile['required_failed']:
+                    self._remember_vacancy(c,row)
+                    self._forget_story(c, url)
+                    c.execute("""UPDATE articles SET state='retry',attempts=0,retry_at=0,
+                              schema_version=0,error='表示品質チェックによる優先再抽出' WHERE url=?""", (url,))
+                    continue
+                inherited = self._retain_richest(c, row, profile, time.time()*1000)
+                if inherited is not None:
+                    self._remember_story(c, url, entry['revision'], profile)
+                    if not body.get('quality'):
+                        priority = 0 if profile['ambiguous'] else (1 if profile['host'] in
+                            ('itaishinja.com', 'ryusoku.com', 'gahalog.2chblog.jp', 'fesoku.net') else 2)
+                        c.execute('INSERT OR REPLACE INTO quality_review VALUES (?,?,?)',
+                                  (url,entry['revision'],priority))
+                count += 1
+        return count
+
+    def queue_quality_review(self, limit=2):
+        """Drain one small batch per existing audit, behind new articles.
+
+        The queue is keyed by revision. A failed rebuild cannot re-enqueue
+        itself after max attempts, and a newer generation wins every race.
+        """
+        with self.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            if c.execute("""SELECT 1 FROM articles WHERE state IN ('retry','preparing')
+                              AND error LIKE '記事品質: 旧版照合%' LIMIT 1""").fetchone():
+                return 0
+            rows=c.execute("""SELECT a.url FROM quality_review q JOIN articles a
+                           ON a.url=q.url AND a.revision=q.revision
+                           WHERE a.state='ready' AND a.body_file IS NOT NULL AND a.schema_version>=?
+                           ORDER BY q.priority, a.release_time DESC, a.ready_time DESC LIMIT ?""",
+                           (VIEW_SCHEMA_MIN, max(0,min(2,int(limit))))).fetchall()
+            for row in rows:
+                c.execute("""UPDATE articles SET state='retry',attempts=0,retry_at=0,
+                          error='記事品質: 旧版照合' WHERE url=?""",(row['url'],))
+                c.execute('DELETE FROM quality_review WHERE url=?',(row['url'],))
+            return len(rows)
+
     def publish(self, url, snapshot):
+        if _publisher_listing(url) or _publisher_listing(snapshot.get('original_url')):
+            raise ValueError('記事対象外:記事一覧ページ')
         if snapshot.get('schema') != SCHEMA or not snapshot.get('complete'):
             raise ValueError('incomplete snapshot')
         def visible(text):
@@ -1347,22 +1879,30 @@ class ReadyStore:
         if snapshot.get('thumb') not in assets:
             raise ValueError('thumbnail not prepared')
         # Serialized DOM cannot retain live proxies, blob URLs, scripts or remote src attributes.
-        from html.parser import HTMLParser
-        class Check(HTMLParser):
+        boundaries = []
+
+        class Check(_StoryText):
             content = False
             hidden = 0
 
             def handle_data(self, data):
+                super().handle_data(data)
                 if not self.hidden and not self.content and visible(data):
                     self.content = True
 
             def handle_endtag(self, tag):
+                super().handle_endtag(tag)
                 if tag in ('style','template','noscript') and self.hidden:
                     self.hidden -= 1
 
             def handle_starttag(self, tag, attrs):
+                super().handle_starttag(tag, attrs)
                 attrs = dict(attrs)
-                if tag in ('script','iframe','object','embed') or any(k.startswith('on') for k in attrs):
+                for field in ('data-reader-head', 'data-reader-post'):
+                    if field in attrs:
+                        boundaries.append((field, attrs[field]))
+                if tag in ('script','iframe','object','embed','base','link','meta') or any(
+                        k.startswith('on') or k in ('srcdoc','ping','background') for k in attrs):
                     raise ValueError('active/unprepared element: '+tag)
                 for key in ('src','poster','data-prepared-gif','data-prepared-poster'):
                     if attrs.get(key) and attrs[key] not in assets:
@@ -1379,8 +1919,57 @@ class ReadyStore:
         check = Check()
         check.feed(snapshot['html'])
         check.close()
-        if not check.content:
+        evidence = check.profile(url, snapshot)
+        if not check.content or not evidence['rendered']:
             raise ValueError('empty extracted article')
+        quality = snapshot.get('quality') or {}
+        if quality:
+            if quality.get('reader_comments') != evidence['comments']:
+                raise ValueError('記事品質: 読者コメントが抽出件数と不一致')
+            forum = quality.get('forum') or {}
+            if forum.get('ordered'):
+                # Independently check serialized order. A repeated community
+                # number is legitimate, a repeated local position is not.
+                empty = forum.get('sourceEmpty') or []
+                if not isinstance(empty, list) or not all(isinstance(x, str) for x in empty):
+                    raise ValueError('記事品質: レス空欄の記録が不正')
+                blanks = set(empty)
+                previous = (0, 0)
+                verified = position = 0
+                while position < len(boundaries):
+                    kind, seq = boundaries[position]
+                    match = re.fullmatch(r'(?:p([1-9]\d{0,3})_)?([1-9]\d{0,6})', seq or '')
+                    if not match or kind != 'data-reader-head':
+                        raise ValueError('記事品質: レス番号または見出しが欠落')
+                    at = (int(match[1] or 1), int(match[2]))
+                    if at <= previous:
+                        raise ValueError('記事品質: レスの重複または掲載順が不一致')
+                    previous = at
+                    position += 1
+                    if seq in blanks:
+                        blanks.remove(seq)
+                        continue
+                    if position >= len(boundaries) or boundaries[position] != ('data-reader-post', seq):
+                        raise ValueError('記事品質: レスの見出しと本文が不一致')
+                    position += 1
+                    verified += 1
+                if blanks or len(set(empty)) != len(empty) or verified != forum.get('source') or verified != check.replies:
+                    raise ValueError('記事品質: レス照合件数が不一致')
+            if forum.get('measured',0) > forum.get('retained',0):
+                raise ValueError('記事品質: レスの欠落を検出')
+            if forum.get('strict') and (forum.get('source') != evidence['replies'] or
+                                        forum.get('identified') != evidence['replies']):
+                raise ValueError('記事品質: 保存時のレス件数が不一致')
+            if evidence['missing']:
+                raise ValueError('記事品質: 本文の画像を取得できません')
+            for warning in snapshot.get('warnings') or ():
+                if isinstance(warning,dict) and warning.get('completed') is False and warning.get('required_reply'):
+                    raise ValueError('記事品質: 必須メディア未完了 ('+str(warning.get('media_type','image'))[:40]+')')
+        stats = snapshot.get('comment_stats') or {}
+        if stats.get('kind')=='structured' and not (stats.get('verified',stats.get('expected')) ==
+                                                    stats.get('expected') == stats.get('appended') ==
+                                                    stats.get('final') == evidence['comments']):
+            raise ValueError('記事品質: 読者コメントが不足')
         now = time.time()*1000
         with self._publication() as (c, staged):
             for asset in assets:
@@ -1422,6 +2011,27 @@ class ReadyStore:
                 # five-second release pump (up to two prepared articles per tick).
                 # Previously completed articles retain their release_time above.
                 release_time=0.0
+            if not restoring:
+                if was_completed and previous['schema_version'] >= VIEW_SCHEMA_MIN:
+                    prior = c.execute('SELECT data FROM article_fingerprints WHERE url=? AND revision=?',
+                                      (url, previous['revision'])).fetchone()
+                    if prior:
+                        old = json.loads(prior['data'])
+                        if ((old['words'] >= 500 and evidence['words'] < old['words'] * .40 and
+                             len(evidence['images']) <= len(old['images'])) or
+                            (old['comments'] >= 10 and evidence['comments'] < old['comments'] * .5) or
+                            (old['replies'] >= 8 and evidence['replies'] < old['replies'] * .5 and
+                             evidence['words'] < old['words'] * .8)):
+                            raise ValueError('記事品質: 再抽出で既存の本文・レス・読者コメントが減少')
+                inherited = self._retain_richest(c, previous, evidence, now)
+                if inherited is None:
+                    return None
+                if inherited:
+                    if not was_completed:
+                        publish_time = inherited['ready_time']
+                    release_time = inherited['release_time']
+                # Publication before the next audit cancels a pending fill.
+                c.execute('DELETE FROM replacement_slots WHERE url=?', (url,))
             revision = self._snapshot_revision(snapshot, assets)
             snapshot = dict(snapshot, source_time=previous['source_time'], ready_time=publish_time, url=url, revision=revision)
             encoded = json.dumps(snapshot, ensure_ascii=False, separators=(',',':')).encode()
@@ -1429,6 +2039,8 @@ class ReadyStore:
             # The DB transaction is the only publication point, AFTER files are durable.
             c.execute("UPDATE articles SET state='ready',ready_time=?,release_time=?,body_file=?,assets=?,title=?,thumb=?,error=NULL,attempts=0,retry_at=0,schema_version=?,revision=? WHERE url=?",
                       (publish_time, release_time, name, json.dumps(sorted(assets)),snapshot['title'],snapshot['thumb'],SCHEMA,revision,url))
+            if not restoring:
+                self._remember_story(c, url, revision, evidence)
             if restoring:
                 # Keep the restored snapshot out of the new buffer and standby inventory.
                 c.execute("UPDATE articles SET state='retired' WHERE url=?",(url,))
@@ -2460,6 +3072,8 @@ class ReadyStore:
             try:
                 assets=json.loads(row['assets'] or '[]')
                 if not isinstance(assets,list):raise ValueError('assets is not a list')
+                if row['body_file'] not in self._body_names(row['url']):
+                    raise ValueError('invalid body file')
                 paths=[self.bodies / row['body_file']]+[self.asset_path(a) for a in assets]
                 broken=any(not _nonempty_file(p) for p in paths)
             except (OSError,ValueError,TypeError,json.JSONDecodeError):
@@ -2571,6 +3185,7 @@ class ReadyStore:
         with self.connect() as c:
             c.execute('BEGIN IMMEDIATE')
             c.execute('DELETE FROM asset_claims WHERE touched<?',(now-claim_ttl,))
+            self._refill_duplicates(c)
             cutoff=self._buffer_cutoff(c)
             target_row=c.execute("SELECT value FROM status WHERE key='standby_target'").fetchone()
             try:standby_target=self._clamp_standby_target(json.loads(target_row['value'])) if target_row else DEFAULT_STANDBY
@@ -2596,6 +3211,7 @@ class ReadyStore:
             candidates=set()
             retired_files={}
             for row in expired:
+                self._forget_story(c, row['url'])
                 candidates.update(json.loads(row['assets'] or '[]'))
                 if row['body_file'] in self._body_names(row['url']):
                     stamp=self._body_stamp(row['body_file'])

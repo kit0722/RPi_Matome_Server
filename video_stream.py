@@ -25,9 +25,20 @@ def _prune_meta_cache(now=None):
         for key,_ in sorted(_URLS.items(),key=lambda kv:kv[1][1])[:len(_URLS)-800]:_URLS.pop(key,None)
 
 
+def _movie_destination(raw):
+    # Old prepared records can contain the HTML interstitial. Their lookup
+    # keys must still work; deduplicate only after resolving known MP4 links.
+    if not isinstance(raw,str):
+        return raw
+    match=re.fullmatch(r'https?://(?:jump5\.ch|jump\.5ch\.io)/\?'
+                       r'(https://video\.twimg\.com/(?:ext_tw_video|amplify_video|tweet_video)/'
+                       r'[^\s#?]+\.mp4(?:\?[^\s#]*)?)',raw,re.I)
+    return match[1] if match else raw
+
+
 def video_key(raw):
     try:
-        u=urllib.parse.urlparse(raw)
+        u=urllib.parse.urlparse(_movie_destination(raw))
         if u.hostname=='video.twimg.com':
             m=re.match(r'^/(ext_tw_video|amplify_video|tweet_video)/([A-Za-z0-9_-]+)',u.path)
             if m:return 'twimg:'+m.group(1)+':'+m.group(2)
@@ -49,7 +60,7 @@ def _is_x(record):
 def _candidate_urls(record,cached_url='',fresh_url=''):
     out=[]
     def add(raw):
-        u=_http_url(raw)
+        u=_movie_destination(_http_url(raw))
         if u and u not in out:out.append(u)
     # A successfully warmed/refreshed X URL is the best candidate.
     add(cached_url);add(fresh_url);add(record.get('url'))

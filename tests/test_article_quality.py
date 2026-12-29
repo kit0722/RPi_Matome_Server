@@ -1,0 +1,623 @@
+"""Fixed, synthetic articles only. No sockets, user stores or automatic release."""
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+from unittest.mock import patch
+import tempfile
+import time
+import unittest
+
+import ready_store as store
+
+TITLE = '【画像】中央図書館の週末の特別展示、初日の様子'
+PROSE = [
+    '川の近くにある市立図書館で週末の特別展示が始まりました。',
+    '古い写真と一緒に展示された路面電車の模型が印象に残った。',
+    '受付で借りた案内地図に沿って、隣の建物の中庭も訪ねました。',
+    '夜間に点灯される天文台の見学は別の日に申し込むそうです。',
+    '午前中は親子連れが多く、昼過ぎには学生の姿も増えたようです。',
+    '休憩場所の脇には、草花の名前を説明する小さな札がありました。',
+    '古い校舎を再現した部屋では、当時の教科書を手に取れたよ。',
+    '階段を上がると湖が見える大きな窓と椅子が置かれています。',
+    '新しい調査報告の冊子は、帰り際に資料室でもらえました。',
+    '来月の企画展は地元の水辺に集まる渡り鳥がテーマとのこと。'
+]
+
+
+def story(lines=PROSE):
+    return ''.join('<p>'+line+'</p>' for line in lines)
+
+
+class ArticleQuality(unittest.TestCase):
+    def setUp(self):
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db=store.ReadyStore(temp.name)
+        self.a='https://a.example/archives/100.html'
+        self.b='https://b.example/articles/200.html'
+        self.c='https://c.example/333/'
+        self.now=time.time()*1000
+        self.log=redirect_stdout(io.StringIO())
+        self.log.__enter__()
+        self.addCleanup(self.log.__exit__,None,None,None)
+
+    def item(self,u,t=TITLE,i=0):
+        return dict(link=u,title=t,timestamp=self.now-i,source=u.split('/')[2])
+
+    def queue(self,*urls):
+        return self.db.discover([self.item(u,i=i) for i,u in enumerate(urls)],authoritative=False)
+
+    def publish(self,url,body=None,title=TITLE,pics=0,**extra):
+        paths=[self.db.save_asset(('image '+str(i)).encode(),'image/png',article=url)['path'] for i in range(pics+1)]
+        markup=(story() if body is None else body)+''.join('<img src="'+f+'">' for f in paths[1:])
+        snap=dict(title=title,html=markup,assets=paths,thumb=paths[0],complete=True,schema=store.SCHEMA)
+        return self.db.publish(url,dict(snap,**extra))
+
+    def row(self,u):
+        with self.db.connect() as c:
+            return dict(c.execute('SELECT * FROM articles WHERE url=?',(u,)).fetchone())
+
+    def test_rotating_listing_cannot_expire_a_recent_rss_omission(self):
+        self.db.discover([dict(self.item(self.a),listing=True), self.item(self.b)])
+        self.db.discover([self.item(self.c)],authoritative=True)
+        self.assertEqual(self.row(self.a)['state'],'pending')
+        self.assertEqual(self.row(self.b)['state'],'evicted')
+        with patch('ready_store.time.time',return_value=self.now/1000+7*86400+1):
+            self.db.discover([self.item(self.c)],authoritative=True)
+        self.assertEqual(self.row(self.a)['state'],'evicted')
+
+    def test_identical_title_different_story_kept_at_both_gates(self):
+        self.queue(self.a,self.b)
+        self.assertEqual(self.db.next_job()['link'],self.a)
+        self.publish(self.a)
+        self.assertEqual(self.db.next_job()['link'],self.b)
+        self.publish(self.b,'<p>同じ名前でも、こちらは気象観測についての新しいお知らせです。</p>')
+        self.queue(self.c)
+        self.assertEqual(self.db.next_job()['link'],self.c)
+        self.assertEqual(self.db.completed_count(),2)
+
+    def test_normalized_title_needs_actual_content(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        other='中央図書館の週末の特別展示! 初日の様子'
+        self.assertIsNone(self.publish(self.b,story().replace('。','！'),title=other))
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertEqual(self.row(self.b)['state'],'evicted')
+        self.assertIsNone(self.db.next_job())
+
+    def test_reprint_with_unrelated_headline_and_more_photos_inherits_slot(self):
+        self.queue(self.a,self.b)
+        first=self.publish(self.a)
+        self.db.mark_shared_reads([self.a])
+        self.assertEqual(self.publish(self.b,title='文化施設の展覧会を歩いた記録',pics=3),first)
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertEqual(self.row(self.b)['state'],'ready')
+        self.assertEqual(self.row(self.a)['state'],'retired')
+        self.assertEqual(self.row(self.a)['release_time'],self.row(self.b)['release_time'])
+        with self.db.connect() as c:
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM shared_reads').fetchone()[0],2)
+        self.db.maintain()
+        self.assertEqual(self.db.article(self.a)['html'],story())
+
+    def test_reordered_forum_posts_still_match_and_richer_wins(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        text=story(list(reversed(PROSE))+['終点から公園の小道を通ると、途中で地元の菓子屋にも寄れたそうです。'])
+        self.publish(self.b,body=text)
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertEqual(self.db.article(self.b)['html'],text)
+
+    def test_shared_opening_does_not_erase_followup(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        unique=['この展覧会の開催時間について別の記録がありました。',
+                '子供向けの無料ガイドは七月まで募集が続きます。',
+                '図書館の貸し出しカードは隣の町でも利用できます。',
+                'なお展示室での写真撮影は禁止との案内が出ました。',
+                '館内の飲食は専用ラウンジだけに限られています。']
+        self.publish(self.b,story(PROSE[:4]+unique))
+        self.assertEqual(self.db.completed_count(),2)
+
+    def test_numbers_negation_and_conflicting_assets_stay_separate(self):
+        self.queue(self.a,self.b,self.c)
+        self.publish(self.a,title='図書館で週末の特別展示を開催 2025')
+        self.publish(self.b,title='図書館で週末の特別展示を開催 2026')
+        self.publish(self.c,title='図書館で週末の特別展示を開催しない')
+        self.assertEqual(self.db.completed_count(),3)
+
+    def test_blog_pagination_is_not_a_story_or_a_wordpress_permalink(self):
+        listing='https://rabitsokuhou.2chblog.jp/?p=2'
+        alias='https://www.negisoku.com/?utm_source=blog&p=4'
+        story='https://www.negisoku.com/archives/123.html?p=4'
+        wordpress='https://example.net/?p=2'
+        self.queue(listing,alias,story,wordpress)
+        with self.db.connect() as c:
+            urls={r[0] for r in c.execute('SELECT url FROM articles')}
+        self.assertEqual(urls,{story,wordpress})
+        with self.assertRaisesRegex(ValueError,'記事一覧'):
+            self.publish(story,original_url=listing)
+        self.publish(wordpress)
+        self.assertEqual(self.db.completed_count(),1)
+
+    def test_url_alias_and_meaningful_query(self):
+        alt=self.a.replace('https://','http://www.')+'?utm_medium=test&gclid=x#fragment'
+        other=self.a+'?id=12'
+        self.queue(self.a,alt,other)
+        self.publish(self.a,'<p>単独の記事。</p>')
+        self.assertIsNone(self.publish(alt,'<p>単独の記事。</p>'))
+        self.publish(other,'<p>単独の記事。</p>')
+        self.assertEqual(self.db.completed_count(),2)
+
+    def test_verified_pickup_target_is_one_publication(self):
+        target='https://alfalfalfa.com/articles/1234.html'
+        wrapper='https://alfalfalfa.com/articles/8910.html'
+        self.queue(target,wrapper)
+        self.publish(target,'<p>誌面について</p>')
+        self.assertIsNone(self.publish(wrapper,'<p>誌面について</p>',original_url=target,quality={'reader_comments':0}))
+        self.assertEqual(self.db.completed_count(),1)
+
+    def test_failed_landing_is_not_an_article_alias(self):
+        self.queue(self.a,self.b)
+        for i,u in enumerate((self.a,self.b)):
+            self.publish(u,story(PROSE[i:i+1]),original_url='https://alfalfalfa.com/',quality={'reader_comments':0})
+        self.assertEqual(self.db.completed_count(),2)
+
+    @staticmethod
+    def replies(day,texts):
+        return ''.join(f'<div data-reader-head="{i}">{i}: 読者 2026/12/{day} 07:{i:02}:30.01</div>'
+                       f'<div data-reader-post="{i}">{body}</div>' for i,body in enumerate(texts,1))
+
+    def test_original_thread_with_identical_post_sequence_and_new_headline(self):
+        self.queue(self.a,self.b)
+        q={'reader_comments':0,'forum_ref':'ch/example/1730000000'}
+        raw=self.replies(24,PROSE*2).replace('2026/12/24 ','')
+        self.publish(self.a,raw,title='年末の散歩その11',quality=q)
+        self.assertIsNone(self.publish(self.b,raw,title='初見の別見出し 第12回',quality=q))
+        self.assertEqual(self.db.completed_count(),1)
+
+    def test_single_citation_does_not_merge_different_replies_or_album(self):
+        q={'reader_comments':0,'forum_ref':'ch/example/1730000000'}
+        def profile(url,body):
+            return store._StoryText.read(url,{'title':TITLE,'html':body,'quality':q})
+        a=profile(self.a,self.replies(24,PROSE))
+        b=profile(self.b,self.replies(24,[t[::-1] for t in PROSE]))
+        self.assertFalse(store._story_match(a,b))
+        c=profile(self.b,self.replies(24,PROSE))
+        a['images']=['a','b','c','d']
+        c['images']=['e','f','g','h']
+        self.assertFalse(store._story_match(a,c))
+        a['images']=c['images']=[]
+        a['players']=['a']
+        c['players']=['b']
+        self.assertFalse(store._story_match(a,c))
+
+    def test_mixed_older_timestamp_labels_and_structured_reply_headers(self):
+        q={'reader_comments':0,'forum_ref':'ch/example/1730000000'}
+        left=''.join(f'<div>{i}： 名無しさん 2026/12/24(木) 07:{i:02}:30.01</div><p>{s}</p>' for i,s in enumerate(PROSE,1))
+        first=store._StoryText.read(self.a,{'title':TITLE,'html':left,'quality':q})
+        second=store._StoryText.read(self.b,{'title':TITLE,'html':self.replies(24,PROSE),'quality':q})
+        self.assertGreaterEqual(len(first['times']),8)
+        self.assertEqual(first['times'],second['times'])
+        self.assertEqual(first['thread'],second['thread'])
+        without=store._StoryText.read(self.b,{'title':TITLE,'html':left,'quality':dict(q,forum_ref='ch/test/abc')})
+        self.assertFalse(without['thread'])
+        self.assertEqual(without['times'],[])
+
+    def test_exclude_claimed_storefronts_but_keep_other_article_paths(self):
+        for host in ('itsoku.org','jin115.com'):
+            url=f'https://{host}/archives/1234.html'
+            self.queue(url)
+            job=self.db.next_job()
+            self.assertEqual(job['link'],url)
+            self.assertFalse(self.db.exclude_offer(dict(job,link=f'https://{host}/tag/1234.html')))
+            self.assertFalse(self.db.exclude_offer(dict(job,_attempt_number=0)))
+            self.assertTrue(self.db.exclude_offer(job))
+            self.assertEqual(self.row(url)['state'],'retired')
+        self.assertEqual(self.db.completed_count(),0)
+
+    def test_retire_only_claimed_offer_and_use_next_slot(self):
+        sale='https://honwaka2ch.livedoor.biz/archives/12345.html'
+        self.queue(sale,self.a)
+        job=self.db.next_job()
+        self.assertEqual(job['link'],sale)
+        self.assertFalse(self.db.exclude_offer(dict(job,link=self.a)))
+        self.assertFalse(self.db.exclude_offer(dict(job,_attempt_number=50)))
+        self.assertTrue(self.db.exclude_offer(job))
+        self.assertEqual(self.row(sale)['state'],'retired')
+        self.assertFalse(self.db.exclude_offer(job))
+        self.assertEqual(self.db.completed_count(),0)
+        self.assertEqual(self.db.next_job()['link'],self.a)
+        self.publish(self.a)
+        self.assertEqual(self.db.completed_count(),1)
+
+    def test_gossip_container_and_nested_post_count_as_one(self):
+        doc='<div data-gossip-reply-unit="1"><div data-reader-head="1">1 名前</div>'+\
+            '<div data-reader-post="1">この日の記録</div></div>'
+        p=store._StoryText.read(self.a,{'title':TITLE,'html':doc})
+        self.assertEqual(p['replies'],1)
+
+    def test_short_replies_use_full_timestamps_and_text(self):
+        texts=[t[:11] for t in PROSE]
+        self.queue(self.a,self.b,self.c)
+        self.publish(self.a,self.replies(24,texts))
+        self.publish(self.b,self.replies(24,texts+['天文台を見てきたよ']),title='年末の街の風景を歩いて発見')
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertEqual(self.row(self.b)['state'],'ready')
+        self.publish(self.c,self.replies(25,texts))
+        self.assertEqual(self.db.completed_count(),2)
+
+    def test_common_quote_and_different_responses_are_not_reposts(self):
+        self.queue(self.a,self.b)
+        for u,posts in [(self.a,[t[:9] for t in PROSE]),(self.b,[t[-10:] for t in PROSE])]:
+            self.publish(u,story()+self.replies(24 if u==self.a else 25,posts))
+        self.assertEqual(self.db.completed_count(),2)
+
+    def test_two_photo_issues_need_independent_conversation_proof(self):
+        same='https://a.example/archives/101.html'
+        self.queue(self.a,same,self.c)
+        captions=['懐かしい写真その一','路面電車の記録','鉄橋を渡る朝の風景']+['写真']*10
+        self.publish(self.a,self.replies(24,captions),pics=8)
+        self.publish(same,self.replies(24,captions),title='過去の街並みを振り返る、最後の特別公開',pics=8)
+        self.assertEqual(self.db.completed_count(),1)
+        self.publish(self.c,self.replies(25,captions),title='過去の街並みを振り返る、最後の特別公開',pics=8)
+        self.assertEqual(self.db.completed_count(),2)
+
+    def test_corrupt_normal_uses_standby_without_consuming_new_or_duplicating_repair(self):
+        self.queue(self.a,self.b,self.c)
+        self.publish(self.a)
+        self.publish(self.b,'<p>待機分は独立した記事</p>')
+        self.publish(self.c,'<p>新着の別記事</p>')
+        cutoff=time.time()+2
+        self.db.set_status('new_buffer_cutoff',cutoff)
+        with self.db.connect() as c:
+            c.execute("UPDATE articles SET release_time=0 WHERE url=?",(self.b,))
+            c.execute("UPDATE articles SET release_time=? WHERE url=?",(cutoff+1,self.c))
+        row=self.row(self.a)
+        self.db.fail(self.a,'不足',observed=(row['body_file'],row['revision']))
+        self.db.maintain()
+        self.assertGreater(self.row(self.b)['release_time'],0)
+        self.assertLessEqual(self.row(self.b)['release_time'],cutoff)
+        self.assertEqual(self.row(self.c)['release_time'],cutoff+1)
+        self.assertEqual(self.db.buffer_count(),1)
+        self.assertTrue((self.db.bodies/row['body_file']).is_file())
+        self.publish(self.a)
+        self.assertEqual(self.row(self.a)['release_time'],0)
+        self.assertEqual(self.db.completed_count(),3)
+        with self.db.connect() as c:self.assertEqual(c.execute('SELECT count(*) FROM replacement_slots').fetchone()[0],0)
+
+    def test_early_repair_cancels_substitution_when_standby_not_yet_used(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        self.publish(self.b,'<p>待機中の別記事</p>')
+        self.db.set_status('new_buffer_cutoff',time.time()+1)
+        with self.db.connect() as c:c.execute("UPDATE articles SET release_time=0 WHERE url=?",(self.b,))
+        row=self.row(self.a)
+        self.db.fail(self.a,'不足',observed=(row['body_file'],row['revision']))
+        self.publish(self.a)
+        self.db.maintain()
+        self.assertEqual(self.row(self.b)['release_time'],0)
+        self.assertEqual(self.row(self.a)['release_time'],row['release_time'])
+
+    def test_legacy_incomplete_does_not_occupy_a_normal_slot(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a,warnings=[dict(media_type='x',required_reply=True,completed=False)])
+        self.publish(self.b,'<p>利用可能な別の記事</p>')
+        self.db.set_status('new_buffer_cutoff',time.time()+2)
+        with self.db.connect() as c:
+            self.db._forget_story(c,self.a)
+            c.execute("UPDATE articles SET release_time=0 WHERE url=?",(self.b,))
+        self.db.index_existing()
+        self.db.maintain()
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertGreater(self.row(self.b)['release_time'],0)
+
+    def test_richer_hidden_winner_retains_visible_story_in_either_index_order(self):
+        for winner_first in (False,True):
+            with self.subTest(winner_first=winner_first), tempfile.TemporaryDirectory() as tmp:
+                self.db=store.ReadyStore(tmp)
+                self.queue(self.a,self.b)
+                self.publish(self.a)
+                with self.db.connect() as c:self.db._forget_story(c,self.a)
+                self.publish(self.b,pics=2)
+                self.db.set_status('new_buffer_cutoff',time.time()+1)
+                with self.db.connect() as c:
+                    c.execute('UPDATE articles SET release_time=0 WHERE url=?',(self.b,))
+                    if not winner_first:self.db._forget_story(c,self.b)
+                slot=self.row(self.a)['release_time']
+                self.db.index_existing()
+                self.assertEqual(self.db.completed_count(),1)
+                self.assertEqual(self.row(self.b)['state'],'ready')
+                self.assertEqual(self.row(self.b)['release_time'],slot)
+                with self.db.connect() as c:
+                    self.assertEqual(c.execute('SELECT count(*) FROM replacement_slots').fetchone()[0],0)
+
+    def test_no_external_resource_hints_in_published_snapshot(self):
+        self.queue(self.a)
+        for element in ('<link rel="preload" href="https://example.test/no.jpg">','<base href="https://example.test/">',
+                        '<meta http-equiv="refresh" content="2">','<div background="/beacon">表示</div>',
+                        '<a href="/next" ping="/track">リンク</a>'):
+            with self.subTest(element=element),self.assertRaises(ValueError):
+                self.publish(self.a,story()+element)
+
+    def test_archive_with_failed_required_media_keeps_bytes_but_not_ready(self):
+        self.queue(self.a)
+        self.publish(self.a,warnings=[dict(media_type='x',required_reply=True,completed=False)])
+        row=self.row(self.a)
+        with self.db.connect() as c:self.db._forget_story(c,self.a)
+        self.assertEqual(self.db.index_existing(),0)
+        self.assertEqual(self.db.completed_count(),0)
+        self.assertTrue((self.db.bodies/row['body_file']).is_file())
+        self.assertEqual(self.row(self.a)['state'],'retry')
+
+    def test_generic_thumbnail_not_identity_or_body(self):
+        self.queue(self.a,self.b)
+        for u in (self.a,self.b):
+            self.publish(u,'<p>小さな告知</p>')
+        self.assertEqual(self.db.completed_count(),2)
+
+    def test_reader_comments_cannot_replace_real_body(self):
+        self.queue(self.a)
+        for body in ('<div hidden>記事</div>','<div style="display:none">本文</div>',
+                     '<section class="site-feedback-section">コメント数 100</section>',
+                     '<div class="reply-meta">1 名前</div>'):
+            with self.subTest(body=body),self.assertRaisesRegex(ValueError,'empty extracted article'):
+                self.publish(self.a,body)
+        self.assertEqual(self.db.completed_count(),0)
+
+    def test_feedbacks_do_not_create_a_false_repost(self):
+        self.queue(self.a,self.b)
+        for i,u in enumerate((self.a,self.b)):
+            self.publish(u,'<p>固有の記事'+str(i)+'</p><section class="site-feedback-section">'+story()+'</section>')
+        self.assertEqual(self.db.completed_count(),2)
+
+    def test_publication_rejects_wrong_order_and_duplicate_even_with_same_count(self):
+        self.queue(self.a)
+        def header(i):return '<div data-reader-head="%s">投稿者</div>'%i
+        def body(i):return '<div data-reader-post="%s">同じ内容の発言</div>'%i
+        def row(i):return header(i)+body(i)
+        q=dict(reader_comments=0,forum=dict(strict=True,source=2,identified=2,ordered=True,
+                                           measured=2,retained=2,sourceEmpty=[]))
+        for bad in (row(1)+row(1),row(2)+row(1),header(1)+body(2)+header(2)+body(1),
+                    row(1)+body(2),row(1)+header(2)+header(2)+body(2)):
+            with self.subTest(bad=bad),self.assertRaisesRegex(ValueError,'記事品質'):
+                self.publish(self.a,story()+bad,quality=q)
+        self.assertEqual(self.db.completed_count(),0)
+        q['forum']['sourceEmpty']=['2']
+        self.publish(self.a,story()+row(1)+header(2)+row('p2_1'),quality=q)
+        self.assertEqual(self.db.completed_count(),1)
+
+    def test_quality_rejects_lost_forum_and_lost_comments(self):
+        self.queue(self.a)
+        cases=[dict(reader_comments=2),dict(reader_comments=0,forum=dict(measured=8,retained=7)),
+               dict(reader_comments=0,forum=dict(strict=True,source=1,identified=1))]
+        for q in cases:
+            with self.subTest(quality=q),self.assertRaisesRegex(ValueError,'記事品質'):
+                self.publish(self.a,quality=q)
+        self.assertEqual(self.db.completed_count(),0)
+
+    def test_missing_order_proof_rejected_even_when_card_count_matches(self):
+        self.queue(self.a)
+        markup=story() + ('<section class="site-feedback-section" data-reader-feedback="1">'
+            '<div class="site-feedback-card"><div class="site-feedback-body">投稿</div></div></section>')
+        stats=dict(kind='structured',expected=1,appended=1,final=1)
+        with self.assertRaisesRegex(ValueError,'読者コメントが不足'):
+            self.publish(self.a,markup,quality=dict(reader_comments=1),comment_stats=dict(stats,verified=0))
+        self.assertEqual(self.db.completed_count(),0)
+        self.publish(self.a,markup,quality=dict(reader_comments=1),comment_stats=dict(stats,verified=1))
+        self.assertEqual(self.db.completed_count(),1)
+
+    def test_fallback_and_unresolved_required_media_are_retryable(self):
+        self.queue(self.a)
+        self.db.next_job()
+        with self.assertRaisesRegex(ValueError,'画像を取得'):
+            self.publish(self.a,story()+'<span class="prepared-image-fallback">再試行</span>',
+                         quality=dict(reader_comments=0))
+        with self.assertRaisesRegex(ValueError,'メディア未完了'):
+            self.publish(self.a,warnings=[dict(completed=False,required_reply=True,media_type='image')],
+                         quality=dict(reader_comments=0))
+        self.db.fail(self.a,'記事品質: 必須メディア未完了')
+        with self.db.connect() as c:c.execute("UPDATE articles SET retry_at=0")
+        job=self.db.next_job()
+        self.assertTrue(job['_force_article_refresh'])
+        self.assertEqual(job['_attempt_number'],2)
+        self.assertEqual(self.db.completed_count(),0)
+
+    def test_failed_refresh_does_not_replace_long_valid_article(self):
+        self.queue(self.a)
+        self.publish(self.a,story()*4)
+        prev=self.row(self.a)
+        self.assertTrue(self.db.reprepare(self.a))
+        self.db.next_job()
+        with self.assertRaisesRegex(ValueError,'既存の本文'):
+            self.publish(self.a,'<p>最初のみ</p>')
+        self.assertEqual(self.row(self.a)['revision'],prev['revision'])
+        self.assertEqual(self.db.article(self.a)['html'],story()*4)
+
+    def test_rollback_during_richer_publication_keeps_first_index_and_lease(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        with patch.object(self.db,'atomic',side_effect=OSError('test disk full')):
+            with self.assertRaises(OSError):self.publish(self.b,pics=0,body=story()+story(PROSE[-2:]))
+        self.assertEqual(self.row(self.a)['state'],'ready')
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertIsNone(self.publish(self.b))
+
+    def test_legacy_duplicate_releases_only_one_committed_replacement(self):
+        self.queue(self.a,self.b,self.c)
+        self.publish(self.a)
+        with self.db.connect() as c:self.db._forget_story(c,self.a)
+        self.publish(self.b)
+        self.publish(self.c,'<div>待機の別記事</div>')
+        self.db.set_status('new_buffer_cutoff',time.time()+2)
+        with self.db.connect() as c:
+            c.execute("UPDATE articles SET release_time=0 WHERE url=?",(self.c,))
+            c.execute('DELETE FROM article_fingerprints')
+            c.execute('DELETE FROM article_probes')
+        self.assertEqual(self.db.index_existing(),3)
+        self.db.maintain()
+        self.assertEqual(self.db.completed_count(),2)
+        self.assertGreater(self.row(self.c)['release_time'],0)
+        self.assertEqual(self.db.index_existing(),0)
+        self.assertEqual(self.db.buffer_count(),0)
+
+    def test_confirmed_duplicate_does_not_occupy_next_discovery_slot(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        self.publish(self.b)
+        with patch.object(store,'MAX_BODY_CACHE',1),patch.object(store,'MAX_NEW_BUFFER',1),patch.object(self.db,'standby_target',return_value=0):
+            self.queue(self.a,self.b,self.c)
+        self.assertEqual(self.db.next_job()['link'],self.c)
+
+    def test_prior_title_only_skip_is_reversible(self):
+        self.queue(self.a)
+        with self.db.connect() as c:
+            c.execute("UPDATE articles SET state='evicted',error='類似タイトル重複(48h): previously'")
+        self.queue(self.a)
+        self.assertEqual(self.db.next_job()['link'],self.a)
+
+    def test_missing_asset_is_not_counted_during_retry_or_after_exhaustion(self):
+        self.queue(self.a)
+        self.publish(self.a,pics=1)
+        row=self.row(self.a)
+        old=self.db.bodies/row['body_file']
+        self.db.asset_path(row['thumb']).unlink()
+        self.db.audit()
+        self.assertEqual(self.row(self.a)['state'],'retry')
+        self.assertEqual(self.db.completed_count(),0)
+        self.assertEqual(self.db.list_ready(),[])
+        self.assertIsNone(self.db.article(self.a))
+        for i in range(store.MAX_RETRY_ATTEMPTS):
+            with self.db.connect() as c:c.execute("UPDATE articles SET retry_at=0")
+            self.assertEqual(self.db.next_job()['_attempt_number'],i+1)
+            self.db.fail(self.a,'画像を取得できない')
+        self.assertTrue(old.exists())
+        self.assertEqual(self.row(self.a)['state'],'failed')
+        self.assertEqual(self.db.completed_count(),0)
+
+    def test_index_rejects_revised_html_with_stale_hash_and_preserves_file(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        self.publish(self.b,'<p>別の話</p>')
+        row=self.row(self.a)
+        body=self.db.bodies/row['body_file']
+        snapshot=json.loads(body.read_bytes())
+        snapshot['html']='<p>途中</p>'
+        body.write_text(json.dumps(snapshot))
+        with self.db.connect() as c:
+            for url in [self.a,self.b]:self.db._forget_story(c,url)
+        self.assertEqual(self.db.index_existing(limit=2),1)
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertEqual(self.row(self.a)['state'],'retry')
+        self.assertTrue(body.is_file())
+        self.assertEqual(self.db.next_job()['link'],self.a)
+
+    def test_audit_cannot_hide_a_new_generation(self):
+        self.queue(self.a)
+        self.publish(self.a)
+        row=self.row(self.a)
+        self.assertTrue(self.db.reprepare(self.a))
+        self.assertEqual(self.db.next_job()['link'],self.a)
+        self.publish(self.a,story()+story(PROSE[:2]))
+        self.assertIsNone(self.db.fail(self.a,'古い結果',observed=(row['body_file'],row['revision'])))
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertNotEqual(self.row(self.a)['revision'],row['revision'])
+
+    def test_legacy_shared_navigation_cannot_replace_an_article(self):
+        urls=['https://digital-thread.com/archives/'+str(i)+'.html' for i in [10,20]]
+        self.queue(*urls)
+        for url in urls:self.assertIsNotNone(self.publish(url))
+        self.assertEqual(self.db.completed_count(),2)
+        with self.db.connect() as c:
+            for url in urls:self.db._forget_story(c,url)
+        self.assertEqual(self.db.index_existing(),2)
+        self.assertEqual(self.db.completed_count(),2)
+        self.assertEqual(self.db.queue_quality_review(),2)
+        self.assertEqual(self.db.queue_quality_review(),0)
+        self.assertEqual(self.db.completed_count(),2)
+
+    def test_review_is_bounded_and_new_articles_take_precedence(self):
+        self.queue(self.a,self.b,self.c)
+        for i,url in enumerate([self.a,self.b,self.c]):
+            self.publish(url,'<p>'+PROSE[i]+'</p>')
+            with self.db.connect() as c:self.db._forget_story(c,url)
+        self.assertEqual(self.db.index_existing(),3)
+        self.assertEqual(self.db.queue_quality_review(50),2)
+        self.assertEqual(self.db.queue_quality_review(50),0)
+        self.queue('https://fresh.example/4')
+        self.assertEqual(self.db.next_job()['link'],'https://fresh.example/4')
+        self.assertEqual(self.db.completed_count(),3)
+        job=self.db.next_job()
+        self.assertTrue(job['_force_article_refresh'])
+        self.assertIsNotNone(self.db.article(job['link']))
+        self.publish(job['link'],'<p>更新後の本文です</p>',quality=dict(reader_comments=0))
+        self.assertEqual(self.db.index_existing(),0)
+
+    def test_legacy_refresh_record_is_cancelled_by_successful_replacement(self):
+        self.queue(self.a)
+        self.publish(self.a)
+        with self.db.connect() as c:self.db._forget_story(c,self.a)
+        self.assertEqual(self.db.index_existing(),1)
+        self.assertTrue(self.db.reprepare(self.a))
+        self.assertEqual(self.db.next_job()['link'],self.a)
+        self.publish(self.a,story()+story(PROSE[:2]),quality=dict(reader_comments=0))
+        self.assertEqual(self.db.queue_quality_review(),0)
+        self.assertEqual(self.db.completed_count(),1)
+
+
+class ArticleMediaQuality(unittest.TestCase):
+    def test_saved_jump_movies_stream_only_verified_direct_mp4_targets(self):
+        import video_stream as stream
+        direct = 'https://video.twimg.com/amplify_video/123/vid/540x300/clip.mp4?tag=21'
+        mirrors = ['https://jump.5ch.io/?', 'https://jump5.ch/?']
+        cases = {'url': mirrors[0] + direct, 'urls': [mirrors[1] + direct, direct,
+                 'https://example.test/other.webm']}
+        self.assertEqual(stream._candidate_urls(cases), [direct, 'https://example.test/other.webm'])
+        self.assertEqual(stream.video_key(mirrors[0] + direct), stream.video_key(direct))
+        self.assertEqual(cases['url'], mirrors[0] + direct)
+        for wrong in (direct.replace('twimg.com/', 'twimg.com.invalid/'),
+                      direct.replace('twimg.com/', 'twimg.com@invalid.example/'),
+                      direct.replace('.mp4', '.html'), 'https://example.test/video.mp4'):
+            self.assertNotIn(wrong, stream._candidate_urls({'url': mirrors[0] + wrong}))
+
+    def setUp(self):
+        import sys,runpy
+        from unittest.mock import Mock
+        self.server=Mock(CFG={}, Handler=object)
+        with patch.dict(sys.modules,server=self.server):
+            self.worker=runpy.run_path(str(Path(__file__).resolve().parents[1]/'prepare_worker.py'))
+
+    def test_tracking_pixel_is_not_a_successful_remote_photo(self):
+        from PIL import Image
+        check=self.worker['_validate_image_bytes']
+        for w,h in [(1,1),(2,2),(480,2),(2,320),(640,360)]:
+            b=io.BytesIO()
+            Image.new('RGB',(w,h)).save(b,format='PNG')
+            check(b.getvalue(),'image/png')
+            if max(w,h)<=2:
+                with self.assertRaisesRegex(ValueError,'プレースホルダー'):
+                    check(b.getvalue(),'image/png',external=True)
+            else:
+                check(b.getvalue(),'image/png',external=True)
+
+    def test_refresh_outage_leaves_last_good_raw_in_place(self):
+        self.server.get_cached_or_fetch.side_effect=TimeoutError('origin')
+        with self.assertRaises(self.worker['PreparationStageError']) as raised:
+            self.worker['_prepare_claimed_job'](None,dict(link='https://example.test/article',_force_article_refresh=True))
+        self.assertEqual(raised.exception.stage,'原文の再取得')
+        self.assertIsInstance(raised.exception.original,TimeoutError)
+        self.assertIs(raised.exception.__cause__,raised.exception.original)
+        self.server.get_cached_or_fetch.assert_called_once_with('https://example.test/article',force=True,timeout=25)
+        self.server.invalidate_cache.assert_not_called()
+
+    def test_listing_rotation_is_scoped_to_worker_discovery(self):
+        from unittest.mock import Mock
+        browser=Mock()
+        self.worker['Browser'].discover(browser,66)
+        browser.run.assert_called_once_with('/index.html?worker=1','return await fetchFullFastSet(66);','discovery')
+
+    def test_stale_raw_is_not_a_successful_origin_refresh(self):
+        self.server.get_cached_or_fetch.return_value=(b'old',{},'STALE')
+        with self.assertRaisesRegex(self.worker['PreparationStageError'],'古い原文'):
+            self.worker['_prepare_claimed_job'](None,dict(link='https://example.test/article',_force_article_refresh=True))
+        self.server.invalidate_cache.assert_not_called()

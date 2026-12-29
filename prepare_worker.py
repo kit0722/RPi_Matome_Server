@@ -169,7 +169,7 @@ def maintain_completed():
     STORE.acknowledge_raw_gc(urls)
 
 
-def _validate_image_bytes(body,mime):
+def _validate_image_bytes(body,mime, *, external=False):
     """Reject cached HTML/error payloads and corrupt common image formats before persistence."""
     mime=(mime or '').split(';',1)[0].strip().lower()
     head=(body[:1024] if body else b'').lstrip().lower()
@@ -189,16 +189,19 @@ def _validate_image_bytes(body,mime):
         from PIL import Image
         try:
             with Image.open(io.BytesIO(body)) as im:
+                w,h=im.size
                 im.verify()
         except Exception as e:
             raise ValueError('画像データが破損しています') from e
+        if external and 0 < w <= 2 and 0 < h <= 2:
+            raise ValueError('実画像を含まないプレースホルダーです')
 
 
-def _prepared_asset_valid(existing):
+def _prepared_asset_valid(existing, *, external=False):
     try:
         path=STORE.asset_path(existing.get('path') or '')
         body=path.read_bytes()
-        _validate_image_bytes(body,existing.get('mime') or '')
+        _validate_image_bytes(body,existing.get('mime') or '',external=external)
         return True
     except Exception:
         return False
@@ -233,7 +236,7 @@ def cache_media(url, kind, article=''):
             except Exception:
                 STORE.forget_asset_source(url)
                 existing=None
-        if existing and _prepared_asset_valid(existing):
+        if existing and _prepared_asset_valid(existing,external=not url.startswith('data:')):
             return existing
         if existing:
             # A broken prepared mapping must not poison every future retry.
@@ -258,7 +261,7 @@ def cache_media(url, kind, article=''):
                 if heartlog_gif and body[:6] in (b'GIF87a',b'GIF89a'):
                     mime='image/gif'
                 try:
-                    _validate_image_bytes(body,mime)
+                    _validate_image_bytes(body,mime,external=True)
                     last=None;break
                 except Exception as e:
                     last=e;server.invalidate_cache(url)
@@ -313,12 +316,12 @@ class PreparationHandler(server.Handler):
                     url,force=(force or bool(server.FEED_HINT_RE.search(url)) or stale),
                     timeout=25,referer=referer,cancel_event=cancel_event)
             except Exception as first_err:
-                # Some Esuteru comment endpoints fail certificate verification or reject urllib.
-                # v0.1.135: --insecure is intentionally limited to this Esuteru /comments/ fallback.
-                # Keep fallback strictly limited to Esuteru /comments/ pages.
-                if not esuteru_comment:
+                # Only an ordinary transport failure may use the alternate
+                # client. Never bypass TLS verification or retry an auth error.
+                if (not esuteru_comment or getattr(first_err,'code',None) in (401,403,407) or
+                        re.search(r'certificate|verify failed|ssl|tls|認証|証明書',str(first_err),re.I)):
                     raise
-                cmd=['curl','-sS','-L','--compressed','--max-time','20','--fail-with-body','--insecure',
+                cmd=['curl','-sS','-L','--compressed','--max-time','20','--fail-with-body','--proto','=https',
                      '-A',server.UA,
                      '-H','Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                      '-H','Accept-Language: ja,en-US;q=0.7,en;q=0.4']
@@ -744,8 +747,9 @@ class Browser:
             return {'ok':False,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'error':last}
         return self._operation(info['id'],'instagram',work,float(server.CFG.get('selenium_instagram_hard_timeout_seconds',30) or 30))
 
-    def discover(self):
-        return self.run('/index.html?worker=1','return await fetchFullFastSet();','discovery')
+    def discover(self, listing_cursor=None):
+        cursor = 'null' if listing_cursor is None else str(int(listing_cursor))
+        return self.run('/index.html?worker=1',f'return await fetchFullFastSet({cursor});','discovery')
 
     def prepare(self,item):
         path='/prepare.html?worker=1&url='+urllib.parse.quote(item['link'],safe='')+'&site='+urllib.parse.quote(item.get('source',''),safe='')
@@ -935,15 +939,27 @@ def _snapshot_after_instagram(browser,job):
 
 def _prepare_claimed_job(browser, job):
     if job.get('_force_article_refresh'):
-        try: server.invalidate_cache(job['link'])
-        except Exception: pass
+        # Replace raw HTML only after a successful fetch. Leave the previous
+        # cache and all published files intact through an origin outage.
+        try:
+            _, _, state = server.get_cached_or_fetch(job['link'],force=True,timeout=25)
+            if str(state).upper().startswith('STALE'):
+                raise ValueError('記事品質: 再取得で古い原文だけが返りました')
+        except Exception as e:
+            raise PreparationStageError('原文の再取得',e) from e
     try:
         snapshot=_snapshot_after_instagram(browser,job)
     except Exception as e:
+        if str(e).splitlines()[:1]==['Error: 記事対象外:広告専用ページ'] and STORE.exclude_offer(job):
+            _selenium_log('STOCK_TIMING',stage='excluded_offer')
+            return False
         raise PreparationStageError('記事抽出・メディア準備',e) from e
     try:
         started=time.monotonic()
-        STORE.publish(job['link'],snapshot)
+        published=STORE.publish(job['link'],snapshot)
+        if published is None:
+            _selenium_log('STOCK_TIMING',stage='duplicate',elapsed=round(time.monotonic()-started,3))
+            return False
     except Exception as e:
         raise PreparationStageError('完成キャッシュ保存・検証',e) from e
     _selenium_log('STOCK_TIMING',stage='publish',elapsed=round(time.monotonic()-started,3))
@@ -978,6 +994,7 @@ def _prepare_claimed_job(browser, job):
         payload.update({k:int(cstats.get(k) or 0) for k in ('roots','primary','marker_items','expected','appended','final')})
         print('GOSSIP_COMMENT '+json.dumps(payload,ensure_ascii=False,separators=(',',':')),flush=True)
     queue_mobile_variants(snapshot.get('assets') or [])
+    return True
 
 
 def run():
@@ -1006,6 +1023,7 @@ def run():
     threading.Thread(target=httpd.serve_forever,daemon=True,name='prepare-local').start()
     origin='http://127.0.0.1:'+str(httpd.server_port)
     browser=None;next_discovery=0;next_audit=0;done=0
+    listing_cursor = 0
     try:
         while True:
             STORE.set_status('worker',{'state':'running','renderer_ready':True,'renderer_mode':'on-demand-single','heartbeat':int(time.time()*1000),'article_concurrency':1,'network_concurrency':max(1,min(2,int(server.CFG.get('upstream_workers',2) or 2))),'selenium_active':SELENIUM_ACTIVE_COUNT})
@@ -1016,7 +1034,8 @@ def run():
                     STORE.set_status('worker',{'state':'running','renderer_ready':True,'renderer_mode':'on-demand-single','heartbeat':int(time.time()*1000),'article_concurrency':1,'network_concurrency':max(1,min(2,int(server.CFG.get('upstream_workers',2) or 2))),'selenium_active':SELENIUM_ACTIVE_COUNT})
                     STORE.set_status('activity','新着候補を収集中（未完成記事は非公開）')
                     fetching=True
-                    discovery=browser.discover()
+                    discovery=browser.discover(listing_cursor)
+                    listing_cursor += 2
                     db_started=time.monotonic()
                     items=list((discovery or {}).get('items') or [])
                     core_ok=int((discovery or {}).get('coreOk') or 0);core_total=int((discovery or {}).get('coreTotal') or 0)
@@ -1026,6 +1045,11 @@ def run():
                         'checked_at':int(time.time()*1000),'authoritative':authoritative and bool(items),
                         'core_ok':core_ok,'core_total':core_total,'feed_ok':feed_ok,'feed_total':feed_total,
                         'core_stale':int(discovery.get('coreStale') or 0),
+                        'feed_excluded':int(discovery.get('feedExcluded') or 0),
+                        'listing_total':int(discovery.get('listingTotal') or 0),
+                        'listing_ok':int(discovery.get('listingOk') or 0),
+                        'listing_stale':int(discovery.get('listingStale') or 0),
+                        'listing_candidates':sum(bool(x.get('listing')) for x in items),
                         'feed_stale':int(discovery.get('feedStale') or 0),'candidates':len(items)})
                     if not items:raise RuntimeError('取得元から記事候補を取得できませんでした')
                     fetching=False
@@ -1036,6 +1060,8 @@ def run():
                 if time.time()>=next_audit:
                     started=time.monotonic()
                     STORE.audit()
+                    STORE.index_existing()
+                    STORE.queue_quality_review()
                     audited=time.monotonic()
                     maintain_completed()
                     _selenium_log('STOCK_TIMING',stage='audit',elapsed=round(audited-started,3),gc=round(time.monotonic()-audited,3))
@@ -1054,10 +1080,11 @@ def run():
                     if browser is None:browser=Browser(origin)
                     STORE.set_status('activity','準備中: '+str(job.get('title') or job['link']))
                     STORE.set_status('current_url',job['link'])
-                    _prepare_claimed_job(browser,job)
-                    _log_retry_success(job)
+                    published=_prepare_claimed_job(browser,job)
+                    if published:
+                        _log_retry_success(job)
+                        done+=1
                     maintain_completed()
-                    done+=1
                     if browser is not None and browser.should_recycle():
                         browser.close();browser=None
                 except Exception as e:

@@ -9,10 +9,10 @@ ROOT=Path(__file__).resolve().parents[1]
 class PageVersions(unittest.TestCase):
     def test_browser_versions_match_update_check(self):
         gate=(ROOT/'UPDATE_ONLY.sh').read_text()
-        pages={'index.html':('index.css','index.js'),
-               'reader.html':('reader.css','article_parts.js','ready_viewer.js'),
-               'legacy_reader.html':('article_parts.js','reader.js'),
-               'prepare.html':('article_parts.js','reader.js','prepare_snapshot.js')}
+        pages={'index.html':('index.css','article_layout.js','index.js'),
+               'reader.html':('reader.css','article_parts.js','article_layout.js','ready_viewer.js'),
+               'legacy_reader.html':('article_parts.js','article_layout.js','reader.js'),
+               'prepare.html':('article_parts.js','article_layout.js','reader.js','prepare_snapshot.js')}
         entries=re.findall(r'\$\{PORT\}/([a-z_]+\.html)"[^\n]*?grep -F?q \'([^\']+\?v=\d+)\'',gate)
         self.assertGreaterEqual(len(entries),10)
         for page,name in entries:

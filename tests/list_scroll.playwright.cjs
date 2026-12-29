@@ -27,7 +27,7 @@ const path=require('node:path');
         const u=new URL(r.request().url());
         if(u.origin!=='http://localhost')return r.abort();
         if(['/index.js','/index.html','/web_shim.js','/index.css','/reader.html','/reader.css',
-            '/article_parts.js','/ready_viewer.js'].includes(u.pathname))
+            '/article_parts.js','/article_layout.js','/ready_viewer.js'].includes(u.pathname))
           return r.fulfill({path:path.join(__dirname,'../web',path.basename(u.pathname))});
         const json={ok:true};
         if(u.pathname==='/api/ready-list')Object.assign(json,{items,preparation:{active_ready:500}});

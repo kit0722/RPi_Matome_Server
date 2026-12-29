@@ -185,8 +185,7 @@ body.split-dragging {
   cursor: col-resize !important;
   user-select: none !important;
 }
-/* Keep the same tab off the article and its links in the two-pane view. */
-html:not(.setting-hide-ikioi) .right-pane { padding-right:var(--ikioi-width); }
+/* The fixed edge tab overlays the article. A toggle must never reflow the reader. */
 html.setting-dark-mode .right-pane { background:#101214; }
 .right-pane {
   position: relative;
@@ -326,7 +325,7 @@ html.setting-dark-mode .right-pane { background:#101214; }
 
 
 /* ===== 5ch 勢いランキング drawer ===== */
-:root { --ikioi-width:42px; }
+:root { --ikioi-width:42px; --ikioi-height:148px; }
 .ikioi-tab {
   position: fixed;
   right: 0;
@@ -334,7 +333,7 @@ html.setting-dark-mode .right-pane { background:#101214; }
   transform: translateY(-50%);
   z-index: 70;
   width: var(--ikioi-width);
-  min-height: 148px;
+  min-height: var(--ikioi-height);
   padding: 12px 6px;
   border: 1px solid #ff9d9d;
   border-right: 0;
@@ -517,11 +516,7 @@ body.ikioi-open .ikioi-drawer {
   text-align: right;
 }
 @media (max-width: 860px) {
-  :root { --ikioi-width:38px; }
-  .ikioi-tab { min-height: 116px; }
-  html:not(.tablet-ui):not(.mobile-ui):not(.setting-hide-ikioi) #list .item {
-    padding-right:var(--ikioi-width) !important;
-  }
+  :root { --ikioi-width:38px; --ikioi-height:116px; }
   .ikioi-drawer { max-width: 88vw; }
   body.ikioi-open .ikioi-tab { right: min(390px, 88vw); }
 }
@@ -696,11 +691,6 @@ html.mobile-ui .item {
   border-radius:0 !important;
   background:transparent !important;
   box-shadow:none !important;
-}
-/* Fixed edge tab: keep both lines and their tap targets clear when
-   scrolling. Use the full title width when the reader hides the tab. */
-html.mobile-ui:not(.setting-hide-ikioi) #list .item {
-  padding-right:var(--ikioi-width) !important;
 }
 html.mobile-ui .item > div { display:flex !important; flex-direction:column !important; min-width:0 !important; width:100% !important; }
 html.mobile-ui .thumbbox { display:none !important; }
@@ -1281,7 +1271,53 @@ html.mobile-ui.setting-dark-mode .article-view-option small, html.mobile-ui.sett
     pointer-events:none!important;
   }
 }
-\n\n/* v0.1.209: mobile theme follows per-device setting instead of forced dark. */\nhtml.mobile-ui:not(.setting-dark-mode),\nhtml.mobile-ui:not(.setting-dark-mode) body { color-scheme:light; background:#fff!important; color:#222!important; }\nhtml.mobile-ui:not(.setting-dark-mode) header { background:#fff!important; border-bottom-color:#ddd!important; color:#222!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .topbar h1 { color:#111!important; }\nhtml.mobile-ui:not(.setting-dark-mode) button,\nhtml.mobile-ui:not(.setting-dark-mode) select,\nhtml.mobile-ui:not(.setting-dark-mode) input,\nhtml.mobile-ui:not(.setting-dark-mode) #articleSearch { background:#fff!important; color:#222!important; border-color:#bbb!important; }\nhtml.mobile-ui:not(.setting-dark-mode) #articleSearch::placeholder { color:#888!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .left-pane,\nhtml.mobile-ui:not(.setting-dark-mode) .list-pane,\nhtml.mobile-ui:not(.setting-dark-mode) .reader-pane { background:#fff!important; color:#222!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .item { background:transparent!important; border-bottom-color:#ddd!important; color:#222!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .item.selected { background:#f4f6f8!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .article-title { color:#111!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .article-title.read { color:#9a2f2f!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .meta { color:#777!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .meta .source { color:#9b4d4d!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .pager-bottom,\nhtml.mobile-ui:not(.setting-dark-mode) .pager-top,\nhtml.mobile-ui:not(.setting-dark-mode) #pageInfo,\nhtml.mobile-ui:not(.setting-dark-mode) #pageInfoBottom { color:#666!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .pager-bottom button { background:#fff!important; color:#222!important; border-color:#bbb!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .mobile-bottom-nav { background:#fff!important; border-color:#ddd!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .mobile-bottom-nav button { background:#fff!important; color:#555!important; border-color:transparent!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .mobile-bottom-nav button.active { color:#111!important; background:#f1f3f5!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .site-picker-panel.mobile-nav-open,\nhtml.mobile-ui:not(.setting-dark-mode) .display-settings-card { background:#fff!important; color:#222!important; border-color:#ddd!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .site-picker-panel.mobile-nav-open .site-picker-head,\nhtml.mobile-ui:not(.setting-dark-mode) .display-settings-row small { color:#666!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .site-picker-panel.mobile-nav-open .site-picker-head b,\nhtml.mobile-ui:not(.setting-dark-mode) .site-picker-name { color:#222!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .display-settings-panel { background:rgba(0,0,0,.25)!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .display-settings-head button,\nhtml.mobile-ui:not(.setting-dark-mode) .display-settings-stepper button,\nhtml.mobile-ui:not(.setting-dark-mode) .display-settings-stepper input { background:#fff!important; color:#222!important; border-color:#bbb!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .display-settings-row { border-top-color:#ddd!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .ikioi-tab { background:#fff!important; color:#c33!important; border-color:#d99!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .ikioi-drawer { background:#fff!important; color:#222!important; border-color:#ddd!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .ikioi-thread-title { color:#222!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .ikioi-item { border-bottom-color:#ddd!important; }\nhtml.mobile-ui:not(.setting-dark-mode) .ikioi-item:hover { background:#f6f7f8!important; }\nhtml.mobile-ui #settingsDarkMode:disabled + span { opacity:1; cursor:pointer; }\n
+
+
+/* v0.1.209: mobile theme follows per-device setting instead of forced dark. */
+html.mobile-ui:not(.setting-dark-mode),
+html.mobile-ui:not(.setting-dark-mode) body { color-scheme:light; background:#fff!important; color:#222!important; }
+html.mobile-ui:not(.setting-dark-mode) header { background:#fff!important; border-bottom-color:#ddd!important; color:#222!important; }
+html.mobile-ui:not(.setting-dark-mode) .topbar h1 { color:#111!important; }
+html.mobile-ui:not(.setting-dark-mode) button,
+html.mobile-ui:not(.setting-dark-mode) select,
+html.mobile-ui:not(.setting-dark-mode) input,
+html.mobile-ui:not(.setting-dark-mode) #articleSearch { background:#fff!important; color:#222!important; border-color:#bbb!important; }
+html.mobile-ui:not(.setting-dark-mode) #articleSearch::placeholder { color:#888!important; }
+html.mobile-ui:not(.setting-dark-mode) .left-pane,
+html.mobile-ui:not(.setting-dark-mode) .list-pane,
+html.mobile-ui:not(.setting-dark-mode) .reader-pane { background:#fff!important; color:#222!important; }
+html.mobile-ui:not(.setting-dark-mode) .item { background:transparent!important; border-bottom-color:#ddd!important; color:#222!important; }
+html.mobile-ui:not(.setting-dark-mode) .item.selected { background:#f4f6f8!important; }
+html.mobile-ui:not(.setting-dark-mode) .article-title { color:#111!important; }
+html.mobile-ui:not(.setting-dark-mode) .article-title.read { color:#9a2f2f!important; }
+html.mobile-ui:not(.setting-dark-mode) .meta { color:#777!important; }
+html.mobile-ui:not(.setting-dark-mode) .meta .source { color:#9b4d4d!important; }
+html.mobile-ui:not(.setting-dark-mode) .pager-bottom,
+html.mobile-ui:not(.setting-dark-mode) .pager-top,
+html.mobile-ui:not(.setting-dark-mode) #pageInfo,
+html.mobile-ui:not(.setting-dark-mode) #pageInfoBottom { color:#666!important; }
+html.mobile-ui:not(.setting-dark-mode) .pager-bottom button { background:#fff!important; color:#222!important; border-color:#bbb!important; }
+html.mobile-ui:not(.setting-dark-mode) .mobile-bottom-nav { background:#fff!important; border-color:#ddd!important; }
+html.mobile-ui:not(.setting-dark-mode) .mobile-bottom-nav button { background:#fff!important; color:#555!important; border-color:transparent!important; }
+html.mobile-ui:not(.setting-dark-mode) .mobile-bottom-nav button.active { color:#111!important; background:#f1f3f5!important; }
+html.mobile-ui:not(.setting-dark-mode) .site-picker-panel.mobile-nav-open,
+html.mobile-ui:not(.setting-dark-mode) .display-settings-card { background:#fff!important; color:#222!important; border-color:#ddd!important; }
+html.mobile-ui:not(.setting-dark-mode) .site-picker-panel.mobile-nav-open .site-picker-head,
+html.mobile-ui:not(.setting-dark-mode) .display-settings-row small { color:#666!important; }
+html.mobile-ui:not(.setting-dark-mode) .site-picker-panel.mobile-nav-open .site-picker-head b,
+html.mobile-ui:not(.setting-dark-mode) .site-picker-name { color:#222!important; }
+html.mobile-ui:not(.setting-dark-mode) .display-settings-panel { background:rgba(0,0,0,.25)!important; }
+html.mobile-ui:not(.setting-dark-mode) .display-settings-head button,
+html.mobile-ui:not(.setting-dark-mode) .display-settings-stepper button,
+html.mobile-ui:not(.setting-dark-mode) .display-settings-stepper input { background:#fff!important; color:#222!important; border-color:#bbb!important; }
+html.mobile-ui:not(.setting-dark-mode) .display-settings-row { border-top-color:#ddd!important; }
+html.mobile-ui:not(.setting-dark-mode) .ikioi-tab { background:#fff!important; color:#c33!important; border-color:#d99!important; }
+html.mobile-ui:not(.setting-dark-mode) .ikioi-drawer { background:#fff!important; color:#222!important; border-color:#ddd!important; }
+html.mobile-ui:not(.setting-dark-mode) .ikioi-thread-title { color:#222!important; }
+html.mobile-ui:not(.setting-dark-mode) .ikioi-item { border-bottom-color:#ddd!important; }
+html.mobile-ui:not(.setting-dark-mode) .ikioi-item:hover { background:#f6f7f8!important; }
+html.mobile-ui #settingsDarkMode:disabled + span { opacity:1; cursor:pointer; }
+
 /* v0.1.209: explicit mobile light theme overrides historical forced-dark mobile rules. */
 html.mobile-ui.setting-light-mode,
 html.mobile-ui.setting-light-mode body { color-scheme:light !important; background:#fff !important; color:#222 !important; }
@@ -1474,4 +1510,15 @@ html.tablet-ui .display-settings-panel{
 html.tablet-ui .display-settings-card{
   margin:56px auto 18px;
   transform-origin:top center;
+}
+
+/* Leave room to scroll the last headline above the fixed tab and navigation.
+   Keep the same inline measure as the hidden-tab state, including landscape. */
+html.mobile-ui:not(.setting-hide-ikioi) .left-pane {
+  padding-bottom:calc(78px + var(--ikioi-height) + env(safe-area-inset-bottom,0px)) !important;
+}
+@media (max-width:860px) {
+  html:not(.tablet-ui):not(.mobile-ui):not(.setting-hide-ikioi) .left-pane {
+    padding-bottom:calc(28vh + 70px) !important;
+  }
 }

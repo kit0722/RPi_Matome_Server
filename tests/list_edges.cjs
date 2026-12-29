@@ -33,7 +33,7 @@ module.exports=async(page,phone,screenshot=async()=>{},desktop=false)=>{
       });
       assert.equal(details.error,'');
       assert.ok(details.vis);
-      const frame=await page.evaluate(()=>{
+      const frame=await page.evaluate(async()=>{
         const content=readerFrame.contentDocument.getElementById('content');
         // Same calculation as the reader integrity test, with inherited backgrounds.
         const contrast=el=>{
@@ -72,7 +72,20 @@ module.exports=async(page,phone,screenshot=async()=>{},desktop=false)=>{
         toggle.click();
         const off=readerFrame.getBoundingClientRect().width;
         toggle.click();
+        const doc=readerFrame.contentDocument,view=doc.defaultView;
+        const body=content.getBoundingClientRect(),inset=view.innerWidth-body.right;
+        const edgeGap=innerWidth-box.right;
+        const tabHit=document.getElementById('ikioiTab').contains(
+          document.elementFromPoint(tab.left+tab.width/2,tab.top+tab.height/2));
+        view.scrollTo(0,doc.documentElement.scrollHeight);
+        await new Promise(r=>setTimeout(r,120));
+        const last=Array.from(range.getClientRects()).at(-1);
+        const finalY=last.bottom+box.top,firstY=last.top+box.top;
+        const readable=view.scrollY>180 && firstY>=box.top && finalY<=box.bottom+1 &&
+          (firstY>tab.bottom || finalY<tab.top || last.right+box.left<=tab.left);
+        view.scrollTo(0,0);
         return {adjacent,overlap,linkContrast,sizeContrast,selectedContrast,off,tab:tab.width,
+          readable,edgeGap,inset,leftInset:body.left,tabHit,overflow:doc.documentElement.scrollWidth-view.innerWidth,
           restored:Math.round(readerFrame.getBoundingClientRect().width),width:innerWidth,left:Math.round(left.width),right:Math.round(box.width),
           height:Math.round(box.height),beside:box.left>=left.right && box.right<=innerWidth+1,
           top:top?.id||top?.tagName,visible:top===readerFrame && readerEmpty.hidden};
@@ -82,11 +95,13 @@ module.exports=async(page,phone,screenshot=async()=>{},desktop=false)=>{
       assert.ok(link && frame.visible && frame.beside && frame.left>255 &&
                 frame.right>=310 && frame.height>=300);
       assert.ok(frame.linkContrast>=4.5 && frame.sizeContrast>=4.5 && frame.selectedContrast>=4.5);
-      assert.ok(frame.adjacent>0 && frame.overlap===0 && frame.restored===frame.right &&
-                Math.round(frame.off)-frame.right===frame.tab);
+      assert.ok(frame.adjacent>0 && frame.overlap>0 && frame.restored===frame.right &&
+                Math.round(frame.off)===frame.right && Math.abs(frame.edgeGap)<=1);
+      assert.ok(frame.tabHit && frame.readable && frame.overflow<=1 &&
+                Math.abs(frame.inset-frame.leftInset)<=1 && frame.inset<=18);
     }
     for(const size of [16,24,32]){
-      const sample=await page.evaluate(async({size,phone})=>{
+      const sample=await page.evaluate(async({size,phone,desktop})=>{
         const pause=ms=>new Promise(r=>setTimeout(r,ms));
         applyUserFontSize(size,false);
         const title=()=>document.querySelector('#list .article-title');
@@ -104,7 +119,7 @@ module.exports=async(page,phone,screenshot=async()=>{},desktop=false)=>{
           const rows=document.querySelectorAll('#list .article-title');
           if(rows.length!==100)throw Error('incomplete list');
           // Keep the actual title element, type size, CSS and hit testing.
-          rows.forEach(el=>{el.textContent='記事'+el.closest('.item').dataset.link.split('/').pop()+'　地元の図書館で展示中の日本の鉄道模型について話そう。休日の散歩や公園で写真を撮った話'});
+          rows.forEach(el=>{el.textContent='記事'+el.closest('.item').dataset.link.split('/').pop()+'　地元の図書館で展示中の日本の鉄道模型について話そう。休日の散歩や公園で写真を撮った話'+(desktop?'　桜の咲く頃には商店街を巡るイベントも予定されているそうです。':'')});
           if(phone)window.scrollTo(0,step);
           else leftPaneEl.scrollTop=step;
           await pause(120);
@@ -129,9 +144,19 @@ module.exports=async(page,phone,screenshot=async()=>{},desktop=false)=>{
           }
           readings.push({active,lines,overlap,hits,offset:Math.round(Math.max(scrollY,leftPaneEl.scrollTop))});
         }
-        return {width:innerWidth,size,font:parseFloat(getComputedStyle(title()).fontSize),
+        if(phone)window.scrollTo(0,document.documentElement.scrollHeight);
+        else leftPaneEl.scrollTop=leftPaneEl.scrollHeight;
+        await pause(120);
+        const last=Array.from(document.querySelectorAll('#list .article-title')).at(-1).getBoundingClientRect();
+        const finalTab=tab.getBoundingClientRect();
+        const endReadable=last.top>=0 && last.bottom<=innerHeight+1 &&
+           (last.bottom<finalTab.top || last.top>finalTab.bottom || last.right<=finalTab.left);
+        const noOverflow=document.documentElement.scrollWidth<=innerWidth+1;
+        if(phone)window.scrollTo(0,0);
+        else leftPaneEl.scrollTop=0;
+        return {width:innerWidth,endReadable,noOverflow,size,font:parseFloat(getComputedStyle(title()).fontSize),
           tab:button.width,shown,hidden,off,restored,readings};
-      },{size,phone});
+      },{size,phone,desktop});
       if(size===16&&width===sizes[0])await screenshot('edge-'+width);
       records.push(sample);
     }
@@ -158,10 +183,16 @@ module.exports=async(page,phone,screenshot=async()=>{},desktop=false)=>{
     assert.ok(r.off && r.tab>=36 && r.shown>0 && r.restored===r.shown);
     if(phone){
       assert.equal(r.font,r.size);
-      assert.ok(r.hidden-r.shown>=r.tab-6);
-    }else assert.equal(r.hidden,r.shown);
+      assert.ok(r.shown>=r.width-(desktop?32:22));
+      assert.ok(r.readings.some(q=>q.overlap>0 && q.hits>0));
+    }
+    assert.equal(r.hidden,r.shown);
+    assert.ok(r.endReadable && r.noOverflow);
     assert.equal(r.readings.length,3);
     assert.ok(r.readings.some(q=>q.lines>0) && r.readings[2].offset>180);
-    for(const q of r.readings)assert.ok(q.active && !q.overlap && !q.hits);
+    for(const q of r.readings){
+      assert.ok(q.active && q.hits===q.overlap);
+      if(!phone)assert.equal(q.overlap,0);
+    }
   }
 };

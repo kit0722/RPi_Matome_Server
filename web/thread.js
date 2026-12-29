@@ -18,6 +18,7 @@ applyReaderFont(localStorage.getItem(readerFontKey()) || 16, false);
 
 const threadParams = new URLSearchParams(location.search);
 const threadEmbedded = threadParams.get('embedded') === '1';
+document.body.classList.toggle('embedded', threadEmbedded);
 const threadBackBtn = document.getElementById('backBtn');
 const readerFontSizeInput = document.getElementById('readerFontSizeInput');
 readerFontSizeInput?.addEventListener('input', () => applyReaderFont(readerFontSizeInput.value, true));

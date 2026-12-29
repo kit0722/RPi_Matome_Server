@@ -33,6 +33,9 @@ class HTTPStabilityTests(unittest.TestCase):
         cls.temp.cleanup()
 
     def setUp(self):
+        # Complete the previous case's async lease/GC run before resetting its
+        # DB, just as tearDownClass does before disposing this loopback store.
+        self.module.MAINTENANCE.submit(lambda: None).result(timeout=10)
         self.store=self.module.READY
         with self.store.connect() as c:
             c.execute('DELETE FROM articles')

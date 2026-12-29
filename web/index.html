@@ -16,11 +16,12 @@
       if(ipad) document.documentElement.classList.add('tablet-ui');
       else if(phone) document.documentElement.classList.add('mobile-ui');
       var dark=ipad||phone;
+      if(!ipad)try{var stored=localStorage.getItem('matome_theme_dark_v1');if(stored!==null)dark=stored!=='0';}catch(e){}
       document.documentElement.classList.add(dark?'setting-dark-mode':'setting-light-mode');
     })();
   </script>
   <title>2chまとめ 2ペイン + 5ch自動まとめ</title>
-  <link rel="stylesheet" href="index.css?v=0309">
+  <link rel="stylesheet" href="index.css?v=0317">
 </head>
 <body>
   <header>
@@ -270,6 +271,7 @@
     })();
   </script>
   <script src="web_shim.js?v=0264"></script>
-  <script src="index.js?v=0319"></script>
+  <script src="article_layout.js?v=0317"></script>
+  <script src="index.js?v=0320"></script>
 </body>
 </html>

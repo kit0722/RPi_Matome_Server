@@ -15,9 +15,10 @@
       if(ipad) document.documentElement.classList.add('tablet-ui');
       else if(phone) document.documentElement.classList.add('mobile-ui');
       var dark=ipad||phone;
+      if(!ipad)try{var stored=localStorage.getItem('matome_theme_dark_v1');if(stored!==null)dark=stored!=='0';}catch(e){}
       try{
         if(window.parent!==window && window.parent.document){
-          dark=window.parent.document.documentElement.classList.contains('setting-dark-mode');
+          dark=ipad||window.parent.document.documentElement.classList.contains('setting-dark-mode');
         }
       }catch(e){}
       document.documentElement.classList.add(dark?'setting-dark-mode':'setting-light-mode');
@@ -25,7 +26,7 @@
   </script>
 
   <title>まとめ記事</title>
-  <link rel="stylesheet" href="reader.css?v=0307">
+  <link rel="stylesheet" href="reader.css?v=0317">
 </head>
 <body>
   <header id="readerHeader">
@@ -53,7 +54,8 @@
   </div>
 
   <script src="article_parts.js?v=0306"></script>
+  <script src="article_layout.js?v=0317"></script>
   <script src="web_shim.js?v=0261"></script>
-  <script src="ready_viewer.js?v=0314"></script>
+  <script src="ready_viewer.js?v=0317"></script>
 </body>
 </html>

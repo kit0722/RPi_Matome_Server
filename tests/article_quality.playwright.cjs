@@ -1,0 +1,1027 @@
+'use strict';
+// Run only with the common runner's offline Playwright. All sources, video
+// links, quotes, images and reader comments here are synthetic fixtures.
+const {chromium,devices}=require('playwright');
+const assert=require('node:assert/strict');
+const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+const web=path.resolve(__dirname,'../web');
+const server='http://matome.local';
+const source='https://gahalog.2chblog.jp/archives/100.html';
+const title='春の図書館を歩いたときに見つけた風景の話';
+const hash=s=>crypto.createHash('sha256').update(s).digest('hex');
+const image=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lpozAAAAASUVORK5CYII=','base64');
+function reply(n,body){
+  return '<div class="t_h"><b>'+n+'</b>：読者　2026/12/27(日) 13:00:0'+n+'.12</div><div class="t_b">'+body+'</div>';
+}
+function comment(n){
+  return '<li id="comment-'+n+'" class="comment-set"><span class="comment-author">読者'+n+'</span><div class="comment-body">'+
+      (n===2?'※1 ':'')+'同じ感想です<br>続きも楽しみです'+
+      '<script>window.unsafeExample=1</script><button>投票ノイズ</button></div></li>';
+}
+const pageOf=(body,comments,pager='')=>'<html lang="ja"><head><title>'+title+'</title></head><body><h1>'+title+'</h1>'+
+  '<div class="article-body"><div class="article-body-inner">'+body+'</div></div>'+
+  '<div class="pagination">'+pager+'</div><ol class="comment-list">'+comments+'</ol></body></html>';
+const middle='<div class="sponsoredsink"><div>広告用の見出し</div><img src="https://fixture.test/ad.jpg"></div>';
+const raw1=pageOf(reply(1,'この町で見つけた古い写真を見てきました。')+middle+
+  reply(2,'&gt;&gt;1 駅の近くには大きな時計が残っています。<br><strong>強調を保つ</strong>')+
+  '<div class="related-articles">ランキング用の別記事タイトル</div>',comment(1)+comment(2),'<a rel="next" href="?page=2">次のページ</a>');
+const raw2=pageOf(reply(3,'二ページ目の最初の文章です。')+
+  reply(4,'二ページ目の最後の文章も読めました。'),comment(1)+comment(3),'<a rel="next" href="/archives/1001.html">次の記事</a>');
+async function stub(page,extracted,log){
+  page.on('pageerror',e=>log.errors.push(e.name));
+  await page.route('**/*',async r=>{
+    const u=new URL(r.request().url()),key=u.pathname;
+    if(u.origin!==server){log.external++;return r.abort()}
+    if(/^\/[\w.-]+\.(?:html|css|js)$/.test(key)){
+      const f=path.join(web,path.basename(key));
+      if(fs.existsSync(f))return r.fulfill({path:f});
+    }
+    if(key==='/api/ready-article')return r.fulfill({json:{ok:true,article:{...extracted,url:source,revision:'qa'}}});
+    if(key==='/api/prepare-asset'){
+      const raw=r.request().postDataJSON().url;
+      if(!raw.startsWith('data:'))log.attempts.push(raw);
+      if(raw.includes('unavailable'))return r.fulfill({status:503,json:{error:'source unavailable'}});
+      return r.fulfill({json:{path:'/prepared/assets/'+hash(raw)+'.png'}});
+    }
+    if(key.startsWith('/prepared/assets/'))return r.fulfill({body:image,contentType:'image/png'});
+    return r.fulfill({json:{ok:true,verified:[],bodyOnly:[],urls:[]},status:200});
+  });
+}
+async function main(){
+ const browser=await chromium.launch({headless:true,args:['--mute-audio']});
+ const log={errors:[],external:0,attempts:[]};
+ try{
+  const p=await browser.newPage({serviceWorkers:'block'});
+  await stub(p,{},log);
+  const start=()=>p.goto(server+'/prepare.html?worker=1&url='+encodeURIComponent(source));
+  await start();
+  const postCases=await p.evaluate(()=>{
+    function render(host,middle){
+      const root=new DOMParser().parseFromString('<article>'+middle+
+        '<div class="t_h">109: 後 16:44</div><div class="t_b">結びの記事本文を途中で切り捨てないために十分な長さの段落を後ろに置きます。'.repeat(1)+
+        '追加の最終部分です。'.repeat(20)+'</div></article>','text/html');
+      const link='https://'+host+'/archives/1278.html';
+      removeTemplateFurniture(root,link);
+      const posts=threadParts(root,link);
+      const cleaned=sanitize(root.querySelector('article'),link);
+      removeGenericArticleNoise(cleaned,link);
+      removeMidArticleExternalCards(cleaned,link);
+      unlinkShopTargets(cleaned,link);
+      compactWhitespace(cleaned);
+      const post=cleaned.querySelector('[data-reader-post="1"]');
+      return [posts.length,post?.textContent.includes('原文')||false,
+        post?.querySelectorAll('img').length||0,post?.querySelectorAll('[data-imgur-preserve]').length||0,
+        cleaned.querySelectorAll('a[href*="amazon" i],a[href*="afl.rakuten" i],a[href*="2ch-c.net"],a[href*="cl-3.net"]').length];
+    }
+    const photo=n=>'<a href="https://livedoor.blogimg.jp/source/'+n+'.png"><img class="image pict" src="https://livedoor.blogimg.jp/thumb/'+n+'.png"></a>';
+    const heading='<div class="t_h">11: 投稿者 2026/12/28 16:12 ID:sid</div>';
+    const block=(body,tag='div')=>heading+'<'+tag+' class="t_b">'+body+'</'+tag+'>';
+    const embed=n=>'<blockquote class="imgur-embed-pub" data-id="'+n+'"></blockquote>';
+    return [
+      render('burusoku-vip.com',block('<div>原文'+Array.from({length:12},(_,i)=>photo(i)).join('<br>')+'</div>')),
+      render('itsoku.org',heading+'<p>原文<br><a href="https://news.test/archives/17358.html">報道へのリンク記事見出し</a></p>'),
+      render('itsoku.org',heading+'<p>原文<br><a href="https://link.amazon/example">https://amazon.co.jp/dp/example</a></p>'),
+      render('ideal2ch.livedoor.biz',block('原文<a href="https://hb.afl.rakuten.co.jp/test/">https://hb.afl.rakuten.co.jp/test/</a>')),
+      render('www.negisoku.com',block('')+photo(1)+'<br>'+photo(2)+'<br>'),
+      render('inutomo11.com',block('')+'<div class="imgur-container">'+embed('Img1111')+'</div>'),
+      render('chomangasokuho.blog.jp',block(embed('Img1111')+embed('Img2222'))),
+      render('anihatsu.com',block('<div class="pickup-link">'+'<li><a href="https://2ch-c.net/1">外部からのお知らせ</a></li>'.repeat(8)+'</div>')),
+      render('www.news30over.com','<noscript>'+block('<a href="https://cl-3.net/1">外部からのお知らせ</a><br>'.repeat(8))+'</noscript>'),
+      render('www.news30over.com',block('原文内のリンクです<a href="https://news.test/article/38">情報源</a>')),
+    ];
+  });
+  assert.deepEqual(postCases,[[2,true,12,0,0],[2,true,0,0,0],[2,true,0,0,0],[2,true,0,0,0],
+    [2,false,2,0,0],[2,false,0,1,0],[2,false,0,2,0],[1,false,0,0,0],[1,false,0,0,0],[2,true,0,0,0]]);
+  console.log('PASS preserved numbered posts, sibling images and galleries, excluded ad lookalikes');
+  const folded=await p.evaluate(async()=>{
+    const url=host=>'https://'+host+'/archives/253.html';
+    const doc=t=>new DOMParser().parseFromString('<article>'+t+'</article>','text/html');
+    const header='<div class="t_h">1: 投稿 2026/12/26 20:10 ID:demo</div>';
+    const source='https://video.twimg.com/a.mp4';
+    const clip=doc(header+'<div class="t_b"></div><a href="'+source+'">'+source+'</a>'+
+      '<a href="https://livedoor.blogimg.jp/1.jpg"><img src="https://livedoor.blogimg.jp/1.jpg" class="pict"></a>'+
+      '<div>動画の説明文です。</div>'+header+'<div class="t_b">本文に残す</div>');
+    const u=url('www.negisoku.com');
+    removeTemplateFurniture(clip,u);
+    const rows=threadParts(clip,u);
+    const embed='<blockquote class="twitter-tweet"><p>引用された本文</p></blockquote>';
+    const h=doc(header+embed);removeTemplateFurniture(h,url('itsoku.org'));
+    const a=threadParts(h,url('itsoku.org'));
+    const old=doc('<div class="div-custom"><span class="num">1:</span><span class="name">投稿主</span>'+
+      '<span class="time">2026/12/26 16:40</span><p><br></p>'+embed+'<p><br></p></div>');
+    removeTemplateFurniture(old,url('ayacnews2nd.com'));
+    const b=threadParts(old,url('ayacnews2nd.com'));
+    const link='https://richlink.blogsys.jp/embed/a1111111-2222-3333-4444-555555555555';
+    const q=doc('<div class="article-main1"><dl><dt>1: 投稿</dt><dd><span><iframe src="'+link+'"></iframe></span></dd></dl></div>');
+    const card='<div class="ogp-body"><a class="ogp-link" href="https://x.com/i/trending/456">'+
+      '<div class="ogp-image" style="background-image:url(https://pbs.twimg.com/media/test?format=jpg&amp;name=medium)"></div>'+
+      '<div class="ogp-box"><div class="ogp-title">出典の題名</div><div class="ogp-sub">引用元の要約</div></div></a></div>';
+    await recoverNewsQuotes(q,url('goldennews.blog.jp'),async x=>({text:card,finalUrl:x}));
+    const first=header+'<div class="t_b"><img src="/first.jpg"></div>';
+    const more=Array.from({length:18},(_,i)=>header.replace('1:',(i+3)+':')+'<div class="t_b">見失わない発言</div>').join('');
+    const whole=doc('<main><div class="article-body-inner">'+first+'<div class="article-body-more">'+more+'</div></div></main>');
+    const page=url('blog.livedoor.jp/love120331');
+    threadParts(whole,page);
+    return [rows.length,rows[0].body.querySelector('a')?.href===source,!!rows[0].body.querySelector('img'),
+      !rows[0].body.textContent.includes('説明文'),rows[1].text,
+      !!a[0].body.querySelector('blockquote'),!!b[0].body.querySelector('blockquote'),
+      q.querySelector('dd').textContent.includes('引用元の要約'),!!q.querySelector('dd img'),
+      pickRabbitArticleRoot(whole,'',false)?.querySelectorAll('[data-reader-post]').length];
+  });
+  assert.deepEqual(folded,[2,true,true,true,'本文に残す',true,true,true,true,19]);
+  console.log('PASS first reply outside fold, cited post, attached video and source-only message');
+  const variants=await p.evaluate(()=>{
+    const parse=s=>new DOMParser().parseFromString(s,'text/html');
+    const doc=(host,body)=>{
+      const d=parse('<article>'+body+'</article>');
+      const u='https://'+host+'/archives/90000001.html';
+      removeTemplateFurniture(d,u);
+      const r=threadParts(d,u);
+      return [d,r];
+    };
+    const time='12/23(月) 09:31:04 ID:speaker';
+    const h='<div class="t_h">1: <span>名前</span> '+time+'</div>';
+    const pair=i=>'<div class="t_h"><div>'+i+'：<span><b>名前</b></span> <span>'+time+'</span></div><div><span>本文'+i+'</span></div></div>';
+    const [,vip]=doc('news4vip.livedoor.biz','<div class="ently_text">'+pair(1)+'</div>'+
+      '<div class="article-body-more"><article class="matome-comments-section">'+pair(8)+pair(4)+'</article></div>');
+    const life=[1,2,3,4,5].map(n=>'<span class="t_name">'+n+': 名前</span><p class="r'+n+'">本文'+n+'</p><br><span class="idtm">'+time+n+'</span>').join('');
+    const [lc,rows]=doc('lifehack2ch.livedoor.biz','<div class="blogbody"><div class="mainmore">'+life+'</div></div>');
+    const [,gossip]=doc('gossip1.net','<div class="ent_res">'+h+'<div class="ent_body"><p>発言</p></div></div>');
+    const [bad,nested]=doc('inazumanews2.com',h+'<div class="t_b">本当の先頭<span>の末尾'+h.replace('1:','5:')+'<div class="t_b">二番目</div></span></div>');
+    const quote=doc('inazumanews2.com',h+'<div class="t_b"><blockquote>'+h+'<div class="t_b">引用の本文</div></blockquote></div>')[1];
+    const [af]=doc('alfalfalfa.com','<div class="article_body"><div class="res_block"><div class="res_info"><span>1</span></div>'+
+      '<div class="res_body"><img src="https://example.test/p.jpg">最初</div></div></div><ul><li>関連</li></ul>'+
+      '<div class="article_bodymore"><div class="res_block"><div class="res_info"><span>2</span></div><div class="res_body">次の発言</div></div></div>');
+    const opener=rawFirstReplyBundle(af,af.body);
+    const site=doc('www.gadget2ch.com','<div class="blogcard"><img src="/lead.jpg"><div class="blogcard-site">'+
+      '<div class="blogcard-favicon"><img class="blogcard-favicon-image" src="https://www.google.com/s2/favicons"><noscript><img src="/icon"></noscript></div>出典</div></div>'+
+      h+'<div class="t_b"><img src="/story.jpg">通常画像</div>')[0];
+    const direct='https://video.twimg.com/amplify_video/98765/vid/900x500/movie.mp4?tag=21';
+    const video=u=>videoSourceUrls(parse('<video src="'+u+'"></video>').querySelector('video'))[0];
+    return [vip.map(o=>[o.num,o.text]),vip.every(o=>o.label.includes('ID:speaker')),
+      rows.map(o=>o.label.endsWith('speaker'+o.num)),lc.querySelectorAll('.mainmore > .idtm').length,
+      gossip.map(o=>o.text),nested.map(o=>o.text),quote.length,bad.querySelectorAll('[data-reader-post] [data-reader-post]').length,
+      opener?.querySelectorAll('[data-reader-head]').length,opener?.textContent.trim()==='1最初',
+      site.querySelectorAll('img').length,site.body.textContent.includes('出典'),
+      video('https://jump.5ch.io/?'+direct)===direct,video('https://jump5.ch/?'+direct)===direct,
+      video('https://jump.5ch.io/?'+direct.replace('twimg.com','twimg.com.fake'))===direct.replace('twimg.com','twimg.com.fake')];
+  });
+  assert.deepEqual(variants,[[['1','本文1'],['8','本文8'],['4','本文4']],true,
+     [true,true,true,true,true],0,['発言'],['本当の先頭の末尾','二番目'],1,0,1,true,2,true,true,true,false]);
+  console.log('PASS legacy reply variants, trailing dates, nested spans, first reply range, favicons and MP4 destination');
+  const malformed=await p.evaluate(()=>{
+    const parse=s=>new DOMParser().parseFromString('<article>'+s+'</article>','text/html');
+    const base='https://inazumanews2.com/archives/1234.html';
+    const h=n=>'<div class="t_h">'+n+'：名前 11/01 12:03 ID:tr</div>';
+    const doc=parse(h(14)+'<div class="t_b t_i"> <span>\n\n'+h(6)+'<div class="t_b">元の発言</div>'+
+      h(15)+'<div class="t_b">末尾</div></span></div>');
+    removeTemplateFurniture(doc,base);
+    const rows=threadParts(doc,base);
+    compactWhitespace(doc.body);
+    const proof=(()=>{try{return inspectThreadParts(doc.body,rows,false)}catch{return null}})();
+    const ad='<div class="yahoo-ad1b"><a href="https://amazon.jp/item"><img src="https://images-na.ssl-images-amazon.com/img.jpg"></a></div>';
+    const page=parse('<div class="blogbody">'+ad+'<div class="mainmore">'+h(1)+'<div class="t_b">'+
+      '<a href="https://amazon.jp/news">本についての投稿</a><img src="/article.jpg"></div></div></div>');
+    removeTemplateFurniture(page,'https://lifehack2ch.livedoor.biz/archives/1.html');
+    return [rows.map(r=>r.num),rows.map(r=>r.sourceEmpty),proof?.sourceEmpty,proof?.identified,
+      page.querySelectorAll('img').length,page.body.textContent.includes('本についての投稿')];
+  });
+  assert.deepEqual(malformed,[['14','6','15'],[true,false,false],['1'],2,1,true]);
+  console.log('PASS unclosed publisher wrapper has no body of its own, retain the following posts and ordinary shopping discussion');
+  const plainSource=await p.evaluate(()=>{
+    const origin='http://example.5ch.net/test/read.cgi/test_2/1700000000/';
+    const test=extra=>citedThread(new DOMParser().parseFromString('<div class="article-body-inner">'+
+      '<div class="t_h">1: 発言</div><div class="t_b">本文</div><div class="article-body-more">'+extra+'</div></div>','text/html'));
+    return [test('<p>'+origin+'</p>'),test('<div class="t_b"><p>'+origin+'</p></div>'),
+      test('<p>このリンクについて '+origin+'</p>'),test('<p>'+origin+'</p><p>'+origin.replace('0000/','0123/')+'</p>'),
+      test('<p>'+origin.replace('.net/','.net.fake/')+'</p>')];
+  });
+  assert.deepEqual(plainSource,['ch/test_2/1700000000','','','','']);
+  console.log('PASS standalone original source line, ignore inline commentary, untrusted domain and ambiguous threads');
+  const firstOnly=await p.evaluate(()=>{
+    const uri='https://alfalfalfa.com/articles/123.html';
+    function sample(n){
+      const post=(num,body)=>'<div class="res_block"><div class="res_info"><span class="res_num">'+num+'</span>'+
+        '<span class="res_matome"></span></div><div class="res_body">'+body+'</div></div>';
+      const doc=new DOMParser().parseFromString('<div class="main_article_contents_inner">'+
+        '<div class="article_body">'+post(1,'最初の発言です<a href="https://example.test/news">記事を引用</a>')+
+        '<div class="manual-related">別のヘッダ</div></div><div class="article_bodymore">'+post(n,'続きの発言')+
+        post(14,'最後の発言')+'</div></div>','text/html');
+      const found=threadParts(doc,uri);
+      const raw=prepareRawFirstReply(doc,doc.body,uri);
+      const shell=sanitize(makeAlfalfalfaBodyBundle(doc),uri);
+      retainThreadParts(shell,found);
+      const stats=firstReplyStats(shell);
+      return [stats.present,firstReplyNeedsRestore(shell,raw),
+         stats.textLen===firstReplyStats(raw).textLen,
+         raw.querySelectorAll('[data-reader-head]').length,raw.querySelectorAll('[data-reader-post]').length,
+         !!raw.querySelector('a[href]'),!raw.textContent.includes('続き')];
+    }
+    return [sample(2),sample(3),sample(4)];
+  });
+  assert.deepEqual(firstOnly,Array(3).fill([true,false,true,1,1,true,true]));
+  console.log('PASS first bare reply survives sanitizing without requiring a published second reply');
+  const sharedStatus=await p.evaluate(async()=>{
+    const holder=document.createElement('article');
+    const quote=(id,caption)=>'<blockquote data-x-embed-preserve="1" data-tweet-id="'+id+'" class="twitter-tweet"><p>'+caption+'</p><a href="https://x.com/i/status/'+id+'">日時</a></blockquote>';
+    const copy=quote('12345678','同じ引用');
+    holder.innerHTML='<div data-reader-post="1">'+copy+copy+'</div><div data-reader-post="2">'+
+      quote('12345678','後の引用')+'</div><div class="site-feedback-card">'+quote('12345678','読者の引用')+'</div>';
+    document.body.append(holder);
+    const old=window.fetch;let calls=0;
+    window.fetch=async()=>{calls++;return new Response('',{status:410})};
+    try{
+      dedupeArticleMedia(holder);
+      const raw=[...holder.children].map(n=>n.querySelectorAll('blockquote').length);
+      await prepareXPosts(holder,[]);
+      cleanupXEmbedDuplicates(holder);
+      return [raw,calls,...[...holder.children].map(n=>
+        [n.querySelectorAll('.x-static-card').length,n.querySelector('p')?.textContent.slice(0,3)])];
+    }finally{window.fetch=old;holder.remove();}
+  });
+  assert.deepEqual(sharedStatus,[[1,1,1],1,[1,'同じ引'],[1,'後の引'],[1,'読者の']]);
+  console.log('PASS repeated embedded posts retain separate captions, one request per ID');
+  const headlines=await p.evaluate(()=>{
+    const parse=s=>new DOMParser().parseFromString(s,'text/html');
+    const base='https://news.2chblog.jp/archives/100.html';
+    const article='図書館で見かけた二冊の本の話';
+    const site='【2ch】コピペ情報局';
+    const head='<h1 id="blog-title">'+site+'</h1><h2 class="article-title entry-title">'+article+'</h2>';
+    const tag='IT速報';
+    const shown=(text,source=tag,url='https://example.test/archives/123.html')=>readerHeadline(text,source,url);
+    return [
+      sourceHeadline(parse(head),site,base,site),
+      sourceHeadline(parse(head+'<h2 class="article-title">無関係な話</h2>'),'別の実記事',base,site),
+      shown(article+' ： '+tag),shown(article+' | '+tag+' : '+tag),
+      shown(article+' : スコールちゃんねる｜２ちゃんまとめブログ','スコールちゃんねる','https://squallchannel.com/archives/21.html'),
+      shown(article+' — '+article),shown('【速報】【速報】見出しの意味は守るｗｗｗ'),
+      shown(article+'と'+tag),shown(article+'：別のブログ'),shown('並んだ本：上：下'),
+      shown('いよいよ、いよいよ'),shown('IT速報'),shown('【前編】【後編】両方の記事について')];
+  });
+  const headline='図書館で見かけた二冊の本の話';
+  assert.deepEqual(headlines,[headline,'別の実記事',headline,headline,headline,headline,
+    '【速報】見出しの意味は守るｗｗｗ',headline+'とIT速報',headline+'：別のブログ',
+    '並んだ本：上：下','いよいよ、いよいよ','IT速報','【前編】【後編】両方の記事について']);
+  console.log('PASS article heading over site masthead, verified suffix only, preserve deliberate repetitions');
+  const inserted=await p.evaluate(()=>{
+    const parse=(html,host)=>{
+      const root=new DOMParser().parseFromString(html,'text/html');
+      removePublisherNavigation(root,'https://'+host+'/archives/123.html');
+      return [root.body.textContent.trim(),root.querySelectorAll('img').length];
+    };
+    const buy='<a href="https://www.amazon.co.jp/dp/BOOK?tag=publisher"><img src="https://m.media-amazon.com/images/item.jpg">品名</a>';
+    const card='<span class="amz-card"><span class="amz-card-inner">'+buy+'<span class="amz-card-title">'+buy+'</span></span></span>';
+    const post='<div class="blogbody"><span class="t_name">1：読者</span><p class="r4">はじめ'+card+
+      '途中<img src="/normal.jpg">終わり</p><blockquote>引用'+card.replaceAll('?tag=publisher','')+'</blockquote></div>';
+    const recommend='<table><tr><td><b>厳選サイト様記事紹介</b><img alt="001" src="lead.gif"><a href="/other">他のサイト</a></td></tr></table>';
+    const review='<div class="t_b">意見<div class="AmaQuick-box"><div class="AmaQuick-image">'+buy+
+      '</div><div class="AmaQuick-info">提供</div></div>最後</div>';
+    return [parse(post,'lifehack2ch.livedoor.biz'),parse(review,'2chcopipe.com'),
+      parse(recommend+'本文','nwknews.jp'),parse('<div class="t_b">'+recommend+'本文</div>','nwknews.jp')];
+  });
+  assert.deepEqual(inserted,[['1：読者はじめ途中終わり引用品名品名',3],['意見最後',0],['本文',0],['厳選サイト様記事紹介他のサイト本文',1]]);
+  console.log('PASS shopping units inside numbered replies, publisher cross-promotion and ordinary product quotations');
+  const continued=await p.evaluate(()=>{
+    const doc=new DOMParser().parseFromString('<div class="entrybody">'+
+      '<div id="resid1"><div>1：匿名 2026/12/27 12:34</div><br><b><span></span></b>'+
+      '<a href="/article.jpg"><img src="/article.jpg"></a><br><blockquote>出典</blockquote><b>続き</b><br><br></div>'+
+      '<div id="resid3"><span>3：読者</span><b>前半</b><img src="two.png"><span>後半</span><div id="resid5">'+
+      '<span>5：別の読者</span><b>次のレス</b><span><br></span></div></div></div>','text/html');
+    const link='https://rabitsokuhou.2chblog.jp/archives/100.html';
+    removeTemplateFurniture(doc,link);
+    return threadParts(doc,link).map(m=>[m.num,m.body.textContent,m.body.querySelectorAll('img').length]);
+  });
+  assert.deepEqual(continued,[['1','出典続き',1],['3','前半後半',1],['5','次のレス',0]]);
+  console.log('PASS empty bold opener, sibling citation and gallery stay inside their own reply');
+  const artwork=await p.evaluate(()=>{
+    const root=document.createElement('div');
+    root.innerHTML='<div data-reader-head="1"><a href="/zoom"><img src="/lead.jpg"></a><br>1：投稿者 12:34 ID:x</div>'+
+      '<div data-reader-post="1">本人の文章</div>'+
+      '<div data-reader-head="2">7：引用者 12:56 ID:y<span><img src="/a.jpg"><br><img src="/b.jpg"></span></div>'+
+      '<div data-reader-post="2">二人目の文章</div>';
+    splitReaderHeaderPhotos(root);formatPreparedReplies(root);
+    const keys=[...root.querySelectorAll('img')].map(el=>[el.getAttribute('src'),el.closest('[data-reader-post]')?.dataset.readerPost||'',el.closest('a')?.getAttribute('href')||'']);
+    const h=[...root.querySelectorAll('[data-reader-head]')].map(el=>[el.dataset.readerNumber,el.firstElementChild.textContent,el.textContent.trim()]);
+    return [keys,h,[...root.querySelectorAll('[data-reader-post]')].map(el=>el.textContent),
+      ['https://negisoku.com/?p=3','https://rabitsokuhou.2chblog.jp/?p=2&utm_source=mob',
+       'https://wp.example/?p=9','https://negisoku.com/archives/8.html?p=3'].map(isPublisherListing)];
+  });
+  assert.deepEqual(artwork,[[['/lead.jpg','','/zoom'],['/a.jpg','2',''],['/b.jpg','2','']],
+    [['1','1','1　投稿者 12:34 ID:x'],['7','7','7　引用者 12:56 ID:y']],['本人の文章','二人目の文章'],[true,true,false,false]]);
+  console.log('PASS masthead photo and post gallery with author data, WordPress versus Livedoor pagination');
+  const aligned=await p.evaluate(()=>{
+    const uri='https://www.negisoku.com/archives/128.html';
+    const h='<div class="t_h">1: 投稿主 2026/12/25 17:00</div>';
+    const doc=new DOMParser().parseFromString('<article>'+h+'<div class="t_b">同文</div>'+h+
+       '<div class="t_b">同文</div>'+h+'<div class="t_b"></div><a href="https://pbs.twimg.com/media/card.jpg">'+
+       '<img class="pict" src="https://pbs.twimg.com/media/card.jpg"></a>'+h+'<div class="t_b"></div>'+
+       '<blockquote class="twitter-tweet"><a href="https://x.com/user/status/12345678"></a></blockquote>'+
+       h+'<div class="t_b"></div><br><br>'+h+'<div class="t_b">末尾</div></article>','text/html');
+    removeTemplateFurniture(doc,uri);
+    const refs=threadParts(doc,uri);
+    const test=fn=>{
+      const a=doc.querySelector('article').cloneNode(true);
+      compactWhitespace(a);
+      if(fn)fn(a);
+      try{return inspectThreadParts(a,refs,false)}catch{return null}
+    };
+    const t=test();
+    return [t?.ordered,t?.source,t?.identified,t?.sourceEmpty,t?.retained,
+      test(a=>a.querySelector('[data-reader-post="1"]').remove()),
+      test(a=>a.append(a.querySelector('[data-reader-post="1"]'))),
+      test(a=>a.querySelector('[data-reader-post="1"]').textContent='異文'),
+      test(a=>a.querySelector('[data-reader-head="3"]').remove()),
+      test(a=>a.querySelector('[data-reader-post="6"]').dataset.readerPost='2')];
+  });
+  assert.deepEqual(aligned,[true,5,5,['5'],3,null,null,null,null,null]);
+  console.log('PASS per-post content, missing header, duplicate ordinal, order and truly empty source');
+  const controls=await p.evaluate(source=>{
+    const d=t=>new DOMParser().parseFromString(t,'text/html');
+    const match=(a,b,n=2)=>followsArticlePage(a,b,n);
+    const ok=[source+'?page=2',source+'?paged=2',source+'?p=2',source+'/2',source.replace('.html','_2.html')].map(u=>match(source,u));
+    ok.push(match('https://book.test/?p=12','https://book.test/?p=12&page=2'));
+    const bad=[source+'?page=3',source+'?page=2&pg=2',source+'?page=2&page=2',source.replace('100','101'),
+       source.replace('https:','http:')+'?page=2',source.replace('https://','https://user@')+'?page=2',
+       'https://other.test/archives/100.html?page=2'].map(u=>match(source,u));
+    bad.push(match('https://book.test/','https://book.test/?p=2'));
+    const media=d('<p><picture><source data-srcset="/small.jpg 320w, /large.jpg 1600w"><img data-src="/medium.png" src="/spacer.gif"></picture>'+
+      '<a href="/movie.gif"><img src="/cover.jpg"></a><img data-pagespeed-lazy-src="/last.jpg" src="/loading.gif"></p>'+
+      '<div class="adsbygoogle"><img src="/ad.png"><video src="/ad.mp4"></video></div>'+
+      '<video data-poster="/movie.jpg"><source data-lazy-src="/alternate.webm"><source data-src="/main.mp4"></video>'+
+      '<iframe data-src="/second.mp4"></iframe><iframe data-src="https://player.vimeo.com/video/1234" srcdoc="forbidden"></iframe>');
+    captureArticleMedia(media.body,source);
+    const pics=[...media.querySelectorAll('img')].map(i=>animationCandidates(i).map(u=>new URL(u).pathname));
+    const videos=[...media.querySelectorAll('video')].map(v=>videoSourceUrls(v).map(u=>new URL(u).pathname));
+    const portal=media.querySelector('[data-video-embed-fallback]');
+    const p1='街を歩いて発見した新しい展示のお知らせ';
+    const crop=d('<a href="/articles/222.html">'+p1+'</a><a href="/articles/333.html">街を歩いて</a>');
+    const selected=findPickupTarget(crop,'https://alfalfalfa.com/articles/111.html',p1+'【Pickup】');
+    const posts=d('<div data-reader-post="1">同じレスの文面</div><div data-reader-post="2"></div>').body;
+    let lost=false;
+    try{inspectThreadParts(posts,['1','2'].map(seq=>({seq,text:'同じレスの文面',verify:true})),true)}
+    catch{lost=true}
+    return {ok,bad,pics,videos,selected,lost,portal:portal?.getAttribute('href'),iframed:!!media.querySelector('iframe[srcdoc]'),
+        mixed:matchesPickup(p1,'街を歩いて発見した新しい建物の予定'),poster:media.querySelector('video').dataset.videoPoster};
+  },source);
+  assert.deepEqual(controls.ok,Array(6).fill(true));
+  assert.deepEqual(controls.bad,Array(8).fill(false));
+  assert.equal(controls.lost,true);
+  assert.equal(controls.selected,'https://alfalfalfa.com/articles/222.html');
+  assert.equal(controls.mixed,false);
+  assert.deepEqual(controls.pics.map(a=>a[0]),['/large.jpg','/movie.gif','/last.jpg']);
+  assert.deepEqual(controls.videos,[['/main.mp4','/alternate.webm'],['/second.mp4']]);
+  assert.ok(controls.poster.endsWith('/movie.jpg')&&!controls.iframed);
+  assert.equal(controls.portal,'https://player.vimeo.com/video/1234');
+  console.log('PASS pagination 14 controls, media order, fallback and distinct posts');
+  const preserved=await p.evaluate(source=>{
+    const parse=s=>new DOMParser().parseFromString(s,'text/html');
+    const links=Array.from({length:7},(_,i)=>'<a href="https://example.org/article/'+i+'">参考にした関連資料の見出し'+i+'</a>').join('');
+    const body='<p>'+'沿道の写真を順に見てみます。'.repeat(18)+'</p>';
+    const movie='<iframe src="https://www.youtube.com/embed/abcdefgh123"></iframe>';
+    const lead=parse('<section>'+body+links+movie+'</section>').body;
+    cutTerminalNavigationTail(lead,source);
+    const tail=parse(body+'<div>'+links+'</div>').body;
+    trimLinkFarmTail(tail);
+    const mid=parse(body+'<div>おすすめ</div><div>'+links+'</div><div>'+movie+'<p>結びの文章</p></div>').body;
+    cutTerminalNavigationTail(mid,source);
+    const one='<blockquote class="twitter-tweet"><p>地域新聞 <a href="https://x.com/other/status/14">前回</a></p>'+
+       '<a href="https://twitter.com/news/status/22?s=10">掲載日</a></blockquote>';
+    const root=parse('<blockquote>出典と写真<img src="https://example.org/1.jpg">'+one+'<p>解説</p>'+movie+'</blockquote>').body;
+    protectXEmbeds(root,source);
+    const quote=root.querySelector('blockquote');
+    const cite=parse('<blockquote>編集部の引用文<a href="https://x.com/topic/status/123">出典</a></blockquote>').body.firstElementChild;
+    const h='2026/12/28(月) 01:23:45 ID:abc';
+    const doc=parse('<div id="article_single"><div class="article_main"><div class="t_h"><div>1: 氏 '+h+'</div>'+
+        '<div>地図</div></div></div><div class="article-body-more"><div><span>8：筆者 '+h+'</span><br><font>写真</font></div>'+
+        '<div><span>2. 町の記録</span><br><span>地の文</span></div></div></div>');
+    normalizeSquallRows(doc);
+    const inline=parse('<div id="comment"><div class="comment-lists"><div class="comment-list" id="comment-list__35">'+
+      '<div class="comment-list-header"><span class="comment-list-number">35.</span> <span class="comment-list-name">旅人</span>'+
+      ' <time class="comment-list-date">2026/12/26</time><a class="comment-list-res">投票</a></div>'+
+      '<div class="comment-list-body">朝の景色</div></div></div></div>');
+    const row=captureReaderFeedback(inline,'https://blog.esuteru.com/archives/100.html')[0];
+    const page=parse('<div class="pagination"><a rel="next" href="?page=3">次へ</a></div>');
+    const printed=['https://example.org/status/123','https://example.org/?u=https://x.com/me/status/32',
+       'https://x.com@other.example/status/123','https://x.com/me/status/123wrong','ftp://x.com/me/status/123',
+       'https://mobile.twitter.com/me/status/123?s=1','https://x.com/i/web/status/234/photo/1'].map(u=>xStatusId(u));
+    const layout=parse('<div class="amz-card"><a>広告枠</a></div><blockquote><p>著者の記録</p>'+movie+'</blockquote>'+
+      '<div class="t_b">参考資料<a href="https://moudamepo.com/news/">元の記録を確認する</a></div>'+
+      '<div class="comment-body">読者の感想</div>');
+    removePublisherNavigation(layout,'https://blog.esuteru.com/archives/100.html');
+    return {
+      lead:lead.querySelectorAll('iframe').length,mid:mid.textContent.includes('結びの文章')&&!!mid.querySelector('iframe'),
+      menus:tail.querySelectorAll('a').length,marked:[...root.querySelectorAll('[data-x-embed-preserve]')].map(n=>n.className),
+      own:xStatusId(xStatusUrlFromElement(quote.querySelector('blockquote'))),parent:xStatusUrlFromElement(quote,source),
+      quoted:isXEmbedBlockquote(cite),printed,headers:doc.querySelectorAll('.t_h').length,
+      bodies:[...doc.querySelectorAll('.t_b')].map(n=>n.textContent),
+      inline:hasInlineComments(inline)&&row?.number==='35'&&row.meta.includes('旅人')&&row.meta.includes('2026/12/26')&&!row.meta.includes('投票'),
+      gap:!!findNextPageUrl(page,source,new Set()),pages:['pageno','pagenum'].map(key=>inferPageNumber(source+'?'+key+'=3')),
+      ads:layout.querySelectorAll('.amz-card').length,cites:layout.querySelectorAll('iframe,.comment-body,.t_b a').length
+    };
+  },source);
+  assert.deepEqual(preserved,{lead:1,mid:true,menus:0,marked:['twitter-tweet'],own:'22',parent:'',quoted:false,
+    printed:['','','','','','123','234'],headers:2,bodies:['地図','写真'],inline:true,gap:false,pages:[3,3],ads:0,cites:3});
+  console.log('PASS nested references, video after navigation, numbered replies, inline comments and page gaps');
+  const recovery=await p.evaluate(async()=>{
+    const answer=[];
+    const normal=window.fetch;
+    const href='https://x.com/paper/status/400000001';
+    try{
+      for(const kind of ['good','picture','short','different','unsafe','clipped','refused','busy','proxy-403','wrong-primary','outage']){
+        const holder=document.createElement('div');
+        document.body.append(holder);
+        holder.innerHTML='<div data-required-reply="1">'+('記事の続きです。'.repeat(12))+
+          '<blockquote class="twitter-tweet"><p>元のコメント</p><a href="'+href+'?ref_src=twsrc">掲載時刻</a></blockquote></div>';
+        protectXEmbeds(holder,location.href);
+        const warnings=[],calls=[];
+        window.fetch=async url=>{
+          const u=new URL(url,location.href);
+          if(u.hostname==='cdn.syndication.twimg.com'){
+            if(kind==='refused'||kind==='busy')return new Response('',{status:kind==='refused'?403:429});
+            if(kind==='proxy-403')return Response.json({error:'upstream HTTP 403'},{status:502});
+            if(kind==='wrong-primary')return Response.json({id_str:'1000000001',text:'別の投稿'});
+            return new Response('',{status:503});
+          }
+          if(u.origin!=='https://publish.x.com'||u.pathname!=='/oembed')throw Error('unexpected path');
+          calls.push(u.searchParams.get('url'));
+          if(kind==='outage')return new Response('',{status:503});
+          const extra=kind==='picture'?'<a href="https://t.co/image">pic.twitter.com/image</a>':
+            kind==='short'?'<a href="https://t.co/story">https://t.co/story</a>':
+            kind==='unsafe'?'<img src="/unauthorized" onerror="window.testImage=true">':kind==='clipped'?'…':'';
+          const dest=kind==='different'?href.replace('400','500'):href;
+          return Response.json({type:'rich',provider_name:'X',url:href,author_name:'図書館',
+            author_url:'https://x.com/paper',
+            html:'<blockquote class="twitter-tweet"><p>元のコメント<br>展示の案内'+extra+'</p>— 図書館 (@paper) '+
+              '<a href="'+dest+'">掲載日</a></blockquote>'});
+        };
+        await prepareXPosts(holder,warnings);
+        const block=holder.querySelector('.x-static-card');
+        answer.push([kind,calls.length,calls.every(url=>url===href),block?.textContent.includes('元のコメント'),
+          block?.textContent.includes('展示の案内'),!!block?.querySelector('img,script,iframe'),
+          warnings.some(w=>w.completed===false&&w.required_reply),block?.querySelector(':scope > a:last-child')?.href.endsWith('/status/400000001')]);
+        if(kind==='short'&&block?.querySelector('.x-static-text > a')?.href!=='https://t.co/story')throw Error('short reference lost');
+        holder.remove();
+      }
+    }finally{window.fetch=normal}
+    return answer;
+  });
+  assert.equal(recovery.length,11);
+  for(const [kind,...fields] of recovery){
+    const terminal=['refused','busy','proxy-403','wrong-primary'].includes(kind);
+    const quoted=['good','picture','short'].includes(kind);
+    assert.deepEqual(fields,[terminal?0:1,true,true,quoted,false,kind!=='good',true],kind);
+  }
+  console.log('PASS 11 official text fallback, missing media, upstream refusal, unsafe and mismatched responses');
+  const sourceProof=await p.evaluate(()=>{
+    const make=s=>new DOMParser().parseFromString(s,'text/html');
+    const anchor=host=>'<a href="https://'+host+'/test/read.cgi/news/1234567890/l50?foo=bar">引用元</a>';
+    const excluded='<aside>'+anchor('news.open2ch.net')+'</aside><div id="comments">'+anchor('news.open2ch.net')+'</div>';
+    const genuine=make(excluded+anchor('a.5ch.net')+anchor('b.2ch.sc')+anchor('fake5ch.io'));
+    const multiple=make(anchor('a.5ch.io')+anchor('news.open2ch.net'));
+    const shop='https://honwaka2ch.livedoor.biz/archives/200.html';
+    const linked=n=>'<div class="amazon Default"><div class="pictBox"><a href="https://www.amazon.co.jp/dp/'+n+'?tag=example">商品</a></div></div>';
+    const catalogue='<div class="article-body-inner"><div>本日のセール</div>'+linked(1)+linked(2);
+    const offer=offerOnlyPage(make(catalogue+'</div>'),shop,'期間限定セール');
+    const conversation=offerOnlyPage(make(catalogue+'<p>1 名前：読者 2026/12/26 12:14:01</p></div>'),shop,'期間限定セール');
+    const article=offerOnlyPage(make(catalogue+'</div>'),'https://example.org/archives/200.html','期間限定セール');
+    const albums=Array.from({length:18},(_,i)=>'<a href="https://livedoor.blogimg.jp/pics/'+i+'.jpg">'+
+       '<img class="pict" src="https://livedoor.blogimg.jp/pics/'+i+'.jpg"></a>').join('');
+    const book=make('<div class="article-body"><div class="article-body-inner"><p>連載の扉</p></div>'+
+       '<div class="article-body-more"><div>'+albums+'</div><p>最終ページの後記</p><div id="ad2">宣伝</div></div></div>');
+    const album=imageChapter(book,'https://nwknews.jp/archives/1234.html');
+    const kept=album&&Array.from(album.querySelectorAll('img'),img=>new URL(img.getAttribute('src'),location.href).searchParams.get('url'));
+    return [citedThread(genuine),citedThread(multiple),offer,conversation,article,kept,album?.textContent];
+  });
+  assert.deepEqual(sourceProof,['ch/news/1234567890','',true,false,false,Array.from({length:18},(_,i)=>'https://livedoor.blogimg.jp/pics/'+i+'.jpg'),'連載の扉最終ページの後記']);
+  const archiveForms=await p.evaluate(()=>{
+    const make=t=>new DOMParser().parseFromString(t,'text/html');
+    const check=(host,t)=>{
+      const u='https://'+host+'/archives/312.html';
+      const doc=make('<div class="article-body">'+t+'</div>');
+      removeTemplateFurniture(doc,u);
+      const rows=threadParts(doc,u);
+      return rows.map(r=>[r.num,r.label.includes('◇'),r.text,!!r.head.querySelector('img')]);
+    };
+    const stamp='2020/02/20(木) 08:05:10.12';
+    const dd='<dl><dt>2 ：'+stamp+'</dt><dd class="t_b">続き</dd></dl>';
+    const flat='<div class="div-custom"><span class="num">2:</span><span class="name">匿名</span>'+
+        '<span class="time">'+stamp+'</span><span class="unq-id">ID:ABC12345</span><p>続き</p></div>';
+    const list=[
+      check('gahalog.2chblog.jp','<div class="t_h"><div>◇ 2:<span>匿名</span>'+stamp+'</div></div><div class="t_b">続き</div>'),
+      check('toushichannel.net','<div><div class="t_h">2:<span>'+stamp+'</span></div></div><div class="t_b">続き</div>'),
+      check('kyousoku.net',dd),check('blog.livedoor.jp/jyoushiki43',dd),
+      check('ayacnews2nd.com',flat),
+      check('kasemato.net','<div id="post-2"><div>2:匿名 '+stamp+'</div><div>続き</div></div>'),
+      check('news.2chblog.jp','<div id="resid2"><div><u>2</u>:匿名 '+stamp+'</div><div>続き</div></div>'),
+      check('www.watch2chan.com','<div class="entry-content"><p><span>2:<span>'+stamp+'</span></span><span><strong>続き</strong></span></p></div>'),
+      check('2logch.com','<div class="res"><div class="res_h">2：匿名</div><div class="res_b2">続き</div></div>'),
+      check('news4vip.livedoor.biz','<div class="ently_text"><div><span><img alt="冒頭"><br>2:<b>匿名</b> '+stamp+'</span><br><font><b>続き</b></font></div></div>'),
+      check('unrelated.test',flat+dd),
+      check('kyousoku.net','<dl><dt>3 番目の例</dt><dd>説明</dd></dl>')
+    ];
+    const raw='<div class="article-content"><div class="article-body"><img src="https://livedoor.blogimg.jp/test/a.jpg">'+
+     '<br>1:01/11(木) 18:47:01.930:<b><span>ABCDEFGHIJ</span></b><br>冒頭<br>'+
+     '<div>12:01/11(木) 18:48:01.930:KLMNOPQRST</div><div>末尾</div>'+
+     '<div class="ninki_article">人気記事</div></div></div>';
+    const part=readArchiveBody(make(raw),'https://fesoku.net/archives/100.html');
+    const guard=readArchiveBody(make(raw.replace('12:01/11','12:01_11')),'https://fesoku.net/archives/100.html');
+    return [list,part?.records.map(q=>[q.num,q.text,q.label.endsWith('ABCDEFGHIJ')]),
+      part?.box.querySelectorAll('img').length,guard===null];
+  });
+  assert.deepEqual(archiveForms,[[...Array.from({length:10},()=>[['2',false,'続き',false]]),[],[]],
+    [['1','冒頭',true],['12','末尾',false]],1,true]);
+  const quotes=await p.evaluate(async()=>{
+    const u='https://news.2chblog.jp/archives/1234.html';
+    const frame='https://richlink.blogsys.jp/embed/a1111111-2222-3333-4444-555555555555';
+    const html='<div class="ogp-body"><a class="ogp-link" href="https://news.yahoo.co.jp/articles/123">'+
+     '<div class="ogp-image" style="background-image:url(https://newsatcl-pctr.c.yimg.jp/article.jpg)"></div>'+
+     '<div class="ogp-box"><div class="ogp-title">公開された見出し</div><div class="ogp-sub">見出しの説明</div></div></a></div>';
+    const run=async(src,markup,final=frame)=>{
+      const doc=new DOMParser().parseFromString('<div class="article-body"><div id="resid1"><div>1:名前</div><div>'+
+       '<iframe src="'+src+'"></iframe></div></div><aside><iframe src="'+frame+'"></iframe></aside></div>','text/html');
+      let n=0;
+      try{
+        await recoverNewsQuotes(doc,u,async()=>{n++;return {text:markup,finalUrl:final};});
+        return [n,doc.querySelector('a')?.textContent,doc.querySelectorAll('img').length,doc.querySelectorAll('iframe').length];
+      }catch{return [n,'error'];}
+    };
+    return [await run(frame,html),await run(frame,html.replace('article.jpg','ogp_default.png')),
+       await run(frame,html.replace('news.yahoo.co.jp','www.amazon.co.jp')),
+       await run(frame,'<p>404</p>'),await run(frame,html,frame+'?next'),
+       await run(frame.replace('.jp/','.jp.example/'),html)];
+  });
+  assert.deepEqual(quotes,[[1,'公開された見出し',1,1],[1,'公開された見出し',0,1],
+    [1,'error'],[1,'error'],[1,'error'],[0,undefined,0,2]]);
+  console.log('PASS legacy templates, isolated labels and publisher citations');
+  const commerce=await p.evaluate(()=>{
+    const doc=t=>new DOMParser().parseFromString(t,'text/html');
+    const base=h=>'https://'+h+'/archives/441.html';
+    const make=n=>'<a href="https://www.amazon.co.jp/dp/'+n+'?tag=shop">シリーズの紹介文</a>';
+    const offers=Array.from({length:12},(_,i)=>'<div class="amazon Default"><div class="pictBox">'+
+      make(i)+'</div><div class="itemTitle">'+make(i)+'</div></div>').join('');
+    const it='<div class="article-body-inner">'+offers+'</div>';
+    const promo='<div class="article_bodymore">'+Array.from({length:13},(_,i)=>'<blockquote>'+make(i)+'</blockquote>').join('')+'</div>';
+    const cat=(h,q)=>offerOnlyPage(doc(q),base(h),'期間限定セール');
+    const summary=[cat('itsoku.org',it),cat('jin115.com',promo),
+       cat('itsoku.org',it+'<div class="article-body-more"><div class="t_b">記事についての意見です。</div></div>'),
+       cat('jin115.com',promo.replaceAll('?tag=','?q=')),cat('other.org',it)];
+    const run=(h,q)=>{
+      const root=doc(q).body;removePublisherNavigation(root,base(h));
+      return [root.textContent,root.querySelectorAll('a').length,root.querySelectorAll('img').length];
+    };
+    const thread='<div class="t_b">読みたい本はここです。<a href="https://link.amazon/abcdefghi">https://link.amazon/abcdefghi</a>'+
+      '<a href="https://example.com/report">出典</a>末尾</div>';
+    const count=run('ideal2ch.livedoor.biz',thread+offers);
+    const reference=run('itsoku.org','<aside><a href="https://docs.example.com/a"><img><span><span>引用元</span></span><span>本文</span></a></aside>');
+    const links='<div class="f1link-card"><div class="f1link-label">おすすめ</div><ul class="f1link-list">'+
+      '<li><a href="https://moudamepo.com/a">宣伝</a></li><li><a href="https://2channeler.com/b">紹介</a></li></ul></div>';
+    const real=run('crx7601.com','<div class="t_b">開始'+links+'<blockquote><a href="https://news.example.com/a">元記事</a></blockquote>終了</div>');
+    const sale=run('itsoku.org','<div class="t_b">画像の見え方<a href="https://www.amazon.co.jp/dp/1?tag=test">本の名前</a></div>');
+    return {summary,count,reference,real,sale};
+  });
+  assert.deepEqual(commerce,{summary:[true,true,false,false,false],count:['読みたい本はここです。出典末尾',1,0],
+    reference:['引用元本文',1,1],real:['開始元記事終了',1,0],sale:['画像の見え方本の名前',0,0]});
+  console.log('PASS tagged catalogues vs articles, external sources and mid-post feeds');
+  const distinct=await p.evaluate(()=>{
+    const example='https://gossip1.net/article/12345.html';
+    const msg='地図の新しい路線について';
+    const text=(i)=>'<div class="ent_res"><div class="ent_header" id="res_'+i+'">'+
+      '<span class="ent_num">'+i+' </span><span class="ent_name">住民</span> '+
+      '<span class="ent_data">2026/12/27(日) 10:01:02.12</span><span class="ent_id"> ID:abc'+i+'</span></div>'+
+      '<div class="ent_body"><p class="ent_body_p">'+msg+i+'</p></div></div>';
+    const feedback='<li class="comment-set" id="comment-2"><span class="comment-author">投稿者</span>'+
+      '<time class="comment-date">2026/12/28 10:24</time><div class="comment-body">'+msg+'1</div></li>';
+    const probe=(rows,canonical=true)=>{
+      const archive='<div class="article__content"><div class="qwer">'+text(1)+'<h4>オススメ記事</h4>'+text(2)+'</div></div>';
+      const html='<nav><span>Comment</span></nav>'+archive+
+        (canonical?'<div class="module module--comments"><h3>この記事へのコメント</h3><div class="comments"><ul class="comments__list">'+rows+'</ul></div></div>':
+          '<h3>この記事へのコメント</h3><div id="comments"><ul>'+rows+'</ul></div>');
+      const doc=new DOMParser().parseFromString(html,'text/html'),out=doc.createElement('div');
+      const records=threadParts(doc,example);
+      const count=appendSiteCommentCards(out,doc,'gossip1',example);
+      return [records.map(r=>r.num),count,out.querySelectorAll('.site-feedback-card').length,
+        !!out.textContent.includes(msg+'2'),!!out.textContent.includes(msg+'1')];
+    };
+    const ex='<dl><dt><span>3</span>：名前 2026/12/28</dt><dd>図書室</dd><dt>8：氏名 2026/12/28</dt><dd>参考資料</dd></dl>';
+    const gold=new DOMParser().parseFromString('<div class="article-main1">'+ex+'</div><dl><dt>1: 辞書</dt><dd>説明</dd></dl>','text/html');
+    const forum=new DOMParser().parseFromString('<div class="article__content"><div class="qwer">'+
+       '<div class="ent_res center"><img src="https://example.org/intro.jpg"></div>'+
+       text(1).replace('class="ent_body"','class="ent_ichi"').replace('</p>','<img src="https://example.org/first.jpg"></p>')+
+       text(8).replace('</p>','<video src="https://example.org/eighth.mp4"></video></p>')+'</div></div>','text/html');
+    const notes=threadParts(forum,example),bundle=makeGossip1BodyBundle(forum,'');
+    const original=firstReplyStats(forum.body);
+    for(const node of bundle.querySelectorAll('[data-reader-head]'))putThreadLabel(node,notes[Number(node.dataset.readerHead)-1]);
+    for(const node of bundle.querySelectorAll('[id],[class]')){node.removeAttribute('class');node.removeAttribute('id');}
+    const final=firstReplyStats(bundle);
+    const restored=prepareRawFirstReply(forum,forum.body,example);
+    const replaced=restored&&replacePreparedFirstReply(bundle,restored),later=firstReplyStats(bundle);
+    const eighth=bundle.querySelectorAll('[data-reader-number="8"]').length;
+    return [probe(''),probe(feedback),probe(feedback,false),threadParts(gold,'https://goldennews.blog.jp/archives/2345.html').map(q=>q.num),
+            [original.present,original.images,original.video,final.present,final.images,final.video,replaced,later.present,later.images,later.video,eighth]];
+  });
+  assert.deepEqual(distinct,[[['1','2'],0,0,false,false],[['1','2'],1,1,false,true],[['1','2'],1,1,false,true],['3','8'],[true,1,false,true,1,false,true,true,1,false,1]]);
+  console.log('PASS numbered definitions, forum and reader comments in their own sections');
+  const packed=await p.evaluate(n=>{
+    const cells=Array.from({length:n},(_,i)=>{
+      const seq=i+1;
+      return '<div id="comment-'+seq+'"></div><span id="cmnt'+seq+'">'+
+        '<span class="comment-author">'+seq+' 名前 ： 読者'+seq+'番 投稿日：2025-07-31 23:30 '+
+        '<a href="#comment_area">▼このコメントに返信</a></span><span class="comment-body">同じ感想です</span></span><hr>';
+    }).join('');
+    const doc=new DOMParser().parseFromString('<ol><li class="comment-set"><ul class="comment-info">'+cells+'</ul></li></ol>','text/html');
+    const records=captureReaderFeedback(doc,'https://himasoku.com/archives/12345678.html');
+    const box=document.createElement('div');
+    const result=appendReaderFeedback(box,[records,[records[0]]]);
+    return {count:records.length,appended:result?.final,
+      isolated:records.every((r,i)=>r.number===String(i+1)&&r.meta.includes('読者'+(i+1)+'番')&&
+        r.meta.includes('2025-07-31')&&!/[▼]|返信/.test(r.meta)&&r.meta.length<70&&r.body==='同じ感想です'),
+      last:box.querySelector('.site-feedback-card:last-child')?.dataset.commentNumber};
+  },32);
+  assert.deepEqual(packed,{count:32,appended:32,isolated:true,last:'32'});
+  console.log('PASS packed comments, independent headers, equal reactions, duplicate block');
+  const fidelity=await p.evaluate(async()=>{
+    const read=(text,url='https://news.2chblog.jp/archives/912.html')=>{
+      const doc=new DOMParser().parseFromString(text,'text/html');
+      const rows=captureReaderFeedback(doc,url);
+      const root=document.createElement('div');appendReaderFeedback(root,[rows]);
+      const cards=[...root.querySelectorAll('.site-feedback-card')];
+      return cards.map(c=>[c.dataset.commentNumber||'',c.querySelector('.site-feedback-meta')?.textContent||'',
+        c.querySelector('.site-feedback-body').textContent,c.querySelectorAll('img').length]);
+    };
+    const identity=read('<ol><div id="comment-17"></div><li class="comment-set"><ul class="comment-info">17：'+
+     '<li class="comment-author">匿名</li><li class="comment-date">2026年1月2日 15:40</li><li class="comment-body">'+
+     '<img src="https://parts.blog.livedoor.jp/img/star/3.gif" alt="3">先頭'+
+     '<img src="//static.fc2.com/image/v/345.gif" class="emoji">末尾</li></ul></li>'+
+     '<div id="comment-9"></div><li class="comment-set"><span class="comment-author">9. 甘夏</span>'+
+     '<div class="comment-body"><img src="https://parts.blog.livedoor.jp/img/face/1.gif" alt="1">>>17 賛成です</div></li></ol>');
+    const opaque=read('<ol><li class="comment" id="comment-888123"><div class="comment-body"><div class="comment-author">筆者</div>'+
+        '<div class="commentmetadata">2026年1月2日 15:00</div><p>本文</p></div></li></ol>','https://2logch.com/archives/test.html');
+    const f=read('<div class="commentwrap"><div class="commentheader"><span class="commentnumber"></span>. 寄稿者'+
+      '<span class="commentdate"> 2026年1月2日 14:55</span></div><div class="commentbody" id="com_21999332">絵文字'+
+      '<img class="emoji" src="https://static.fc2.com/image/v/345.gif"></div></div>','https://sample.example/archives/112.html');
+    const same=read('<li class="comment-set"><span class="comment-author">17. 読者</span><span class="comment-body">同じ</span></li>'+
+     '<li class="comment-set"><span class="comment-author">8. 読者</span><span class="comment-body">同じ</span></li>');
+    return {identity,opaque,f,same};
+  });
+  assert.deepEqual(fidelity.identity,[['17','17　匿名 2026年1月2日 15:40','先頭末尾',2],['9','9. 甘夏','>>17 賛成です',1]]);
+  assert.deepEqual(fidelity.opaque,[['','筆者 2026年1月2日 15:00','本文',0]]);
+  assert.deepEqual(fidelity.f,[['','寄稿者 2026年1月2日 14:55','絵文字',1]]);
+  assert.deepEqual(fidelity.same.map(r=>[r[0],r[2]]),[['17','同じ'],['8','同じ']]);
+  console.log('PASS publisher ordinals, opaque keys, same-text readers, inline rating and emoji');
+  const vip='https://news23vip.livedoor.blog/archives/5902234.html';
+  const older=n=>n+' 名前：<b>寄稿者</b> 2026/12/23(水) 14:00:00 ID:AB'+n+'<br>'+
+     '<span>実際に読んで感じたことを記載した長めの投稿です。本文の順番も確認します。'+n+'</span><br>';
+  const rated=n=>'<div id="comment-'+n+'"></div><li class="comment-set" id="comdiv_'+n+'"><ul class="comment-info">'+
+     '<li class="comment-author">'+n+'. 感想</li><li class="comment-date">2026年12月23日 14:20</li>'+
+     '<li class="comment-body" id="com_'+n+'"><img src="//parts.blog.livedoor.jp/img/star/3.gif" alt="3">感想本文'+n+'</li></ul></li>';
+  await p.goto(server+'/prepare.html?worker=1&url='+encodeURIComponent(vip));
+  const vipProbe=await p.evaluate(async({raw,vip})=>{
+    fetchDecoded=async u=>{if(u!==vip)throw Error('unavailable');return {text:raw,finalUrl:vip};};
+    fetchVipperOreCommentPage=async()=>{throw Error('no lite page')};
+    const x=await extractArticle();
+    const frag=document.createElement('template');frag.innerHTML=x.html;
+    const cards=[...frag.content.querySelectorAll('.site-feedback-card')];
+    const hub=document.createElement('div');
+    hub.innerHTML='<div class="article-body"><span>今週の人気記事</span><div class="popularArticlesWithImage"></div>'+
+       '<div class="t_b">今週の人気記事</div><div class="comment-body">今週の人気記事</div></div>';
+    removePublisherNavigation(hub,'https://hamusoku.com/archives/123.html');
+    return [x.quality.forum.source,x.quality.forum.retained,cards.map(c=>[c.dataset.commentNumber,
+      c.querySelector('.site-feedback-body').textContent,c.querySelector('img.reader-rating')?.getAttribute('src')?.startsWith('/prepared/assets/')]),
+      hub.textContent,hub.querySelectorAll('.popularArticlesWithImage').length];
+  },{raw:pageOf(older(1)+older(12)+older(9),rated(4)+rated(1)),vip});
+  assert.deepEqual(vipProbe,[3,3,[['4','感想本文4',true],['1','感想本文1',true]],'今週の人気記事今週の人気記事',0]);
+  assert.equal(log.attempts.filter(u=>u==='https://parts.blog.livedoor.jp/img/star/3.gif').length,1);
+  console.log('PASS reconstructed forum, distinct reader section, shared rating and adjacent popular widget');
+  await start();
+  const streams=await p.evaluate(async()=>{
+    const parse=t=>new DOMParser().parseFromString(t,'text/html');
+    const get=async(text,base,items)=>{
+      const calls=[];
+      try{
+        const rows=await collectPublishedFeedback(parse(text),base,async url=>{
+          calls.push(url);
+          const data=items[url];
+          if(!data)throw new Error('missing');
+          return {text:data,finalUrl:data==='redirect'?base:url};
+        });
+        return [calls.length,...rows.map(r=>[r.number,r.meta,r.body])];
+      }catch(e){return [calls.length,e.message]}
+    };
+    const o='https://crx7601.com/archives/290/', list=o.replace('archives','comments');
+    const oj='<aside class="oj-comment-cta"><a class="oj-comment-cta-link" href="'+list+'">コメントを読む</a></aside>';
+    const card=(id,body,nested='')=>'<li class="oj-comment-item comment" data-comment-id="'+id+'" id="comment-'+id+'"><article class="oj-comment-card">'+
+      '<header class="oj-comment-card-header"><strong class="oj-comment-author">読者</strong><time>2026/12/28 14:30</time>'+
+      '<span class="oj-comment-public-id">ID:R'+id+'</span><button>投票</button></header>'+
+      '<div class="oj-comment-body">'+body+'</div></article>'+nested+'</li>';
+    const all='<section class="oj-comments-section"><div class="oj-comments-heading"><p>3件</p></div>'+
+      '<ol class="oj-comment-list">'+card(71,'親','<ol class="children">'+card(99,'子')+'</ol>')+card(75,'末尾')+'</ol></section>';
+    const obj=await get(oj,o,{[list]:all});
+    const bad=await get(oj.replace('290/','291/'),o,{[list]:all});
+    const cut=await get(oj,o,{[list]:all.replace('3件','4件')});
+    const redir=await get(oj,o,{[list]:'redirect'});
+    const w='https://waranote.livedoor.biz/archives/77.html';
+    const url='https://waranote.livedoor.biz/lite/archives/77/comments/1408642/';
+    const war='<p class="article-header-commentnum"><a href="'+w+'#comments">コメント(3)</a></p>';
+    const post=n=>'<article class="comment-list"><h3 class="comment-author"><span class="comment-id">'+n+'.</span> 返信者 <time>2026年12月28日 14:35</time></h3>'+
+      '<p class="comment-body">返事'+n+'</p><div class="comment-reaction">投票する</div></article>';
+    const wrap=t=>'<span class="comment-count-num">3</span><div class="comment-list-outer">'+t+'</div>';
+    const one=wrap(post(1)+post(13))+'<a href="?p=2">次へ</a>';
+    return {obj,bad,cut,redir,good:await get(war,w,{[url]:one,[url+'?p=2']:wrap(post(6))}),
+      missing:await get(war,w,{[url]:one}),repeat:await get(war,w,{[url]:one,[url+'?p=2']:one})};
+  });
+  assert.deepEqual(streams.obj,[1,['','読者 2026/12/28 14:30 ID:R71','親'],['','読者 2026/12/28 14:30 ID:R99','子'],['','読者 2026/12/28 14:30 ID:R75','末尾']]);
+  assert.equal(streams.bad[0],0);assert.match(streams.bad[1],/別記事/);
+  assert.match(streams.cut[1],/不完全/);assert.match(streams.redir[1],/取得先/);
+  assert.equal(streams.good[0],2);
+  assert.deepEqual(streams.good.slice(1).map(x=>[x[0],x[2]]),[['1','返事1'],['13','返事13'],['6','返事6']]);
+  assert.deepEqual(streams.missing,[2,'missing']);assert.match(streams.repeat[1],/重複/);
+  console.log('PASS read-only public comments, nested lists, page boundaries, redirect and truncation');
+  const tpl=await p.evaluate(()=>{
+    const parent='<div id="comments-list"><div class="comment-box"><div class="comment-header"><span class="comment-number">8</span> '+
+      '<span class="comment-author">作者</span> <span class="comment-datetime">2026年12月28日 09:30</span></div><div class="comment-body">逆順</div></div></div>';
+    const list='<section class="comments"><ul class="comment-list"><li class="comment-item"><div class="comment-meta">'+
+      '<p class="comment-num">2:</p><p class="comment-author">読者</p><p class="comment-date">2026年12月28日 09:31</p>'+
+      '<p class="comment-reply">返信</p></div><div class="comment-body">意見</div></li></ul></section>';
+    const ryusoku='<li class="comment" id="comment-1"><article class="comment-body"><footer class="commentttl comment-meta">'+
+      '<span class="comment-num">15</span> <span class="comment-metadata">26/12/28 11:29</span></footer><div class="commenttext">短文</div></article></li>';
+    const wordpress='<section class="comment-list"><ol class="commets-list"><li id="comment-210004" class="comment"><div class="comment-meta">'+
+      '4 ：読者：2026/12/28 11:29:47 ID:111</div><div class="comment-content"><p>本文のみ</p></div></li></ol></section>';
+    const expected=captureReaderFeedback(new DOMParser().parseFromString(parent+list+ryusoku+wordpress,'text/html'),'https://fixture.test/archives/123.html');
+    return expected.map(r=>[r.number,r.meta,r.body]);
+  });
+  assert.deepEqual(tpl,[['8','8 作者 2026年12月28日 09:30','逆順'],['2','2: 読者 2026年12月28日 09:31','意見'],
+    ['15','15 26/12/28 11:29','短文'],['4','4 ：読者：2026/12/28 11:29:47 ID:111','本文のみ']]);
+  console.log('PASS publisher-specific comments, visible list numbers, names, IDs, timestamps');
+  const checks=await p.evaluate(()=>{
+    const cards=[{number:'6',meta:'筆者',body:'見本の例'}, {number:'3',meta:'読者',body:'異なる投稿'}];
+    const broken=['swap','clip','meta','same','media'].map(t=>{
+      const root=document.createElement('div');
+      appendReaderFeedback(root,[cards]);
+      const section=root.querySelector('section'), pair=section.querySelectorAll('.site-feedback-card');
+      if(t==='swap')section.append(pair[0]);
+      if(t==='clip')pair[1].lastElementChild.textContent='異なる投';
+      if(t==='meta')pair[1].firstElementChild.textContent='別人';
+      if(t==='same')pair[0].replaceWith(pair[1].cloneNode(true));
+      if(t==='media')pair[0].lastElementChild.append(document.createElement('img'));
+      try{verifyReaderCards(section,cards);return false;}catch(e){return /読者コメント/.test(e.message);}
+    });
+    const parse=(raw,url)=>{
+      const doc=new DOMParser().parseFromString(raw,'text/html');
+      removePublisherNavigation(doc,'https://'+url+'/archives/192.html');
+      return [doc.body.textContent,doc.querySelectorAll('img').length,doc.querySelectorAll('a').length];
+    };
+    const quote='<blockquote>引用文<div class="amz-card"><a href="https://www.amazon.co.jp/dp/AAA?tag=abc">商品広告</a></div>'+
+      '<span class="amz-card"><a href="https://fixture.test/">引用</a></span>続き</blockquote>';
+    const offer='<a href="https://www.amazon.co.jp/dp/BBB?tag=t" onclick="p_kndt_count(product_name)">購入</a>';
+    return {broken,quote:parse(quote,'blog.esuteru.com'),
+      catalogue:parse('<div class="article-body">導入'+offer+'<div class="t_b">投稿'+offer+'</div>結び</div>','kasemato.net')};
+  });
+  assert.deepEqual(checks,{broken:[true,true,true,true,true],quote:['引用文引用続き',0,1],catalogue:['導入投稿購入結び',0,1]});
+  console.log('PASS content and order independent of count, targeted affiliate removal within a quote');
+  const images=await p.evaluate(()=>{
+    const extract=(host,html)=>{
+      const doc=new DOMParser().parseFromString(html,'text/html');
+      const url='https://'+host+'/archives/123.html';
+      removePublisherNavigation(doc,url);
+      captureArticleMedia(doc.body,url);
+      return Array.from(doc.querySelectorAll('img'),img=>[img.dataset.src?.split('/').pop(),
+        img.dataset.readerSources||'',img.getAttribute('src')?.includes('pagespeed_static')||false]);
+    };
+    const lead='<img src="/cover.jpg">',pic='<img src="/post.jpg">',post='<div class="t_b">'+pic+'</div>';
+    const share='<a href="https://twitter.com/intent/tweet?url=example"><img src="/share.jpg" alt="ツイート"></a>';
+    return [
+      extract('taikankyohou.com','<header><img id="blog-header-image" src="/banner.jpg"></header>'+lead+post),
+      extract('anihatsu.com','<div class="gazou-link-bottom-image"><img src="/link.jpg"></div>'+share+lead+'<div class="to-pagetop"><a href="#top"><img src="https://parts.blog.livedoor.jp/top.jpg"></a></div>'+post),
+      extract('2logch.com','<div class="header-box"><div class="tn-logo-size"><img src="/logo.jpg"></div></div>'+lead+post),
+      extract('rabitsokuhou.2chblog.jp','<div class="actre-grid"><div class="actre-item"><img src="/ad.jpg"></div></div>'+lead+'<div class="actre-grid"><div class="actre-item">'+post+'</div></div>'),
+      extract('www.gadget2ch.com','<div class="eye-catch-wrap display-none">'+pic+'</div>'+lead+'<img src="/pagespeed_static/1.ABC-12.gif" data-pagespeed-lazy-src="/post.jpg">'),
+      extract('kanasoku.info','<div class="rss2"><a href="https://open2ch.net"><img src="/open.jpg" alt="open2ch"></a></div><div id="blog-footer"><div class="rss1"><img src="/rss.jpg"></div></div>'+lead+post),
+      extract('blog.esuteru.com','<header><div class="blog-title-outer"><h1 class="blog-title"><a data-ga-clickcount="title"><img src="/site.jpg"></a></h1></div></header>'+lead+post),
+      extract('example.test','<div class="t_b">'+share+'</div>')
+    ];
+  });
+  for(const row of images.slice(0,-1))assert.deepEqual(row,[['cover.jpg','',false],['post.jpg','',false]]);
+  assert.deepEqual(images.at(-1),[['share.jpg','',false]]);
+  console.log('PASS mastheads, shared buttons, reader images and PageSpeed lazy sources');
+  const detached=await p.evaluate(async()=>{
+    const parse=async(site,markup)=>{
+      const source='https://'+site+'/archives/232.html';
+      const doc=new DOMParser().parseFromString('<article><div class="t_b">引用した本文</div>'+markup+'</article>','text/html');
+      const result=await collectPublishedFeedback(doc,source);
+      return [result.map(r=>r.body),doc.body.textContent.trim(),!!doc.querySelector('section,#commentlist,#comment_list')];
+    };
+    const field='<div class="commentwrap"><div class="commentheader">筆者</div><div class="commentbody">引用した本文</div></div>';
+    const akb='<section id="article-options" class="comments"><ul class="comment-list"><li class="comment-item">'+
+      '<div class="comment-meta"><p class="comment-num">1</p></div><div class="comment-body">読者の感想</div></li></ul></section>';
+    const jin='<div id="comment_list"><h3>この記事へのコメント</h3><ul><li><dl><dt id="commentttl_1">1.読者</dt>'+
+      '<dd id="commenttext_1" itemprop="text">読者の感想</dd></dl></li></ul></div>';
+    const books='<article class="article"><h1 class="article-title">Kindleセールの読み物</h1><div class="article-body"><div class="article-body-inner">'+
+      '<p>Kindleセールの対象を五十音で整理しています。短編や写真集も含む読み物を集めた特集です。<a href="https://link.amazon/AbCdE0123">案内</a></p>'+
+      Array.from({length:12},(_,i)=>{
+        const url='https://www.amazon.co.jp/dp/B0000000'+String(i+1).padStart(2,'0')+'?tag=demo-22';
+        return '<div class="amazon Default"><div class="pictBox"><a href="'+url+'"><img src="https://m.media-amazon.com/images/test.jpg"></a></div>'+
+          '<div class="itemTitle"><a href="'+url+'">検査番号'+i+'</a></div></div>';
+      }).join('')+'</div></div></article>';
+    const read=s=>{
+      const doc=new DOMParser().parseFromString(s,'text/html');
+      const base='https://itsoku.org/archives/123.html',t='Kindleセールの読み物';
+      if(offerOnlyPage(doc,base,t))return 'offer';
+      removeTemplateFurniture(doc,base);
+      const root=makeItsokuBodyBundle(doc,t,base);
+      return [root?.querySelectorAll('li').length,root?.querySelectorAll('a,img').length];
+    };
+    const doc=new DOMParser().parseFromString(jin,'text/html');
+    return {akb:await parse('www.akb48matomemory.com',akb),jin:await parse('jin115.com',jin),
+      anige:await parse('anige-sokuhouvip.com','<div id="commentlist">'+field+field+'</div>'),
+      preserved:(await parse('anige-sokuhouvip.com','<div id="commentlist">'+field+field.replace('引用した本文','')+'</div>'))[2],
+      quote:(await parse('jin115.com','<blockquote>'+jin+'</blockquote>'))[2],
+      marker:!!findJin115ReactionMarker(doc),books:read(books),untrusted:read(books.replace('link.amazon/','link.amazon.invalid/'))};
+  });
+  assert.deepEqual(detached,{akb:[['読者の感想'],'引用した本文',false],jin:[['読者の感想'],'引用した本文',false],
+     anige:[['引用した本文','引用した本文'],'引用した本文',false],preserved:true,quote:true,marker:false,books:[12,0],untrusted:'offer'});
+  console.log('PASS captured list appears once, quoted comments remain, title list contains no retailer links');
+  const read=async(mode)=>{
+    await start();
+    return p.evaluate(async({mode,source,raw1,raw2})=>{
+      const calls=[];
+      fetchDecoded=async u=>{
+        calls.push(u);
+        if(u===source)return {text:raw1,finalUrl:source};
+        if(u!==source+'?page=2')throw Error('unexpected follow');
+        if(mode==='outage')throw Error('source timeout');
+        return {text:mode==='repeat'?raw1:raw2,finalUrl:mode==='redirect'?source+'?page=4':u};
+      };
+      try{return {article:await extractArticle(),calls}}
+      catch(e){return {error:e.message,calls}}
+    },{mode,source,raw1,raw2});
+  };
+  const good=await read('full');
+  assert.equal(good.error,undefined);
+  assert.deepEqual(good.calls,[source,source+'?page=2']);
+  const article=good.article;
+  assert.ok(article.complete);
+  assert.equal(article.quality.pages,2);
+  assert.equal(article.quality.reader_comments,3);
+  assert.deepEqual([article.quality.forum.source,article.quality.forum.identified,article.quality.forum.retained],[4,4,4]);
+  assert.doesNotMatch(article.html,/広告用の見出し|ランキング用の別記事|ad\.jpg|unsafeExample|投票ノイズ/);
+  for(const [mode,pattern] of [['outage',/source timeout/],['repeat',/同一ページ/],['redirect',/転送先/]]){
+    const missing=await read(mode);
+    assert.ok(!missing.article);assert.match(missing.error,pattern);
+  }
+  console.log('PASS two pages, four replies, three comments and three negative controls');
+  for(const mode of ['light','dark']){
+    const page=await browser.newPage({...devices['iPhone 13'],locale:'ja-JP',serviceWorkers:'block'});
+    await stub(page,article,log);
+    await page.addInitScript(k=>localStorage.setItem('matome_theme_dark_v1',k),mode==='dark'?'1':'0');
+    await page.goto(server+'/reader.html?url='+encodeURIComponent(source)+'&rev=qa');
+    await page.locator('#article #content').waitFor({state:'visible',timeout:5400});
+    const sharedMedia=await page.evaluate(()=>{
+      const holder=document.createElement('article');
+      const jpg='<img src="/prepared/assets/photo.jpg">';
+      const gifs='<img data-prepared-gif="/prepared/assets/one.gif" src="/prepared/assets/shared.webp">'+
+          '<img data-prepared-gif="/prepared/assets/two.gif" src="/prepared/assets/shared.webp">';
+      const x='<div class="x-static-card" data-x-static-url="https://x.com/i/status/34567">関連の引用</div>';
+      const gram='<div class="instagram-static-card" data-instagram-post-id="shared">投稿</div>';
+      const video='<div class="prepared-video">'+jpg+'</div>';
+      holder.innerHTML='<header><figure>'+jpg+'</figure></header>'+
+          '<div data-reader-post="1">'+jpg+jpg+gifs+x+x+gram+gram+'</div>'+
+          '<div data-reader-post="8">'+jpg+x+gram+'</div>'+
+          '<div class="site-feedback-card">'+jpg+x+gram+'</div>'+video;
+      document.body.append(holder);
+      try{
+        dedupePreparedMediaDisplay(holder);
+        dedupePreparedMediaDisplay(holder);
+        return [...holder.children].map(n=>[n.querySelectorAll('img').length,n.querySelectorAll('.x-static-card').length,
+          n.querySelectorAll('.instagram-static-card').length]);
+      }finally{holder.remove()}
+    });
+    assert.deepEqual(sharedMedia,[[0,0,0],[3,1,1],[1,1,1],[1,1,1],[1,0,0]]);
+    console.log('PASS poster, GIF identity and per-reply photo association',mode);
+    const weights=await page.evaluate(()=>{
+      const root=document.createElement('div');root.id='content';root.className='content';
+      const lines=['全部同じテンプレート','強調は<strong>この語句</strong>だけ','最後のレス'];
+      root.innerHTML=lines.map((text,n)=>'<div data-reader-post="'+(n+1)+'"><b>'+text+'</b></div>').join('');
+      const mixed=document.createElement('div');
+      mixed.innerHTML='<div data-reader-post="1"><b>重要なお知らせ</b></div><div data-reader-post="2">通常文</div><div data-reader-post="3">通常文</div>';
+      root.after(mixed);document.body.append(root,mixed);
+      try{
+        formatPreparedReplies(root);formatPreparedReplies(mixed);
+        return [getComputedStyle(root.querySelector('b')).fontWeight,
+          getComputedStyle(root.querySelector('strong')).fontWeight,getComputedStyle(mixed.querySelector('b')).fontWeight];
+      }finally{root.remove();mixed.remove()}
+    });
+    assert.equal(weights[0],'400');assert.ok(+weights[1]>=600 && +weights[2]>=600);
+    console.log('PASS automatic template weight, nested emphasis and a distinct bold reply',mode);
+    const ordinary=await page.evaluate(()=>{
+      const holder=document.createElement('div');
+      holder.innerHTML='<div data-reader-post="2"><div><a href="https://livedoor.blogimg.jp/source/cover.jpg">'+
+        '<img alt="セールの表示について議論" src="/prepared/assets/cover.jpg"></a></div>本人の感想</div>';
+      document.body.append(holder);
+      try{
+        stripArticleFooterJunkDisplay(holder);
+        return [holder.querySelectorAll('img').length,holder.textContent];
+      }finally{holder.remove()}
+    });
+    assert.deepEqual(ordinary,[1,'本人の感想']);
+    console.log('PASS normal photo discussing a sale inside the post',mode);
+    const indent=await page.evaluate(()=>{
+      const test=document.createElement('div');
+      test.innerHTML='<span>見出し<br>欄外'+'　'.repeat(12)+'━━<br>文末</span><span>標準</span><pre>'+'　'.repeat(12)+'</pre>';
+      const original=test.textContent;
+      normalizeReaderArticleSpacing(test);
+      return [original===test.textContent,...[...test.children].map(e=>e.classList.contains('reader-text-wrap'))];
+    });
+    assert.deepEqual(indent,[true,true,false,false]);
+    const screen=await page.evaluate(async()=>{
+      const root=document.querySelector('#article #content');
+      const txt=root.textContent,body=root.querySelector('[data-reader-post]'),meta=root.querySelector('[data-reader-head]');
+      const assertOrder=['古い写真','大きな時計','二ページ目の最初','二ページ目の最後','同じ感想です'].map(x=>txt.indexOf(x));
+      const anchors=[...root.querySelectorAll('a.reader-reference')];
+      const dest=anchors.map(a=>a.hash);
+      const repeated=root.querySelectorAll('.site-feedback-card').length;
+      const style=getComputedStyle(body),h=getComputedStyle(meta);
+      anchors.forEach(a=>a.click());
+      const title=getComputedStyle(document.getElementById('title'));
+      const titleColor=title.webkitTextFillColor||title.color;
+      return {assertOrder,dest,repeated,titleColor,theme:document.documentElement.classList.contains('setting-dark-mode'),
+        overflow:document.documentElement.scrollWidth-innerWidth,inks:[style.color,h.color],
+        strong:!![...root.querySelectorAll('b,strong')].find(x=>x.textContent.includes('強調を保つ')),
+        heads:root.querySelectorAll('[data-reader-head]').length,bodySize:parseFloat(style.fontSize)};
+    });
+    assert.equal(screen.theme,mode==='dark');
+    const ink=screen.titleColor.match(/[0-9]+/g).slice(0,3).map(Number);
+    assert.ok(mode==='light'?Math.max(...ink)<=100:Math.min(...ink)>=200,'reader title against '+mode+' background '+screen.titleColor);
+    assert.ok(screen.assertOrder.every((v,i,a)=>v>=0&&(!i||v>a[i-1])));
+    assert.ok(screen.overflow<=1&&screen.bodySize>=14);
+    assert.equal(screen.strong,true);
+    assert.equal(screen.heads,4);assert.equal(screen.repeated,3);
+    assert.deepEqual(screen.dest,['#reply-1','#comment-1']);
+    const legacy=await page.evaluate(()=>{
+      const stamp='2026/12/23(水) 23:57:48.323 ID:abc123 ';
+      const original=stamp+'次の日にもう一度';
+      const probe=(rows,stats={},host='gossip1.net')=>{
+        const root=document.createElement('template');
+        root.innerHTML='<div data-gossip-reply-unit="1">1 名前 '+original+'</div>'+
+          '<section class="site-feedback-section"><div class="site-feedback-heading">コメント</div>'+
+          rows.map(body=>'<div class="site-feedback-card"><div class="site-feedback-body">'+body+'</div></div>').join('')+'</section>';
+        const comment_stats={kind:'gossip1',marker:'Comment',primary:0,expected:0,marker_items:rows.length,appended:rows.length,...stats};
+        removeLegacyForumCopies(root.content,{original_url:'https://'+host+'/article/12345.html',comment_stats});
+        return [root.content.querySelectorAll('.site-feedback-card').length,root.content.querySelectorAll('.site-feedback-section').length];
+      };
+      return [probe([original]),probe([original,'次の日にもう一度',stamp+'別の感想']),
+        probe([original],{primary:1}),probe([original],{expected:1}),probe([original],{},'example.org'),
+        probe([original+'<a>追記</a>']),probe([original+' https://example.org/image.jpg'])];
+    });
+    assert.deepEqual(legacy,[[0,0],[2,1],[1,1],[1,1],[1,1],[1,1],[1,1]]);
+    const extras=await page.evaluate(()=>{
+      const area=document.createElement('div');
+      const src='https://nwknews.jp/archives/1.html';
+      const link='<a href="https://nwknews.jp/archives/2.html">';
+      const promo=link+'<img><span>今回の読み物を無料で読む</span>'+'<span>装飾</span>'.repeat(9)+'</a>';
+      const user=link+'<img>記事中の参考資料です</a>';
+      area.innerHTML='<div class="t_h">1 番</div><div class="t_b">本物の発言'+promo+user+'</div>'+
+        '<div class="site-feedback-card">'+promo+'</div><div class="article-footer"><ul><li class="article-author"><a href="'+src+'"><img><span>著者</span></a></li></ul></div>';
+      removePublisherNavigation(area,src);
+      const clean=[area.querySelector('.t_b').textContent,area.querySelectorAll('img').length,area.textContent.includes('著者')];
+      area.innerHTML='<aside><a href="/archives/3.html"><img><span><span>別の記事</span></span><span>紹介</span></a></aside>'+
+        '<aside><blockquote>補足説明</blockquote></aside><p>関連資料</p>';
+      removePublisherNavigation(area,'https://itsoku.org/archives/2.html');
+      const note=area.textContent;
+      const summary='<div class="daily-pv-summary-202612"><div class="war-article"><a href="/a">要約</a>'+
+                    '<p class="summary-text">取材の結果と経緯</p></div></div>';
+      area.innerHTML='<article class="main_article"><div class="article_body">'+summary+'</div></article>'+
+          '<footer>'+summary+'</footer>';
+      removePublisherNavigation(area,'https://alfalfalfa.com/archives/2.html');
+      return {clean,note,digest:area.textContent};
+    });
+    assert.deepEqual(extras,{clean:['本物の発言記事中の参考資料です',2,false],note:'補足説明関連資料',digest:'要約取材の結果と経緯'});
+    const intact=await page.evaluate(()=>{
+      const run=html=>{
+        const root=document.createElement('section');
+        root.innerHTML='<p>'+'本文が続きます。'.repeat(36)+'</p>'+html;
+        document.body.append(root);
+        stripDisplayChrome(root);
+        stripArticleFooterJunkDisplay(root);
+        const result=[root.querySelectorAll('[data-reader-post]').length,
+          root.textContent.includes('結びの感想'),root.textContent.includes('ランキングのリンク'),
+          root.querySelectorAll('.prepared-video').length];
+        root.remove();return result;
+      };
+      const seq=Array.from({length:14},(_,i)=>'<div class="reply-meta" data-reader-head="'+(36+i)+'">'+(36+i)+' 名前 日時</div>'+
+        '<div data-reader-post="'+(36+i)+'">'+(i===0?'ADSLの話':i===1?'PR画像の色':i===2?'おすすめ記事':i===13?'結びの感想':'途中の感想')+'</div>').join('');
+      const menu='<div>関連記事</div><a href="/list">ランキングのリンク</a>';
+      return [run(seq),run('<p>ADSLの話</p><p>結びの感想</p>'),
+        run('<p>PRですか</p><p>結びの感想</p>'),
+        run(menu+'<div class="prepared-video"></div><p>結びの感想</p>'),
+        run('<div class="ent_body_p">オススメ記事を読んだ</div><div class="ent_body_p">結びの感想</div>'),
+        run('<div class="reply-meta">1 氏名</div><div data-reader-post="1">結びの感想</div>'+menu)];
+    });
+    assert.deepEqual(intact,[[14,true,false,0],[0,true,false,0],[0,true,false,0],[0,true,false,1],[0,true,false,0],[1,true,false,0]]);
+    await page.close();
+    console.log('PASS final reader',mode,'anchors, emphasis, post order and width');
+  }
+  assert.deepEqual(log.errors,[]);assert.equal(log.external,0);
+  console.log('PASS ARTICLE_QUALITY 32');
+ }finally{await browser.close()}
+}
+main().catch(e=>{console.error(e);process.exitCode=1});
