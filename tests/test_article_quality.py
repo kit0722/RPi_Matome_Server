@@ -510,6 +510,28 @@ class ArticleQuality(unittest.TestCase):
             with self.subTest(element=element),self.assertRaises(ValueError):
                 self.publish(self.a,story()+element)
 
+    def test_prior_image_removal_requeues_without_destroying_the_old_file(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a,pics=1)
+        row=self.row(self.a)
+        body=self.db.bodies/row['body_file']
+        before=body.read_bytes()
+        photo=self.db.save_asset(b'image 0','image/png')['path']
+        missing=self.db.save_asset(b'image 1','image/png')['path']
+        with self.db.connect() as c:self.db._forget_story(c,self.a)
+        with patch.object(store,'REMOVED_IMAGE_SHA256',missing.rsplit('/',1)[1].split('.')[0],create=True):
+            self.assertEqual(self.db.index_existing(),0)
+            self.assertEqual(self.db.completed_count(),0)
+            self.assertEqual(self.row(self.a)['state'],'retry')
+            self.assertEqual(body.read_bytes(),before)
+            with self.assertRaisesRegex(ValueError,'Imgur'):
+                self.publish(self.b,pics=1)
+            self.assertEqual(self.db.completed_count(),0)
+            self.assertTrue(self.db.asset_path(photo).is_file())
+            self.assertTrue(self.db.asset_path(missing).is_file())
+        self.publish(self.b,pics=1)
+        self.assertEqual(self.db.completed_count(),1)
+
     def test_archive_with_failed_required_media_keeps_bytes_but_not_ready(self):
         self.queue(self.a)
         self.publish(self.a,warnings=[dict(media_type='x',required_reply=True,completed=False)])
@@ -1083,6 +1105,63 @@ class ArticleMediaQuality(unittest.TestCase):
         self.server=Mock(CFG={}, Handler=object)
         with patch.dict(sys.modules,server=self.server):
             self.worker=runpy.run_path(str(Path(__file__).resolve().parents[1]/'prepare_worker.py'))
+
+    def test_second_frame_must_be_complete_even_when_first_frame_decodes(self):
+        from PIL import Image
+        data = io.BytesIO()
+        frames = [Image.new('RGB',(28,18),color) for color in ('red','green')]
+        frames[0].save(data, format='GIF', save_all=True, append_images=frames[1:],
+                       duration=[40,80], loop=0, comment=b'not;a;trailer;')
+        check = self.worker['_validate_image_bytes']
+        full = data.getvalue()
+        for valid in (full,full+b'\0\0'):
+            self.assertEqual(check(valid,'image/gif',external=True),(28,18))
+        for damaged in (full[:-1],full[:-5],full[:-10]+b';'):
+            with self.subTest(length=len(damaged)),self.assertRaises(ValueError):
+                check(damaged,'image/gif',external=True)
+
+    def test_heartlog_first_response_cannot_substitute_a_jpeg_poster(self):
+        from PIL import Image
+        cache = self.worker['cache_media']
+        photo = io.BytesIO()
+        Image.new('RGB',(161,81)).save(photo,format='JPEG')
+        animated = io.BytesIO()
+        Image.new('P',(60,48)).save(animated,format='GIF')
+        source = 'https://example.test/animation.GIF?z=1'
+        article = 'https://blog.livedoor.jp/love120331/archives/123.html'
+        fetch = self.server.get_cached_or_fetch
+        fetch.side_effect = [(photo.getvalue(),{'content_type':'image/jpeg'},True),
+                             (animated.getvalue(),{'content_type':'image/jpeg'},False)]
+        with tempfile.TemporaryDirectory() as tmp,patch.dict(cache.__globals__,STORE=store.ReadyStore(tmp)):
+            good = cache(source,'image',article)
+            self.assertEqual((good['mime'],good['width'],good['height']),('image/gif',60,48))
+            self.assertEqual([c.kwargs['force'] for c in fetch.call_args_list],[False,True])
+            self.assertEqual(cache(source,'image',article)['path'],good['path'])
+            self.assertEqual(fetch.call_count,2)
+            self.server.invalidate_cache.assert_called_once_with(source)
+
+    def test_verified_removal_retries_once_and_never_accepts_the_error_image(self):
+        from PIL import Image
+        cache = self.worker['cache_media']
+        payload = io.BytesIO()
+        Image.new('RGB',(161,81),'green').save(payload,format='PNG')
+        link = 'https://i.imgur.com/example.png'
+        body = payload.getvalue()
+        fetch = self.server.get_cached_or_fetch
+        fetch.return_value = body,{'content_type':'image/png'},True
+        with tempfile.TemporaryDirectory() as tmp,patch.dict(cache.__globals__,STORE=store.ReadyStore(tmp)):
+            original = cache(link,'image')
+            self.assertEqual(original['width'],161)
+            fetch.reset_mock()
+            with patch.dict(cache.__globals__, REMOVED_IMAGE_BYTES=len(body),
+                            REMOVED_IMAGE_SHA256=hashlib.sha256(body).hexdigest()):
+                with self.assertRaisesRegex(ValueError,'Imgur'):
+                    cache(link,'image')
+                self.assertEqual([c.kwargs['force'] for c in fetch.call_args_list],[False,True])
+                self.assertEqual(self.server.invalidate_cache.call_count,2)
+                db = cache.__globals__['STORE']
+                self.assertFalse(db.known_asset(link))
+                self.assertTrue(db.asset_path(original['path']).is_file())
 
     def test_size_reuses_validated_headers_and_recognizes_camera_rotation(self):
         from PIL import Image

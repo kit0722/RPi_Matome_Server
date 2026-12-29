@@ -11,15 +11,20 @@ function preserveAssetSize(img) {
   const dims=preparedSizes.get(key);
   if(dims)img.dataset.preparedSize=dims;
 }
+function registerPreparedImage(path){
+  if(removedReaderImage(path))throw new Error('Imgurが元画像の代わりに削除案内を返しました');
+  preparedAssets.add(path);
+  return path;
+}
 async function prepareAsset(raw, kind='image') {
   const value = String(raw || '');
   if (!value) throw new Error('必要メディアのURLがありません');
-  if (value.startsWith('/prepared/assets/')) { preparedAssets.add(value); return value; }
+  if (value.startsWith('/prepared/assets/')) return registerPreparedImage(value);
   let url = value;
   if (!url.startsWith('data:')) {
     const u = new URL(url, location.href);
     if (u.pathname === '/api/proxy') url = u.searchParams.get('url') || url;
-    else if (u.pathname.startsWith('/prepared/assets/')) { preparedAssets.add(u.pathname); return u.pathname; }
+    else if (u.pathname.startsWith('/prepared/assets/')) return registerPreparedImage(u.pathname);
   }
   if (!preparedRequests.has(url)) {
     const request=(async () => {
@@ -28,9 +33,9 @@ async function prepareAsset(raw, kind='image') {
       });
       const data = await res.json();
       if (!res.ok || !data.path) throw new Error(data.error || 'メディア取得失敗');
+      registerPreparedImage(data.path);
       if([data.width,data.height].every(n=>Number.isInteger(n)&&n>0&&n<=32768))
         preparedSizes.set(data.path,data.width+'x'+data.height);
-      preparedAssets.add(data.path);
       return data.path;
     })();
     // Encoded GIFs can occupy hundreds of MB across one long article.
@@ -626,6 +631,7 @@ async function prepareSnapshot(info) {
     ].filter(Boolean);
     let chosen = null;
     let lastError = null;
+    let requestedGif = '';
 
     // v0.1.181: HeartLog uses a static JPG thumbnail inside <a href="...gif">.
     // Do not depend on generic animation probing here. The wrapping .gif URL is the
@@ -636,6 +642,7 @@ async function prepareSnapshot(info) {
       const linked = (host === 'blog.livedoor.jp' && /\/love120331\//.test(new URL(info.finalUrl || requestedUrl || location.href).pathname))
         ? (typeof linkedGifUrl === 'function' ? linkedGifUrl(img) : '') : '';
       if (linked) {
+        requestedGif = linked;
         const animated = await prepareAsset(linked);
         const rawPoster = img.getAttribute('src') || img.getAttribute('data-src') || img.getAttribute('data-original') || '';
         let poster = '';
@@ -674,7 +681,10 @@ async function prepareSnapshot(info) {
         break;
       } catch (e) { lastError=e; }
     }
-    if(chosen && lastError && img.dataset.readerSources){
+    if(requestedGif && !chosen?.animatedImage){
+      warnings.push({media_type:'gif',failed_url:requestedGif,required_reply:true,
+        reason:'元のGIFを取得できません。静止画だけでは未完了です',completed:false});
+    }else if(chosen && lastError && img.dataset.readerSources){
       warnings.push({media_type:'image-alternate',failed_url:candidates[0]||'',
         reason:'第一候補の画像を取得できないため別の解像度を使用',completed:true});
     }

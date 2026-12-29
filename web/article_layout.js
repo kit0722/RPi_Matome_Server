@@ -1845,3 +1845,34 @@ function labelReaderTables(root){
       }
   }
 }
+
+// Content-addressed copy of the verified 503-byte Imgur removal image.
+// Never make a decision from the host, a file extension or dimensions.
+const removedReaderAsset='/prepared/assets/9b5936f4006146e4e1e9025b474c02863c0b5614132ad40db4b925a10e8bfbb9.';
+function removedReaderImage(value){
+  return typeof value==='string' && value.startsWith(removedReaderAsset);
+}
+function repairStoredImageNotices(root){
+  // Old caches are immutable. Keep both surrounding links and all text,
+  // and prefer a usable animation if the missing item is only a poster.
+  for(const img of root.querySelectorAll('img[src^="'+removedReaderAsset+'"],img[data-prepared-gif^="'+removedReaderAsset+'"]')){
+    const gif=img.dataset.preparedGif;
+    const src=img.getAttribute('src');
+    if(removedReaderImage(src) && /^\/prepared\/assets\/[a-f0-9]{64}\.(?:gif|webp|png)$/.test(gif||'') && !removedReaderImage(gif)){
+      img.setAttribute('src',gif);
+      img.dataset.preparedPoster=gif;
+      continue;
+    }
+    const note=root.ownerDocument.createElement('span');
+    note.className='prepared-image-fallback';
+    if(removedReaderImage(gif) && src && !removedReaderImage(src)){
+      delete img.dataset.preparedGif;
+      delete img.dataset.gifClickMode;
+      note.textContent='配信元にアニメーションがありません';
+      img.after(note);
+    }else{
+      note.textContent='配信元に画像がありません';
+      img.replaceWith(note);
+    }
+  }
+}

@@ -8,6 +8,7 @@ async function loadPreparedArticle() {
   originalLink.href=article.original_url || requestedUrl;
   metaEl.textContent=[siteName,'公開 '+new Intl.DateTimeFormat('ja-JP',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(article.ready_time))].filter(Boolean).join('　');
   contentEl.innerHTML=readerMediaMarkup(article.html);
+  repairStoredImageNotices(contentEl);
   for (const card of contentEl.querySelectorAll('.youtube-inline-card[data-youtube-id]')) {
     card.querySelector('button')?.addEventListener('click',()=>{
       const frame=document.createElement('iframe');frame.className='youtube-inline-frame';

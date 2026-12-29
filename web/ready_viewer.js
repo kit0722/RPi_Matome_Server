@@ -2192,6 +2192,7 @@ async function loadPreparedArticle() {
   // Build in an inert template first.  Browser engines cannot start fetching original images
   // before mobile URLs/loading hints are installed, which avoids wasted data and speeds first paint.
   const template=document.createElement('template');template.innerHTML=readerMediaMarkup(article.html);
+  repairStoredImageNotices(template.content);
   removeLegacyForumCopies(template.content,article);
   if(typeof cleanStoredArticleLinks==='function')cleanStoredArticleLinks(template.content,article.original_url||requestedUrl);
   // Existing cached snapshots may include a publisher's preload, CSS or tracking

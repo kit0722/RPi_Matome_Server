@@ -1702,6 +1702,37 @@ async function main(){
     assert.deepEqual(tables[2].slice(2),['table-cell','none',true,'案内はこちらを参照',true,1,'rgba(0, 0, 0, 0)',true]);
     passed('PASS reuse native columns on tablet and preserve media tables, spans, prose and single-row layouts');
   }
+  const missingImage=await p.evaluate(async()=>{
+    const gone='/prepared/assets/9b5936f4006146e4e1e9025b474c02863c0b5614132ad40db4b925a10e8bfbb9.png';
+    const original=gone.replace('9b5936','9b5937');
+    const loop=original.replace('.png','.gif');
+    const host=document.createElement('template');
+    const saved='<span data-reader-post="7">前<a href="https://i.imgur.com/old.png"><img src="'+gone+'"></a>後</span>'+
+      '<img width="161" height="81" src="'+original+'"><img src="'+gone+'" data-prepared-gif="'+loop+'">'+
+      '<img src="'+original+'" data-prepared-gif="'+gone+'" data-gif-click-mode="1">';
+    host.innerHTML=saved;
+    repairStoredImageNotices(host.content);
+    const once=host.innerHTML;
+    repairStoredImageNotices(host.content);
+    const targets=[...host.content.querySelectorAll('img')].map(x=>x.getAttribute('src'));
+    const old=window.fetch;
+    const oldSet=preparedAssets.has(gone);
+    const thrown=[];
+    try{
+      window.fetch=async()=>new Response(JSON.stringify({path:gone,width:161,height:81}));
+      for(const s of [gone,location.origin+gone,'https://example.test/missing-image.png']){
+        try{await prepareAsset(s);thrown.push(false);}catch(e){thrown.push(String(e).includes('Imgur'));}
+      }
+      return [once===host.innerHTML,!once.includes(gone),targets.join()=== [original,loop,original].join(),
+              host.content.querySelectorAll('.prepared-image-fallback').length,
+              host.content.querySelector('[data-reader-post]').textContent,
+              host.content.querySelector('a').getAttribute('href'),thrown,!oldSet&&!preparedAssets.has(gone)];
+    }finally{window.fetch=old;}
+  });
+  assert.deepEqual(missingImage.slice(0,6),[true,true,true,2,'前配信元に画像がありません後','https://i.imgur.com/old.png']);
+  passed('PASS identify old removal notices without hiding ordinary same-sized photos, animation, links or replies');
+  assert.deepEqual(missingImage.slice(6),[[true,true,true],true]);
+  passed('PASS decline cached and newly fetched removal notices before they become article assets');
   const firstMedia=await p.evaluate(()=>{
     const sample=document.implementation.createHTMLDocument('').body;
     const path='video.twimg.com/ext_tw_video/1111938474/pu/vid/avc1/640x320/EN-57.mp4';
@@ -2449,7 +2480,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,123,'article quality check count');
+  assert.equal(completed.size,125,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

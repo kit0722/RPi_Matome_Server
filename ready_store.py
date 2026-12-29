@@ -148,6 +148,15 @@ def _topic_match(norm_a, norm_b, protect_important=True):
 MAX_RETRY_ATTEMPTS = 5
 RETRY_BASE_SECONDS = 15
 RETRY_MAX_SECONDS = 300
+# The exact bytes were verified against saved files and the service's
+# removal notice. Other PNGs with identical dimensions are valid photos.
+REMOVED_IMAGE_SHA256 = '9b5936f4006146e4e1e9025b474c02863c0b5614132ad40db4b925a10e8bfbb9'
+
+
+def is_removal_asset(path):
+    return isinstance(path, str) and path.startswith('/prepared/assets/'+REMOVED_IMAGE_SHA256+'.')
+
+
 ASSET_RE = re.compile(r"^/prepared/assets/([a-f0-9]{64}\.[a-z0-9]{1,8})$")
 
 
@@ -213,7 +222,9 @@ class _StoryText(HTMLParser):
                 self.visual = True
             if tag == 'img':
                 path = a.get('data-prepared-gif') or a.get('src')
-                if path and ASSET_RE.fullmatch(path):
+                if is_removal_asset(path):
+                    self.missing += 1
+                elif path and ASSET_RE.fullmatch(path):
                     self.images.add(path)
             if 'prepared-image-fallback' in cls:
                 self.missing += 1
@@ -2115,6 +2126,8 @@ class ReadyStore:
             snapshot=dict(snapshot,quality=quality)
         snapshot=dict(snapshot,html=markup)
         assets = set(snapshot.get('assets') or [])
+        if any(is_removal_asset(path) for path in assets):
+            raise ValueError('記事品質: Imgurの削除案内は画像の再取得が必要です')
         if snapshot.get('thumb') not in assets:
             raise ValueError('thumbnail not prepared')
         # Serialized DOM cannot retain live proxies, blob URLs, scripts or remote src attributes.

@@ -19,6 +19,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import server
+from ready_store import REMOVED_IMAGE_SHA256
 
 STORE = server.READY
 MAX_MEDIA = int(server.CFG.get('prepare_max_media_mb', 256))*1024**2
@@ -169,6 +170,44 @@ def maintain_completed():
     STORE.acknowledge_raw_gc(urls)
 
 
+def _check_gif_blocks(data):
+    """Walk GIF block lengths without decoding every animation frame on the Pi.
+
+    Pillow's GIF verify() accepts a complete first frame followed by a
+    truncated second frame. A ';' in compressed image data isn't a trailer.
+    """
+    n = len(data)
+    def table_length(flags):
+        return (6 << (flags & 7)) if flags & 128 else 0
+    pos = 13 + table_length(data[10])
+    image = False
+    while pos < n:
+        kind = data[pos]
+        pos += 1
+        if kind == 0x3b and image:
+            return  # Ignore padding after a complete trailer.
+        if kind == 0x2c and pos + 9 < n:
+            pos += 10 + table_length(data[pos+8])  # descriptor, local palette and code size
+            if pos >= n or not data[pos]:
+                break
+            image = True
+        elif kind == 0x21:
+            pos += 1  # extension label
+        elif kind == 0x00:
+            continue  # padding used by some encoders
+        else:
+            break
+        while pos < n:
+            size = data[pos]
+            pos += 1 + size
+            if not size:
+                break
+    raise ValueError('GIF画像の末尾またはフレームが欠落しています')
+
+
+REMOVED_IMAGE_BYTES = 503
+
+
 def _validate_image_bytes(body,mime, *, external=False):
     """Reject cached HTML/error payloads and corrupt common image formats before persistence."""
     mime=(mime or '').split(';',1)[0].strip().lower()
@@ -177,6 +216,10 @@ def _validate_image_bytes(body,mime, *, external=False):
             head.startswith(b'<?xml') and mime not in ('image/svg+xml',) or
             mime.startswith('text/') or mime in ('application/json','application/problem+json')):
         raise ValueError('画像URLがHTML/エラー応答を返しました')
+    if len(body or b'') == REMOVED_IMAGE_BYTES:
+        import hashlib
+        if hashlib.sha256(body).hexdigest() == REMOVED_IMAGE_SHA256:
+            raise ValueError('Imgurが元画像の代わりに削除案内を返しました')
     if not mime.startswith('image/'):
         raise ValueError('必要メディアの種別が不正です: '+mime)
     if mime=='image/svg+xml':
@@ -189,6 +232,8 @@ def _validate_image_bytes(body,mime, *, external=False):
         from PIL import Image
         try:
             with Image.open(io.BytesIO(body)) as im:
+                if im.format == 'GIF':
+                    _check_gif_blocks(body)
                 w,h=im.size
                 # Dimensions used for the reader come from this verified
                 # asset, never the potentially tiny lazy-load placeholder.
@@ -281,6 +326,8 @@ def cache_media(url, kind, article=''):
                 if heartlog_gif and body[:6] in (b'GIF87a',b'GIF89a'):
                     mime='image/gif'
                 try:
+                    if heartlog_gif and body[:6] not in (b'GIF87a',b'GIF89a'):
+                        raise ValueError('GIFのリンクから元のGIFを取得できません')
                     size=_validate_image_bytes(body,mime,external=True)
                     last=None;break
                 except Exception as e:
