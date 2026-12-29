@@ -6175,10 +6175,6 @@ function findFollowingJin115Stop(marker, doc) {
   return null;
 }
 
-function normalizeTailSignature(s) {
-  return cleanText(s || '').replace(/[\s　]+/g, '').replace(/[!！?？。、・:：]/g, '').slice(0, 180);
-}
-
 function removeJin115TailLinkAds(container, base="") {
   if (!container) return;
 
@@ -6355,29 +6351,15 @@ function restoreJin115ReactionTail(container, rawDoc, base) {
   const tailMedia = tail.querySelectorAll('img,picture,pre,blockquote,table,iframe').length;
   if (tailText.length < 20 && tailMedia === 0) return;
 
-  const existingText = cleanText(container.textContent);
-  const sig = normalizeTailSignature(tailText);
-  const existingNorm = normalizeTailSignature(existingText);
-
-  // 反応欄の先頭が既存本文に含まれている場合は、重複するテキスト箱を削り、
-  // 画像/AAだけ不足しているケースを補う。
-  if (sig && existingText.replace(/[\s　]+/g, '').includes(sig.slice(0, Math.min(80, sig.length)))) {
-    const currentImgs = new Set([...container.querySelectorAll('img')].map(img => rawImageUrl(img, base)).filter(Boolean));
-    const mediaOnly = document.createElement('section');
-    mediaOnly.className = 'jin-reaction-tail jin-reaction-media-only';
-    for (const el of tail.querySelectorAll('img,pre')) {
-      if (el.tagName === 'IMG') {
-        const src = rawImageUrl(el, base);
-        if (!src || currentImgs.has(src)) continue;
-        currentImgs.add(src);
-      }
-      mediaOnly.appendChild(el.cloneNode(true));
-    }
-    if (mediaOnly.childNodes.length) container.appendChild(mediaOnly);
-    return;
+  // The beginning can be identical while a later reaction, reference or
+  // illustration is missing. Compare the full ordered fragment.
+  const currentImgs=new Set([...container.querySelectorAll('img')].map(img=>rawImageUrl(img,base)).filter(Boolean));
+  for(const img of tail.querySelectorAll('img')){
+    const src=rawImageUrl(img,base);
+    if(src&&currentImgs.has(src))img.remove();
   }
-
   container.appendChild(tail);
+  mergeJinReactions(container);
 }
 
 
@@ -9548,6 +9530,7 @@ async function extractArticle() {
     restoreArticleTweets(contentEl,doc,finalUrl);
   }
   const jinPostIds=PREPARING&&restoreJin115NestedPosts(contentEl,doc,finalUrl);
+  if(isJin115Url(finalUrl))removePublisherNavigation(contentEl,finalUrl);
   if(!PREPARING)appendReaderFeedback(contentEl,feedbackPages);
   if (PREPARING) return await prepareSnapshot({title,finalUrl,date,feedbackPages,threadRecords,forumRef,structured:!!structured,jinPostIds,newsPostIds:quotedNews?.ids,kanasoku,
     thumb:metaContent(doc,['meta[property="og:image"]','meta[name="twitter:image"]'])});

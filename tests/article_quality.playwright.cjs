@@ -453,6 +453,117 @@ async function main(){
   });
   assert.deepEqual(sizes,[null,'209x353',null]);
   passed('PASS reserve the intrinsic size only from verified local media for a GIF with a different poster');
+  const publicity=await p.evaluate(()=>{
+    const label='中間おすすめ記事（記事の続きは下にあります）';
+    const box='https://newmofu.doorblog.jp/archives/8.html?url=9';
+    const links='<a href="'+box+'">他の記事への誘導1</a><a href="https://2ch-c.net/?gt=1&amp;eid=10">他の記事への誘導2</a>';
+    const mid='<span><span><b>'+label+'</b></span></span><br><div class="t_h t_i">'+links+'</div>';
+    const page='<div class="t_b">投稿の前半'+mid+'投稿後半です。</div>'+
+      '<div class="t_b">次の投稿です。</div><div class="site-feedback-card">'+mid+'</div>';
+    function run(host,html){
+      const root=document.createElement('article');
+      root.innerHTML=html;
+      const before=root.textContent;
+      for(let i=0;i<2;i++)removePublisherNavigation(root,'https://'+host+'/archives/12.html');
+      return [root.firstElementChild?.textContent||'',root.querySelectorAll('a').length,
+        root.lastElementChild?.textContent||'',root.querySelectorAll('img').length,before===root.textContent];
+    }
+    const chosen=run('akb48matomemory.com',page);
+    const samples=[
+      ['news4vip.livedoor.biz','<div><h5>コメントの投稿</h5></div>'],
+      ['watch2chan.com','<article><div><div>人気記事画像RSS</div></div></article>'],
+      ['anihatsu.com','<article><div>おすすめサイトの人気記事</div></article>'],
+      ['openworldnews.net','<section><h3>📌関連記事</h3></section>'],
+      ['world-fusigi.net','<div class="out_link"><p>こんな記事も読まれています！</p></div>'],
+      ['kasemato.net','<article><h3><font>こちらもおすすめ！</font></h3></article>'],
+      ['news30over.com','<div><p class="honjitsu">本日注目の話題！</p></div>']
+    ];
+    const modules=samples.map(([host,code])=>{
+      const quote='<blockquote>'+code+'</blockquote>';
+      const result=run(host,code+quote);
+      return !result[0]&&result[2].length>0&&run(host,'<div data-reader-post="1">'+code+'</div>')[4]&&
+        run('unrelated.test',code)[4]&&run(host,'<div class="site-feedback-card">'+code+'</div>')[4];
+    });
+    const common='同じ語句を使った反応であっても、複数人の投稿や記事の続きは残す。'.repeat(4);
+    const later='後半に初めて登場する本文';
+    const tail='<section class="jin-reaction-tail"><p>'+common+'</p><p>'+later+
+       '</p><a href="https://example.test/2">欠けていた出典</a><img data-src="2.png"></section>';
+    const root=document.createElement('div');
+    root.innerHTML='<p>'+common+'</p><p>'+common+'</p>'+tail;
+    mergeJinReactions(root);
+    const recovered=[root.textContent.split(common).length-1,root.textContent.includes(later),
+      root.querySelectorAll('img').length,root.querySelector('a')?.textContent];
+    const pair=n=>'<font><b>定型の案内'+n+'</b></font><br><b><a href="https://jin115.com/archives/'+n+
+      '.html">ほかの記事へのリンクだけを含む連続した定型の案内です</a></b><br>';
+    const footer=pair(1)+pair(2)+pair(3);
+    const old=run('jin115.com','<p>本文</p>'+footer+'<blockquote>'+footer+'</blockquote>');
+    return {modules,chosen:[chosen[0],chosen[1],chosen[2].includes(label)],other:run('x.test',page)[4],
+      editorial:run('akb48matomemory.com',page.replaceAll('?url=9',''))[4],
+      recovered,kept:[old[0],old[1],run('jin115.com',pair(1))[1]]};
+  });
+  assert.deepEqual(publicity.chosen,['投稿の前半投稿後半です。',2,true]);
+  assert.ok(publicity.other&&publicity.editorial);
+  passed('PASS remove only the scoped in-reply recommendation bundle and keep the same words and links in reader comments');
+  assert.deepEqual(publicity.modules,Array(7).fill(true));
+  passed('PASS remove publisher widgets on seven article layouts while preserving the same phrases inside posts and quotes');
+  assert.deepEqual(publicity.recovered,[2,true,1,'欠けていた出典']);
+  passed('PASS preserve a distinct reaction, picture and citation after repeated lead text without merging equal reader replies');
+  assert.deepEqual(publicity.kept,['本文',3,1]);
+  passed('PASS suppress a repeated related footer without stripping sources in quotes or an isolated article link');
+  const legacyBoxes=await p.evaluate(()=>{
+    function run(host,html,source=false){
+      const root=source?document.implementation.createHTMLDocument(''):document.createElement('article');
+      (source?root.body:root).innerHTML=html;
+      for(let i=0;i<2;i++)removePublisherNavigation(root,'https://'+host+'/archives/28.html');
+      return [(source?root.body:root).textContent,root.querySelectorAll('.reader-editor-heading').length,
+              root.querySelectorAll('img').length,root.querySelectorAll('a').length];
+    }
+    const byline='<div>1001: <span>以下名無しさんに代わりまして管理人がお伝えします</span>'+
+      '<span>2026/12/27(？) 12:00:00 ID:234</span></div>';
+    const heading='<span><b>現在よく読まれている記事：</b></span>';
+    const first=byline+'<br>管理人の見解<img src="chart.png">';
+    const second=byline+'<br><!-- footer -->'+heading;
+    const publisher='kasemato.net';
+    const result=run(publisher,first+second+'<div class="site-feedback-card">'+second+'</div>');
+    const noise='<div class="check"><div class="rsslink">'+'<b>☆<br></b>'.repeat(47)+
+      '<div data-reader-post="1">'+'★<br>'.repeat(5)+'最初のレス<img src="image.png"></div></div></div>';
+    const id='inazumanews2.com';
+    const author='<span>1001</span><span>：</span><div><span><b>おすすめ記事をお送りします</b></span></div>'+
+      '<span>202X/XX/XX(X) 00:00:.00 ID:000</span>';
+    const post='<div class="t_b">'+author+'本文</div>';
+    const url='https://www.amazon.co.jp/dp/14?tag=test';
+    const link=text=>'<a href="'+url+'">'+text+'</a>';
+    const sale='<div><p>'+link('作品の名前')+'</p><p>価格: ￥1200</p><p>ポイント: 50 (4%)pt</p><p>'+link('Amazonで見る')+'</p></div>';
+    const art=sale.replace('価格: ￥1200','自分が読んで気づいたこと').replace('ポイント: 50 (4%)pt','後半も紹介する。');
+    const product='https://www.amazon.co.jp/gp/product/14?tag=test&amp;creativeASIN=14&amp;linkId=8';
+    const vip='<div><a href="'+product+'">作品</a><a href="/nsq.html">別の記事</a></div>';
+    const shelf='<blockquote><span>'+link('<img src="cover.png">')+'</span><span>'+link('作品名')+
+      '</span><span>'+link('購入')+'</span></blockquote>';
+    const inArticle=sale+art+'<div data-reader-post="1">'+sale+'</div>';
+    const inQuote=vip+'<blockquote>'+vip+'</blockquote>';
+    return {before:[run(publisher,inArticle,true)[3],run('news4vip.livedoor.biz',inQuote,true)[3]],
+      byline:[result[0].split('1001:').length-1,result[0].includes('管理人の見解'),...result.slice(1)],
+      stars:run(id,noise),elsewhere:run('example.test',noise)[0].startsWith('☆'),
+      plain:run(id,'☆<br>'.repeat(4)+'評価')[0],
+      end:run('akb48matomemory.com',author+post)[0]===run('akb48matomemory.com',post)[0],
+      comment:run('akb48matomemory.com',post)[0].includes('1001'),
+      sale:run(publisher,inArticle),
+      vip:run('news4vip.livedoor.biz',inQuote),
+      shelf:run('lifehack2ch.livedoor.biz',shelf+'<div class="comment-body">'+shelf+'</div>')};
+  });
+  assert.deepEqual(legacyBoxes.byline,[2,true,1,1,0]);
+  passed('PASS keep a real editorial byline with its picture and a reader quote; drop only the matching sponsored heading');
+  assert.deepEqual(legacyBoxes.stars,['★★★★★最初のレス',0,1,0]);
+  assert.ok(legacyBoxes.elsewhere&&legacyBoxes.plain==='☆☆☆☆評価');
+  passed('PASS delete the empty RSS feed prefix and preserve stars in the first post, short ratings and other sites');
+  assert.ok(legacyBoxes.end&&legacyBoxes.comment);
+  passed('PASS delete the placeholder date and split footer banner only outside actual posts');
+  assert.deepEqual(legacyBoxes.before,[4,2]);
+  assert.deepEqual(legacyBoxes.sale,[
+    '作品の名前自分が読んで気づいたこと後半も紹介する。Amazonで見る作品の名前価格: ￥1200ポイント: 50 (4%)ptAmazonで見る',0,0,0]);
+  assert.deepEqual(legacyBoxes.vip,['作品別の記事',0,0,1]);
+  assert.deepEqual(legacyBoxes.shelf,['作品名購入',0,1,3]);
+  passed('PASS distinguish three stored affiliate card structures from editorial text and quoted products');
   const hiddenAssembly=await p.evaluate(()=>{
     const frame=document.createElement('article');
     frame.hidden=true;
@@ -1554,8 +1665,8 @@ async function main(){
   await savedClip(true);
   passed('PASS cached layout still binds one muted no-preload fallback in the Pi viewer');
   assert.deepEqual(log.errors,[]);assert.equal(log.external,0);
-  assert.equal(completed.size,72,'article quality check count');
-  console.log('PASS ARTICLE_QUALITY 72');
+  assert.equal(completed.size,80,'article quality check count');
+  console.log('PASS ARTICLE_QUALITY 80');
  }finally{await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

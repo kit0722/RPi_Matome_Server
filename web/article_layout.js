@@ -244,6 +244,298 @@ function unlinkShopTargets(root,base){
 }
 
 const preservedBookLists=new WeakSet();
+// The publisher provides both a main fragment and a recovery fragment.
+// Only remove text from our own recovery fragment. Match whole text nodes
+// monotonically so identical reactions by two readers stay in the article.
+function mergeJinReactions(root){
+  const compact=s=>s.normalize('NFC').replace(/[\s\u00ad\u200b-\u200f\ufeff]+/gu,'');
+  const skip='.site-feedback-section,.site-feedback-card,.jin-reaction-tail,.comment-body,script,style,button';
+  const doc=root.ownerDocument||document;
+  for(const tail of root.querySelectorAll('section.jin-reaction-tail')){
+    if(tail.closest('.site-feedback-card,[data-reader-post],pre,code'))continue;
+    const before=e=>!!(e.compareDocumentPosition(tail)&Node.DOCUMENT_POSITION_FOLLOWING)&&!e.closest(skip);
+    const existing=new Set([...root.querySelectorAll('a[href]')].filter(before).map(a=>a.getAttribute('href')));
+    let main='',node;
+    const original=doc.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+    while((node=original.nextNode())){
+      if(tail.contains(node))break;
+      if(!node.parentElement?.closest(skip))main+=compact(node.data);
+    }
+    if(main.length<60)continue;
+    const seen=[],anchors=new Set(),more=doc.createTreeWalker(tail,NodeFilter.SHOW_TEXT);
+    let cursor=0,length=0;
+    while((node=more.nextNode())){
+      const t=compact(node.data);if(!t)continue;
+      if(node.parentElement.closest('pre,code,button,.site-feedback-card,.x-static-card,.instagram-static-card,.prepared-video,[data-reader-post]'))continue;
+      const link=node.parentElement.closest('a[href]');
+      if(link&&!existing.has(link.getAttribute('href')))continue;
+      const index=main.indexOf(t,cursor);
+      if(index<0)continue;
+      if(link)anchors.add(link);
+      seen.push(node);length+=t.length;cursor=index+t.length;
+    }
+    // Require enough context, even when the remainder is a single reply.
+    if(length<60||seen.length===1&&length<100&&compact(tail.textContent).length!==length)continue;
+    for(const part of seen)part.remove();
+    const keep='picture,img,pre,iframe,video,table,.prepared-video,.x-static-card,.instagram-static-card,.site-feedback-card,[data-reader-post]';
+    for(const a of anchors)if(!compact(a.textContent)&&!a.querySelector(keep))a.remove();
+    if(!compact(tail.textContent)&&!tail.querySelector(keep+',a[href]'))tail.remove();
+  }
+}
+
+function trimJinFooter(root,url,href,protectedText){
+  const prev=e=>{
+    let p=e.previousElementSibling;
+    while(p?.matches('br'))p=p.previousElementSibling;
+    return p;
+  };
+  const pairs=new Map();
+  for(const a of root.querySelectorAll('b > a[href]:only-child')){
+    const u=href(a);
+    if(u?.hostname.replace(/^www\./,'')!=='jin115.com'||u.pathname===url.pathname||
+       !/^\/archives\/\d+\.html$/.test(u.pathname)||a.closest(protectedText+',.jin-reaction-tail')||
+       a.querySelector('img,video,iframe')||a.textContent.trim().length<20)continue;
+    const card=a.parentElement,h=prev(card);
+    if(!h?.matches('font')||!h.querySelector(':scope > b:only-child')||
+       h.querySelector('a,video,iframe,img,pre')||card.textContent.trim()!==a.textContent.trim()||
+       h.textContent.trim().length>52)continue;
+    const group=card.parentElement;
+    if(!pairs.has(group))pairs.set(group,[]);
+    pairs.get(group).push({card,h});
+  }
+  // The footer repeats three label + headline pairs. A single related
+  // source inside a paragraph, reaction or blockquote is left intact.
+  for(const group of pairs.values()){
+    for(let i=2;i<group.length;i++){
+      const rows=group.slice(i-2,i+1);
+      if(prev(rows[2].h)!==rows[1].card||prev(rows[1].h)!==rows[0].card)continue;
+      for(const {card,h} of rows){card.remove();h.remove();}
+    }
+  }
+}
+
+// Publisher controls sometimes outlive their script, frame or list. Match
+// the component on the original document. On older classless snapshots
+// require the same host, a standalone label and no message or media.
+function trimPublisherControls(root,url,host,href,posts,safe){
+  const protectedText=safe+','+posts+',blockquote,.t_h,.reply-meta,[data-reader-head]';
+  const payload=protectedText+',video,img,picture,iframe,.prepared-video,.youtube-inline-card';
+  const short=e=>e.textContent.replace(/[\s\u00a0]+/g,'').trim();
+  const prune=(sel,test)=>{
+    for(const el of root.querySelectorAll(sel)){
+      if(!el.closest(protectedText)&&!el.querySelector(payload)&&test(el))el.remove();
+    }
+  };
+  const heading=(sel,pattern)=>prune(sel,e=>pattern.test(short(e))&&!e.querySelector('a[href]'));
+  const owned=a=>href(a)?.hostname.replace(/^www\./,'')===host;
+  if(host==='jin115.com'){
+    mergeJinReactions(root);
+    trimJinFooter(root,url,href,protectedText);
+  }
+  // Older Pi snapshots may have already lost the publisher's class names.
+  // Match intact card structure and destinations *before* unlinking tracking
+  // targets. A lone product name in prose is not evidence of a widget.
+  const shopTarget=a=>{
+    const u=href(a);
+    return /^(?:www\.)?amazon\.co\.jp$/.test(u?.hostname)&&u.searchParams.has('tag')?u:null;
+  };
+  if(host==='news4vip.livedoor.biz'){
+    for(const a of root.querySelectorAll('div > a[href*="amazon.co.jp"]')){
+      const u=shopTarget(a);
+      if(!u||a.closest(protectedText)||!u.pathname.startsWith('/gp/product/')||
+         !u.searchParams.has('creativeASIN')||!u.searchParams.has('linkId')||a.querySelector(payload))continue;
+      const div=a.parentElement;
+      const anchor=div.querySelector('a[href*="/nsq.html"]');
+      if(anchor&&owned(anchor)&&href(anchor).pathname==='/nsq.html'&&
+         div.querySelectorAll('a[href]').length===2&&!div.querySelector(payload)&&
+         short(div)===short(a)+short(anchor))div.remove();
+    }
+  }
+  if(host==='kasemato.net'||host==='lifehack2ch.livedoor.biz'){
+    const quoted=host==='lifehack2ch.livedoor.biz';
+    for(const a of root.querySelectorAll(quoted?'blockquote span a[href*="amazon.co.jp"]':'div p a[href*="amazon.co.jp"]')){
+      const u=shopTarget(a);
+      if(!u||a.closest(safe+','+posts)||!root.contains(a))continue;
+      const box=quoted?a.closest('blockquote'):a.parentElement.parentElement;
+      if(!box||box.querySelector(safe+','+posts+',video,iframe,pre,.prepared-video,blockquote'))continue;
+      const pair=[...box.querySelectorAll('a[href]')],imgs=[...box.querySelectorAll('img')];
+      if(pair.length!==(quoted?3:2)||pair.some(link=>shopTarget(link)?.pathname!==u.pathname))continue;
+      if(quoted){
+        if(imgs.length!==1||!pair[0].contains(imgs[0])||short(box)!==pair.map(short).join('')||
+           !pair.every(link=>link.parentElement.matches('span')))continue;
+      }else{
+        const lines=Array.from(box.querySelectorAll(':scope > p'));
+        if(imgs.length||lines.length!==4||short(box).length>250||short(box)!==lines.map(short).join('')||
+           !pair.every((link,i)=>link.parentElement===lines[i*3]&&short(link)===short(link.parentElement))||
+           !/^価格[:：][¥￥]?[0-9,]+/.test(short(lines[1]))||
+           !/^ポイント[:：][0-9,]+/.test(short(lines[2]))||!short(pair[1]).startsWith('Amazon'))continue;
+      }
+      box.remove();
+    }
+  }
+  if(host==='crx7601.com'){
+    // For the legacy two-card footer require a matched pair under main,
+    // different article paths and at least one thumbnail with a caption.
+    for(const shelf of root.querySelectorAll('main > div')){
+      if(shelf.closest(protectedText)||shelf.querySelector(protectedText+',video,iframe,.prepared-video'))continue;
+      const cards=[...shelf.querySelectorAll('a[href]')];
+      if(cards.length!==2||!cards.every(a=>{
+        const u=href(a);
+        return owned(a)&&/^\/archives\/\d+\/?(?:\.html)?$/.test(u.pathname)&&u.pathname!==url.pathname&&
+          a.querySelector(':scope > span')&&short(a).length>=14;
+      }))continue;
+      if(href(cards[0]).pathname!==href(cards[1]).pathname&&short(shelf)===cards.map(short).join('')&&
+         cards.some(a=>a.querySelector('img'))&&[...shelf.querySelectorAll('img')].every(img=>img.closest('a')))shelf.remove();
+    }
+    prune('ul',box=>{
+      const links=[...box.querySelectorAll('li a[href]')];
+      const origins=new Set(links.map(a=>href(a)?.hostname));
+      return links.length===3&&origins.has('2channeler.com')&&origins.has('moudamepo.com')&&
+        origins.has('newpuru.doorblog.jp')&&short(box)===links.map(short).join('');
+    });
+  }
+  if(host==='gahalog.2chblog.jp')heading('font > font',/^スポンサードリンク$/);
+  if(host==='fesoku.net')heading('div > div',/^[<＜]スポンサードリンク[>＞]$/);
+  const tags=['nwknews.jp','itsoku.org','hamusoku.com','inazumanews2.com','kasemato.net','toushichannel.net'];
+  if(tags.includes(host))prune('dl.article-tags,dl:has(> dt:first-child + dd)',el=>{
+    const links=[...el.querySelectorAll('dd a[href]')];
+    return /^タグ[:：]?$/.test(short(el.firstElementChild||el))&&links.length>0&&
+      links.every(a=>owned(a)&&/\/(?:tag|tags|archives\/cat_)[/_\d]/i.test(href(a).pathname))&&
+      [...el.children].every(e=>e.matches('dt,dd')&&(!e.matches('dd')||short(e)===short(e.querySelector('a')||el)));
+  });
+  if(host==='watch2chan.com'){
+    heading('.widget-above-single-content-title > .main-widget-label,article > div > div',/^人気記事(?:画像|リスト)RSS$/);
+  }
+  if(host==='openworldnews.net')heading('section > h3',/^📌(?:いま読まれている)?関連記事$/);
+  if(host==='anihatsu.com'){
+    heading('article > div',/^おすすめサイトの人気記事$/);
+    heading('section > div > h2,section > h2',/^(?:この記事のコメント|コメントの投稿)$/);
+  }
+  if(host==='news4vip.livedoor.biz')heading('.commentForm > h5,div > h5',/^コメントの投稿$/);
+  if(host==='anige-sokuhouvip.com')heading('#koment + div > font,.entry-body3 > div > font,div > font:only-child',/^コメントする$/);
+  if(host==='lifehack2ch.livedoor.biz')prune('div > a:only-child',a=>owned(a)&&/^コメントする$/.test(short(a))&&
+    /^#(?:comment|com)/i.test(href(a).hash));
+  if(host==='world-fusigi.net'){
+    heading('.out_link > p,div > p:only-child',/^こんな記事も読まれています[!！]$/);
+  }
+  if(host==='inazumanews2.com'){
+    // The RSS script can leave only markers, with a chain of unclosed
+    // <b> tags wrapping the following article. Remove only a leading run
+    // before the first real post. Never discard the enclosing container.
+    heading('.column-inner-2 > b,div > b',/^推薦記事[!！]$/);
+    const clause=el=>{
+      const nodes=[],walk=(root.ownerDocument||document).createTreeWalker(el,NodeFilter.SHOW_TEXT);
+      let row;
+      while((row=walk.nextNode())){
+        const value=row.data.trim();
+        if(!value||row.parentElement.closest('script,style'))continue;
+        if(!/^[☆★]$/.test(value)||row.parentElement.closest('a,'+protectedText))break;
+        nodes.push(row);
+      }
+      if(nodes.length>=5)for(const star of nodes){
+        const next=star.nextSibling;
+        if(next?.nodeName==='BR')next.remove();
+        star.remove();
+      }
+    };
+    for(const list of root.querySelectorAll('.checkll > .rsslinkll,.check > .rsslink'))clause(list);
+    if(root.nodeType!==Node.DOCUMENT_NODE)clause(root);
+  }
+  if(host==='fesoku.net'){
+    heading('div > div',/^(?:今週|先週)の人気記事(?:\(ゝω・´★\))?$/);
+  }
+  if(host==='kasemato.net'){
+    for(const stamp of root.querySelectorAll('div > span + span:last-child')){
+      const box=stamp.parentElement;
+      if(box.children.length!==2||box.closest(protectedText)||box.querySelector(payload+',a')||
+         short(stamp.previousElementSibling)!=='以下名無しさんに代わりまして管理人がお伝えします'||
+         !/^\d{4}\/\d\d\/\d\d\(？\)\d\d:\d\d:\d\dID:\S+$/.test(short(stamp)))continue;
+      if(short(box)!=='1001:'+short(stamp.previousElementSibling)+short(stamp))continue;
+      // The publisher also uses this template for real editorial comments.
+      // Keep the byline unless the very next thing is a promotions heading.
+      let next=box.nextSibling;
+      while(next&&(next.nodeType===3&&!next.textContent.trim()||next.nodeType===8||
+                   next.matches?.('br,script,ins')))next=next.nextSibling;
+      if(next?.matches?.('span')&&!next.querySelector(payload+',a')&&
+         /^(?:現在よく読まれている(?:ニュース[!！]?|記事)|スポンサードリンク|楽天広告)[:：]$/.test(short(next)))box.remove();
+      else if(root.nodeType!==Node.DOCUMENT_NODE)box.classList.add('reply-meta','reader-editor-heading');
+    }
+  }
+  if(host==='kasemato.net'){
+    heading('article > h3',/^こちらもおすすめ[!！]$/);
+    heading('span > b',/^(?:現在よく読まれている(?:ニュース[!！]?|記事)|スポンサードリンク|楽天広告)[:：]$/);
+  }
+  if(host==='news30over.com'){
+    heading('.column-inner > p.honjitsu,div > p',/^本日注目の話題[!！]$/);
+    heading('.article-option > h6,div > h6',/^コメント投稿$/);
+    heading('div > div',/^(?:この記事が気に入ったら|最新情報をお届けします|この記事が気に入ったらいいね！しよう|この記事が気に入ったら最新情報をお届けします)$/);
+    prune('h3 > div > a',a=>owned(a)&&/^(前|次)の記事$/.test(short(a)));
+    prune('div > a[href*="2ch.logpo.jp"]',a=>href(a)?.hostname==='2ch.logpo.jp'&&short(a).includes('全記事はこちらより'));
+  }
+  if(host==='blog.livedoor.jp'&&url.pathname.startsWith('/jyoushiki43/')){
+    prune('.prev-next-navi,table',el=>{
+      const text=short(el);
+      return text.includes('次の記事')&&text.includes('前の記事')&&
+        [...el.querySelectorAll('a[href]')].every(a=>owned(a)&&href(a).pathname.startsWith('/jyoushiki43/'))&&
+        !el.querySelector('pre,blockquote,time');
+    });
+  }
+  if(host==='blog.livedoor.jp'&&url.pathname.startsWith('/love120331/')){
+    heading('.RSS00,div',/^おすすめサイト記事$/);
+    heading('.article-body-more > b,div > b',/^(?:今|よく)?読まれてる記事$/);
+  }
+  if(host==='akb48matomemory.com'){
+    for(const label of root.querySelectorAll('span > span > b')){
+      if(label.closest(safe+',blockquote')||!label.closest('.t_b,[data-reader-post]')||
+         !/^中間おすすめ記事[（(]記事の続きは下にあります[）)]$/.test(short(label)))continue;
+      let box=label.parentElement.parentElement.nextElementSibling;
+      while(box?.matches('br,script,ins'))box=box.nextElementSibling;
+      if(!box?.matches('div')||box.querySelector(payload))continue;
+      const links=[...box.querySelectorAll('a[href]')],urls=links.map(a=>href(a));
+      if(!urls.some(u=>u?.hostname==='newmofu.doorblog.jp'&&u.searchParams.has('url'))||
+         !urls.some(u=>u?.hostname==='2ch-c.net'&&u.searchParams.has('eid')))continue;
+      if(label.querySelector('img,a,video,iframe')||links.length!==2)continue;
+      label.remove();
+      for(const link of links)link.remove();
+      // A genuine continuation can be in the same malformed wrapper.
+      if(!short(box)&&!box.querySelector(payload))box.remove();
+    }
+    for(const b of root.querySelectorAll('span > b,.style-2ch-author')){
+      if(short(b)!=='おすすめ記事をお送りします'||b.closest(protectedText))continue;
+      const part=b.closest('.section-title-style-2ch')||b.parentElement.parentElement;
+      const stamp=part?.nextElementSibling;
+      const colon=part?.previousElementSibling,number=colon?.previousElementSibling;
+      if(stamp?.matches('span')&&/^202X\/XX\/XX\(X\)00:00:\.00ID:0+$/.test(short(stamp))&&
+         colon?.matches('span')&&/^[:：]$/.test(short(colon))&&number?.matches('span')&&short(number)==='1001'&&
+         short(part)===short(b)&&[number,colon,part,stamp].every(el=>!el.querySelector(payload+',a[href]'))){
+        number.remove();colon.remove();part.remove();stamp.remove();continue;
+      }
+      if(!part||part.querySelector(payload+',a[href]'))continue;
+      if(/^(?:100[01][:：]?)?おすすめ記事をお送りします(?:&nbsp;)?202X\/XX\/XX\(X\)00:00:\.00ID:0+$/.test(short(part)))part.remove();
+    }
+  }
+  if(host==='blog.livedoor.jp'&&url.pathname.startsWith('/kinisoku/')){
+    for(const q of root.querySelectorAll('blockquote')){
+      if(q.closest(safe+','+posts)||q.querySelector(payload))continue;
+      const links=[...q.querySelectorAll('a[href]')];
+      if(links.length<3||!links.every(a=>href(a)?.hostname==='2ch-c.net'&&href(a).searchParams.has('eid')))continue;
+      const check=q.cloneNode(true);
+      check.querySelectorAll('a').forEach(a=>a.remove());
+      if(/^(?:[◆■▼★※・]*)(?:今週の)?おすすめ(?:記事|サイト)?[！!:：]*$/.test(short(check)))q.remove();
+    }
+  }
+  if(host==='iphone-mania.jp')prune('.post_content > .im-next',el=>/の新しい記事/.test(short(el))&&
+     [...el.querySelectorAll('a[href]')].every(owned));
+  if(host==='blog.esuteru.com'){
+    for(const q of root.querySelectorAll('blockquote')){
+      if(q.closest(safe+','+posts)||q.querySelector(payload))continue;
+      const t=short(q);
+      if(/^AmazonのKindle\+加入で/.test(t)&&t.endsWith('Kindle+の詳細はこちら')&&t.length<=82&&
+         [...q.querySelectorAll('a[href]')].every(a=>/(^|\.)(?:amazon\.co\.jp|amzn\.to)$/.test(href(a)?.hostname)))q.remove();
+    }
+  }
+}
+
 function removePublisherNavigation(root,base){
   let url;
   try{url=new URL(base);}catch{return;}
@@ -254,6 +546,7 @@ function removePublisherNavigation(root,base){
   const safeParts='.site-feedback-card,.comment-list-body,li.comment-set,.comment-body,pre,code,.x-static-card,.instagram-static-card';
   const posts='[data-reader-post],.res-text,.t_b,.res_body,.resBody,.res-body,[itemprop="comment"]';
   const protectedText=safeParts+','+posts+',blockquote';
+  trimPublisherControls(root,url,host,href,posts,safeParts);
   if(host==='hamusoku.com')for(const widget of root.querySelectorAll('.article-body .popularArticlesWithImage')){
     if(widget.closest(protectedText)||widget.querySelector(posts+',.site-feedback-card,video'))continue;
     const label=widget.previousElementSibling;

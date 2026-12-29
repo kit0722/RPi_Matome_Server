@@ -984,6 +984,9 @@ class ReadyStore:
                         self._topic_log(c,decision['action'],dict(item,link=url),ts,decision['match'],
                                         decision['reason'],decision['score'],age_hours,decision.get('details'))
                         topic_stats[decision['action']]=topic_stats.get(decision['action'],0)+1
+                elif prior[0]=='failed' and prior[1]=='一覧の掲載元を再照合待ち':
+                    # An authoritative feed or listing can supply the source again.
+                    c.execute("UPDATE articles SET state='retry',attempts=0,retry_at=0,error='優先再抽出: 一覧の再準備' WHERE url=?", (url,))
                 elif prior[0]=='evicted' and prior[1].startswith('類似タイトル重複(48h):'):
                     # Earlier versions skipped candidates on title alone.
                     c.execute("UPDATE articles SET state='pending',attempts=0,retry_at=0,error=NULL WHERE url=? AND body_file IS NULL", (url,))
@@ -1017,7 +1020,7 @@ class ReadyStore:
                 # Expire unprepared list candidates with the seven-day index.
                 c.execute(f"UPDATE articles SET state='evicted',error='最新待機枠の対象外' "
                           f"WHERE state IN ('pending','retry','failed') "
-                          "AND NOT (source_time>=? AND COALESCE(json_extract(item,'$.listing'),0)=1) "
+                          "AND NOT (source_time>=? AND CASE WHEN json_valid(item) THEN COALESCE(json_extract(item,'$.listing'),0) ELSE 0 END=1) "
                           f"AND (body_file IS NULL OR ready_time IS NULL) AND NOT (ready_time IS NOT NULL AND release_time>0 AND (view_until>strftime('%s','now') OR url IN (SELECT url FROM article_owners))) AND url NOT IN ({placeholders})", [now_ms-7*86400000, *active_urls])
                 c.execute("DELETE FROM asset_claims WHERE EXISTS (SELECT 1 FROM articles a WHERE a.url=asset_claims.article AND a.state='evicted')")
         self.set_status('last_discovery', int(time.time()*1000))
@@ -1031,8 +1034,19 @@ class ReadyStore:
         with self.connect() as c:
             rows = c.execute("SELECT url,item,state FROM articles WHERE state IN ('pending','retry','failed','ready')").fetchall()
             for row in rows:
-                try: source = str(json.loads(row['item']).get('source') or '')
-                except Exception: source = ''
+                try:
+                    source=str(self._published_item(row).get('source') or '')
+                except (ValueError,TypeError):
+                    # Only the corrupted row needs a write snapshot. Re-read
+                    # before restoring it so discovery cannot be rolled back.
+                    if not c.in_transaction:c.execute('BEGIN IMMEDIATE')
+                    row=c.execute("SELECT * FROM articles WHERE url=? AND state IN ('pending','retry','failed','ready')",
+                                  (row['url'],)).fetchone()
+                    if not row or row['error']=='一覧の掲載元を再照合待ち':continue
+                    try:item=self._published_item(row)
+                    except (ValueError,TypeError):item=self._restore_publisher(c,row)
+                    if item is None:continue
+                    source=str(item.get('source') or '')
                 if source in allowed:
                     continue
                 if row['state'] == 'ready':
@@ -1044,6 +1058,28 @@ class ReadyStore:
             # Disabled-source topics must not suppress articles from still-enabled sources.
             c.execute("DELETE FROM topic_history WHERE url IN (SELECT url FROM articles INDEXED BY disabled_topic_urls WHERE state IN ('evicted','retired') AND substr(error,1,6)='許可サイト外')")
         return changed
+
+    @staticmethod
+    def _published_item(row):
+        item=json.loads(row['item'])
+        if not isinstance(item,dict) or item.get('link',row['url'])!=row['url']:
+            raise ValueError('invalid published metadata')
+        item['link']=row['url']
+        return item
+
+    def _restore_publisher(self,c,row):
+        origin=c.execute("SELECT title,source FROM topic_history WHERE url=? AND source!=''",
+                         (row['url'],)).fetchone()
+        if not origin:
+            self._remember_vacancy(c,row)
+            self._forget_story(c,row['url'])
+            c.execute("UPDATE articles SET state='failed',schema_version=0,error='一覧の掲載元を再照合待ち' WHERE url=?",
+                      (row['url'],))
+            return None
+        item=dict(link=row['url'],source=origin['source'],title=origin['title'],timestamp=row['source_time'])
+        c.execute("UPDATE articles SET item=? WHERE url=?",
+                  (json.dumps(item,ensure_ascii=False),row['url']))
+        return item
 
     def next_job(self):
         with self.connect() as c:
@@ -1059,10 +1095,16 @@ class ReadyStore:
                     attempts ASC, source_time DESC LIMIT 1""", (time.time(),)).fetchone()
                 if not row:
                     return None
+                # Never leave a worker reservation behind on malformed JSON.
+                # Recover only the same registered source at this exact URL.
+                try:
+                    item=self._published_item(row)
+                except (ValueError,TypeError):
+                    item=self._restore_publisher(c,row)
+                    if item is None:continue
                 # Compare contents only after a complete snapshot exists.
                 c.execute("UPDATE articles SET state='preparing',attempts=attempts+1 WHERE url=?", (row['url'],))
                 break
-        item=json.loads(row['item'])
         # v0.1.102: Preserve queue provenance for structured retry/success logging.
         # These private keys are ignored by the article extractor.
         item['_queue_state']=str(row['state'] or '')
@@ -1460,7 +1502,7 @@ class ReadyStore:
             self._refill_duplicates(c)
             return True
 
-    def fail(self, url, error, *, observed=None):
+    def fail(self, url, error, *, observed=None, observed_item=None):
         """Record a failed article preparation and return structured retry metadata.
 
         v0.1.102 keeps the durable retry policy unchanged, but returns enough detail for
@@ -1471,9 +1513,10 @@ class ReadyStore:
                 # A new generation may have committed while the reader or
                 # maintenance pass was examining the old one.
                 c.execute('BEGIN IMMEDIATE')
-            row = c.execute('SELECT url,attempts,body_file,ready_time,release_time,error,state,revision,schema_version FROM articles WHERE url=?', (url,)).fetchone()
-            if observed is not None and (not row or row['state']!='ready' or
-                    (row['body_file'],row['revision'])!=observed):
+            row = c.execute('SELECT url,attempts,body_file,ready_time,release_time,error,state,revision,schema_version,item FROM articles WHERE url=?', (url,)).fetchone()
+            if observed is not None and (not row or row['state'] not in ('ready','retry','preparing') or
+                    (row['body_file'],row['revision'])!=observed or row['schema_version']<VIEW_SCHEMA_MIN or
+                    (observed_item is not None and row['item']!=observed_item)):
                 return None
             if observed is not None:
                 # A confirmed missing file is not an ordinary failed refresh.
@@ -1481,6 +1524,12 @@ class ReadyStore:
                 # generation from all public counts immediately.
                 self._remember_vacancy(c,row)
                 self._forget_story(c,url)
+                if row['state']!='ready':
+                    # Invalidate the fallback without reissuing an in-flight
+                    # preparation or resetting an existing retry budget.
+                    c.execute("UPDATE articles SET schema_version=0,error=? WHERE url=?",
+                              ('再準備: '+str(error)[:335],url))
+                    return {'state':row['state'],'attempts':row['attempts'],'kept_old_ready':False}
                 c.execute("""UPDATE articles SET state='retry', attempts=0, retry_at=0, schema_version=0,
                              error=? WHERE url=?""", ('優先再抽出: 再準備 '+str(error)[:335], url))
                 return {'state':'retry','attempts':0,'retry_at':0,'delay_seconds':0,'kept_old_ready':False}
@@ -2229,8 +2278,11 @@ class ReadyStore:
             row=c.execute("SELECT * FROM articles WHERE url=?",(url,)).fetchone()
             if not row or not row['ready_time'] or not row['revision'] or not row['release_time'] or (row['error'] or '').startswith('許可サイト外'):
                 return 'unavailable'
-            item=json.loads(row['item'])
-            if item.get('link')!=url or item.get('source') not in allowed:
+            try:
+                item=json.loads(row['item'])
+            except (ValueError,TypeError):
+                return 'unavailable'
+            if not isinstance(item,dict) or item.get('link')!=url or item.get('source') not in allowed:
                 return 'unavailable'
             if row['body_file']:
                 if row['state'] in ('ready','retired','retry','preparing'):
@@ -2598,13 +2650,19 @@ class ReadyStore:
         self._renew_list_leases(visible_urls)
         items=[]
         for row in rows:
-            if not (self.bodies / row['body_file']).is_file():
-                self.fail(row['url'], '完成本文キャッシュが見つかりません'); continue
+            observed=(row['body_file'],row['revision'])
             try:
-                item=json.loads(row['item'])
-                if not isinstance(item,dict):raise ValueError('item is not an object')
-            except Exception:
-                self.fail(row['url'],'完成一覧メタデータの破損を検出・再準備中')
+                present=_nonempty_file(self.bodies / row['body_file'])
+            except OSError:
+                present=False
+            if not present:
+                self.fail(row['url'],'完成本文キャッシュが見つかりません',observed=observed)
+                continue
+            try:
+                item=self._published_item(row)
+            except (TypeError,ValueError):
+                self.fail(row['url'],'完成一覧メタデータの破損を検出・再準備中',
+                          observed=observed,observed_item=row['item'])
                 continue
             revision=(row['revision'] or str(int(float(row['ready_time'] or 0))))
             public_time=(float(row['release_time'])*1000.0 if row['release_time'] else float(row['ready_time'] or 0))
@@ -2685,20 +2743,23 @@ class ReadyStore:
             try: body_bytes = int(body_path.stat().st_size)
             except OSError: continue
             if body_bytes <= 0: continue
-            try: item = json.loads(row['item'])
-            except Exception: item = {}
-            try: assets = [a for a in json.loads(row['assets'] or '[]')
-                           if ASSET_RE.fullmatch(str(a or ''))]
-            except Exception: assets = []
+            try:
+                item=self._published_item(row)
+                assets=self._published_assets(row)
+            except (ValueError,TypeError):
+                continue
             asset_bytes = 0
             valid_assets = 0
             for public in assets:
                 size = asset_sizes.get(public)
                 if size is None:
                     try: size = int(self.asset_path(public).stat().st_size)
-                    except OSError: continue
-                asset_bytes += max(0,int(size))
+                    except OSError: break
+                if size<=0:break
+                asset_bytes += int(size)
                 valid_assets += 1
+            if valid_assets!=len(assets):
+                continue
             url = str(row['url'] or '')
             out.append({
                 'id': hashlib.sha256(url.encode('utf-8')).hexdigest(),
@@ -2718,32 +2779,58 @@ class ReadyStore:
             })
         return out
 
+    @staticmethod
+    def _published_assets(row):
+        assets=json.loads(row['assets'] or '[]')
+        if (not isinstance(assets,list) or
+                not all(isinstance(a,str) and ASSET_RE.fullmatch(a) for a in assets) or
+                (row['thumb'] and row['thumb'] not in assets)):
+            raise ValueError('invalid asset manifest')
+        return assets
+
+    def _asset_size(self,public,known):
+        # A full digest of every large GIF on each viewer request is
+        # unnecessary. The preparer verifies its bytes before publication.
+        info=self.asset_path(public).lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_size<=0 or
+                (known is not None and info.st_size!=known)):
+            raise ValueError('inconsistent asset size')
+        return info.st_size
+
     def app_cache_info(self, url):
         """Return exact prepared asset inventory for one completed article."""
         with self.connect() as c:
-            row=c.execute("""SELECT url,ready_time,body_file,assets,revision FROM articles WHERE url=?
+            row=c.execute("""SELECT url,ready_time,body_file,assets,revision,thumb,state FROM articles WHERE url=?
               AND schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
               AND (state='ready' OR state IN ('retry','preparing') OR (state='retired' AND (view_until>? OR url IN (SELECT url FROM article_owners))))""",(url,VIEW_SCHEMA_MIN,time.time())).fetchone()
             if not row:return None
-            try:assets=[a for a in json.loads(row['assets'] or '[]') if ASSET_RE.fullmatch(str(a or ''))]
-            except Exception:assets=[]
+            try:assets=self._published_assets(row)
+            except (TypeError,ValueError):assets=None
             # Match article() for still-leased readers, without scanning unrelated assets.
             sizes={}
-            for offset in range(0,len(assets),500):
+            for offset in range(0,len(assets or []),500):
                 batch=assets[offset:offset+500]
                 query='SELECT path,size FROM asset_files WHERE path IN ('+','.join('?' for _ in batch)+')'
                 sizes.update((r['path'],int(r['size'] or 0)) for r in c.execute(query,batch))
-        body_path=self.bodies / row['body_file']
-        try:body_bytes=int(body_path.stat().st_size)
-        except OSError:return None
         entries=[];asset_bytes=0
-        for public in assets:
-            size=sizes.get(public)
-            if size is None:
-                try:size=int(self.asset_path(public).stat().st_size)
-                except OSError:continue
-            size=max(0,int(size));asset_bytes+=size
-            entries.append({'path':public,'bytes':size})
+        try:
+            body=(self.bodies/row['body_file']).lstat()
+            body_bytes=body.st_size
+            if assets is None or not stat.S_ISREG(body.st_mode) or not body_bytes:
+                raise ValueError('missing published bytes')
+            for public in assets:
+                size=sizes.get(public)
+                # Retired entries have a separate read lease and may
+                # outlive physical cache retention. Never republish them.
+                if row['state']!='retired' or size is None:
+                    size=self._asset_size(public,size)
+                if size<=0:raise ValueError('empty asset')
+                asset_bytes+=size
+                entries.append({'path':public,'bytes':size})
+        except (OSError,ValueError):
+            if row['state']!='retired':
+                self.fail(url,'端末向けの完成本文または画像のサイズ異常',observed=(row['body_file'],row['revision']))
+            return None
         revision=str(row['revision'] or str(int(float(row['ready_time'] or 0))))
         return {
             'id':hashlib.sha256(str(url).encode('utf-8')).hexdigest(),
@@ -2770,8 +2857,10 @@ class ReadyStore:
             return None
         try:
             path=self.bodies / row['body_file']
-            st=path.stat()
-            key=(row['body_file'],st.st_mtime_ns,st.st_size,st.st_ino,row['revision'])
+            st=path.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size<=0:
+                raise ValueError('invalid published file')
+            key=(row['body_file'],st.st_mtime_ns,st.st_size,st.st_ino,row['revision'],st.st_ctime_ns)
             with self._article_cache_lock:
                 cached=self._article_cache.get(key)
                 if cached is not None:
@@ -2781,6 +2870,15 @@ class ReadyStore:
             if (not isinstance(value, dict) or value.get('url',url)!=url or
                     not isinstance(value.get('html'),str) or not value['html'].strip()):
                 raise ValueError('incomplete published body')
+            # Verify the published revision on a cold read. A syntactically
+            # valid truncation must not be given the cached identity of the
+            # complete article. Preserve the existing legacy/409 paths.
+            if re.fullmatch('[0-9a-f]{20}',row['revision'] or ''):
+                assets=value.get('assets')
+                if (not value.get('complete') or value.get('url')!=url or
+                        not isinstance(assets,list) or not all(isinstance(a,str) for a in assets) or
+                        self._snapshot_revision(value,assets)!=value.get('revision')):
+                    raise ValueError('inconsistent published revision')
             if _recheck and value.get('revision') and value['revision']!=row['revision']:
                 # Retry a concurrent change once; the existing HTTP conflict
                 # and reconciliation path still handles a stale index.
@@ -2793,9 +2891,9 @@ class ReadyStore:
                 self._article_cache[key]=value
                 while len(self._article_cache)>32:self._article_cache.popitem(last=False)
             return value
-        except (OSError, ValueError):
+        except (OSError,ValueError,TypeError,RecursionError):
             if _recheck:
-                if row['state']=='ready':
+                if row['state'] in ('ready','retry','preparing'):
                     fault=self.fail(url,'完成本文キャッシュが見つかりません',
                                     observed=(row['body_file'],row['revision']))
                     if fault is not None:
@@ -3223,20 +3321,24 @@ class ReadyStore:
 
     def audit(self):
         with self.connect() as c:
-            rows=c.execute("SELECT url,body_file,assets,revision FROM articles WHERE state='ready'").fetchall()
+            rows=c.execute("SELECT url,body_file,assets,revision,thumb,item FROM articles WHERE state='ready' OR "
+                           "(state IN ('retry','preparing') AND body_file IS NOT NULL AND schema_version>=?)",
+                           (VIEW_SCHEMA_MIN,)).fetchall()
+            sizes={r['path']:r['size'] for r in c.execute('SELECT path,size FROM asset_files')}
         for row in rows:
             try:
-                assets=json.loads(row['assets'] or '[]')
-                if not isinstance(assets,list):raise ValueError('assets is not a list')
+                assets=self._published_assets(row)
+                self._published_item(row)
                 if row['body_file'] not in self._body_names(row['url']):
                     raise ValueError('invalid body file')
-                paths=[self.bodies / row['body_file']]+[self.asset_path(a) for a in assets]
-                broken=any(not _nonempty_file(p) for p in paths)
+                broken=not _nonempty_file(self.bodies/row['body_file'])
+                for public in assets:
+                    self._asset_size(public,sizes.get(public))
             except (OSError,ValueError,TypeError,json.JSONDecodeError):
                 broken=True
             if broken:
                 self.fail(row['url'],'完成キャッシュの欠損またはメタデータ破損を検出・再準備中',
-                          observed=(row['body_file'],row['revision']))
+                          observed=(row['body_file'],row['revision']),observed_item=row['item'])
 
     def initial_progress(self):
         # Read status/counts from one SQLite snapshot.  Older builds opened the

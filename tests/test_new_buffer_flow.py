@@ -36,6 +36,36 @@ class NewBufferFlowTests(unittest.TestCase):
                 (url,item,source_time,ready_time,state,body_file,schema_version,release_time)
                 VALUES (?,?,?,?,?,?,?,?)""", data)
 
+    def test_full_stock_after_one_missing_body_and_acknowledgment_during_rotation(self):
+        self.store.set_standby_target(2000)
+        self.seed('base',1000,1500)
+        self.seed('fresh',1500,2000)
+        self.seed('spare',3000,5000,hidden=True)
+        def counts(base,fresh,spare):
+            status=self.store.new_buffer_status()
+            listing=self.store.list_ready()
+            self.assertEqual(len({row['link'] for row in listing}),len(listing))
+            self.assertEqual((len(listing)-status['new_buffer'],status['new_buffer'],status['standby_ready']),
+                             (base,fresh,spare))
+        counts(500,500,2000)
+        (self.store.bodies/'base-1401.json').unlink()
+        self.assertEqual(len(self.store.list_ready()),999)
+        self.assertEqual(self.store.completed_count(),2999)
+        self.store.maintain()
+        counts(500,500,1999)
+        bound=self.store.new_buffer_status()['latest_new_release_time']
+        self.seed('spare',5000,5001,hidden=True)
+        counts(500,500,2000)
+        response=self.store.release_waiting()
+        self.assertEqual((response['released_count'],response['slid_count']),(20,20))
+        counts(500,500,1980)
+        self.store.consume_new_buffer(through=bound)
+        counts(500,20,1980)
+        self.store.consume_new_buffer(through=bound)
+        counts(500,20,1980)
+        self.store.consume_new_buffer()
+        counts(500,0,1980)
+
     def test_retired_body_and_inventory_share_the_same_read_lease(self):
         self.seed("lease", 1, 2)
         url = "https://example.test/lease/1"

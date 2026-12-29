@@ -623,6 +623,189 @@ class ArticleQuality(unittest.TestCase):
         self.queue(self.a)
         self.assertEqual(self.db.next_job()['link'],self.a)
 
+    def test_metadata_without_a_known_publisher_waits_for_the_verified_listing(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        body=self.db.bodies/self.row(self.a)['body_file']
+        with self.db.connect() as c:
+            c.execute("UPDATE articles SET item='[',state='retry' WHERE url=?",(self.a,))
+            c.execute("DELETE FROM topic_history WHERE url=?",(self.a,))
+        self.assertEqual(self.db.next_job()['link'],self.b)
+        self.assertIsNone(self.db.next_job())
+        self.assertEqual(self.row(self.a)['state'],'failed')
+        self.assertEqual(self.db.completed_count(),0)
+        self.assertTrue(body.is_file())
+        permitted=[self.item(u)['source'] for u in (self.a,self.b)]
+        self.db.filter_unpublished_sources(permitted)
+        self.assertIsNone(self.db.next_job())
+        self.db.discover([self.item(self.a)],authoritative=True)
+        self.db.filter_unpublished_sources(permitted)
+        recovered=self.db.next_job()
+        self.assertEqual(recovered['link'],self.a)
+        self.assertEqual(recovered['source'],permitted[0])
+        self.assertTrue(recovered['_force_article_refresh'])
+        self.publish(self.a)
+        self.assertEqual(self.db.completed_count(),1)
+
+    def test_source_review_is_scoped_to_known_origins_after_metadata_loss(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        self.publish(self.b,'<p>許可対象でなくなった別のサイト</p>')
+        with self.db.connect() as c:
+            c.execute("UPDATE articles SET item='[]'")
+        self.assertEqual(self.db.filter_unpublished_sources([self.item(self.a)['source']]),1)
+        self.assertEqual(self.row(self.b)['state'],'retired')
+        self.assertEqual([i['link'] for i in self.db.list_ready()],[self.a])
+        self.assertEqual(self.row(self.a)['state'],'ready')
+        self.assertIsNone(self.db.next_job())
+
+    def test_truncated_valid_json_is_not_served_under_a_real_revision(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        self.publish(self.b,'<p>正常な別の記事</p>')
+        orig=self.db.article(self.a)
+        path=self.db.bodies/self.row(self.a)['body_file']
+        body=json.loads(path.read_bytes())
+        self.assertEqual(orig['html'],body['html'])
+        body['html']=body['html'][:24]
+        path.write_text(json.dumps(body))
+        self.assertIsNone(self.db.article(self.a))
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertEqual([a['link'] for a in self.db.list_ready()],[self.b])
+        self.assertTrue(path.is_file())
+        job=self.db.next_job()
+        self.assertEqual(job['link'],self.a)
+        self.assertTrue(job['_force_article_refresh'])
+        self.publish(self.a)
+        self.assertEqual(orig['html'],self.db.article(self.a)['html'])
+
+    def test_undecodable_file_or_rewritten_asset_list_cannot_poison_the_viewer_cache(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        self.publish(self.b,'<p>画像メタデータの異常を再現</p>')
+        (self.db.bodies/self.row(self.a)['body_file']).write_bytes(b'\xff{"html":"text"}')
+        path=self.db.bodies/self.row(self.b)['body_file']
+        body=json.loads(path.read_bytes())
+        body['assets']=[{}]
+        path.write_text(json.dumps(body))
+        self.assertIsNone(self.db.article(self.a))
+        self.assertIsNone(self.db.article(self.b))
+        self.assertEqual(self.db.completed_count(),0)
+
+    def test_missing_or_short_download_asset_cannot_succeed_with_a_stale_index(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a,pics=1)
+        self.publish(self.b,'<p>重複しない記事</p>',pics=2)
+        for u in (self.a,self.b):
+            info=self.db.app_cache_info(u)
+            self.assertEqual(len(info['assets']),2 if u==self.a else 3)
+        assets=json.loads(self.row(self.a)['assets'])
+        photo=next(f for f in assets if f!=self.row(self.a)['thumb'])
+        original=self.db.asset_path(photo).read_bytes()
+        self.db.asset_path(photo).unlink()
+        self.assertIsNone(self.db.app_cache_info(self.a))
+        self.db.asset_path(photo).write_bytes(original)
+        self.assertIsNotNone(self.db.app_cache_info(self.b))
+        other=next(f for f in json.loads(self.row(self.b)['assets']) if f not in assets)
+        self.db.asset_path(other).write_bytes(b'a')
+        self.assertIsNone(self.db.app_cache_info(self.b))
+        self.assertEqual(self.db.completed_count(),0)
+        self.assertEqual(self.db.app_manifest('all'),[])
+
+    def test_visible_missing_body_is_not_a_valid_refresh_fallback(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        self.publish(self.b,'<p>補充対象の記事</p>')
+        cutoff=time.time()+2
+        self.db.set_status('new_buffer_cutoff',cutoff)
+        with self.db.connect() as c:
+            c.execute("UPDATE articles SET release_time=0 WHERE url=?",(self.b,))
+        path=self.db.bodies/self.row(self.a)['body_file']
+        path.unlink()
+        self.assertEqual(self.db.list_ready(),[])
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertEqual(self.db.new_buffer_status()['standby_ready'],1)
+        self.db.maintain()
+        self.assertEqual([e['link'] for e in self.db.list_ready()],[self.b])
+        job=self.db.next_job()
+        self.assertTrue(job['_force_article_refresh'])
+        self.assertEqual(job['link'],self.a)
+        self.publish(self.a)
+        self.assertEqual(self.db.standby_count(),1)
+        self.assertEqual(self.db.completed_count(),2)
+        self.assertEqual(self.db.buffer_count(),0)
+
+    def test_zero_byte_new_body_does_not_inflate_acknowledgment(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        self.publish(self.b,'<p>別の正常な新着</p>')
+        self.db.set_status('new_buffer_cutoff',time.time()-5)
+        self.assertEqual(self.db.buffer_count(),2)
+        (self.db.bodies/self.row(self.a)['body_file']).write_bytes(b'')
+        self.assertEqual([x['link'] for x in self.db.list_ready()],[self.b])
+        self.assertEqual(self.db.buffer_count(),1)
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertEqual([x['url'] for x in self.db.app_manifest('all')],[self.b])
+        self.db.consume_new_buffer()
+        self.assertEqual(self.db.buffer_count(),0)
+
+    def test_corrupted_old_body_does_not_release_in_flight_repair(self):
+        self.queue(self.a)
+        self.publish(self.a)
+        self.assertTrue(self.db.reprepare(self.a))
+        self.assertEqual(self.db.next_job()['link'],self.a)
+        self.assertEqual(self.row(self.a)['state'],'preparing')
+        self.assertEqual(len(self.db.list_ready()),1)
+        (self.db.bodies/self.row(self.a)['body_file']).write_text('{"html":" "}')
+        self.assertIsNone(self.db.article(self.a))
+        self.assertEqual(self.db.completed_count(),0)
+        self.assertEqual(self.row(self.a)['state'],'preparing')
+        self.assertIsNone(self.db.next_job())
+        self.publish(self.a)
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertEqual(self.row(self.a)['state'],'ready')
+
+    def test_stale_list_fault_cannot_retry_newer_body(self):
+        self.queue(self.a)
+        self.publish(self.a)
+        (self.db.bodies/self.row(self.a)['body_file']).unlink()
+        fail=self.db.fail
+        def concurrent(url,why,**opts):
+            self.assertTrue(self.db.reprepare(url))
+            self.assertEqual(self.db.next_job()['link'],url)
+            self.publish(url,story()+story(PROSE[:2]))
+            return fail(url,why,**opts)
+        with patch.object(self.db,'fail',side_effect=concurrent):
+            self.db.list_ready()
+        self.assertEqual(self.row(self.a)['state'],'ready')
+        self.assertEqual([x['link'] for x in self.db.list_ready()],[self.a])
+
+    def test_damaged_manifest_metadata_never_becomes_an_empty_download(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        self.publish(self.b,'<p>健全な本文</p>')
+        with self.db.connect() as c:
+            c.execute("UPDATE articles SET assets='[{}]' WHERE url=?",(self.a,))
+        self.assertEqual([i['url'] for i in self.db.app_manifest('all')],[self.b])
+        self.db.audit()
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertEqual(self.row(self.a)['state'],'retry')
+
+    def test_bad_list_metadata_cannot_wedge_the_queue_or_switch_source(self):
+        self.queue(self.a,self.b)
+        self.publish(self.a)
+        self.publish(self.b,'<p>別の記事本文</p>')
+        with self.db.connect() as c:
+            c.execute("UPDATE articles SET item='[]' WHERE url=?",(self.a,))
+        self.assertEqual([i['url'] for i in self.db.app_manifest('all')],[self.b])
+        self.assertEqual([i['link'] for i in self.db.list_ready()],[self.b])
+        self.assertEqual(self.db.completed_count(),1)
+        item=self.db.next_job()
+        self.assertEqual((item['link'],item['source']),(self.a,self.item(self.a)['source']))
+        self.assertTrue(item['_force_article_refresh'])
+        self.publish(self.a)
+        self.assertEqual({x['link'] for x in self.db.list_ready()},{self.a,self.b})
+
     def test_missing_asset_is_not_counted_during_retry_or_after_exhaustion(self):
         self.queue(self.a)
         self.publish(self.a,pics=1)
