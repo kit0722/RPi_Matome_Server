@@ -966,6 +966,8 @@ async function prepareSnapshot(info) {
   joinDetachedReaderQuotes(root,true);
   stripRestoredOffers(root);
   removeRepeatedReaderLead(root,info.finalUrl||requestedUrl,info.title);
+  if(readerEncodingDamaged(info.title,root))
+    throw new Error('記事品質: タイトルまたは本文の文字化けを検出しました。元記事を再取得します。');
   // The same bytes may have several source URLs. Compare the resolved files
   // after preparation, with GIFs keyed by their animation and not the poster.
   retainReaderPhotos(root,canonicalMediaKey,readerMediaKeys());

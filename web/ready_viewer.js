@@ -2440,6 +2440,7 @@ async function loadPreparedArticle() {
     for(const old of contentEl.querySelectorAll('.site-feedback-section[data-reader-feedback="1"]'))old.remove();
     contentEl.append(feedback);
   }
+  describeUnreadableComments(contentEl,article.original_url||requestedUrl);
   // Final pass also covers content restored by integrity guards and structured comments appended above.
   normalizeReaderTextSizing(contentEl);
   normalizeReaderArticleSpacing(contentEl);

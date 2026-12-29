@@ -1537,23 +1537,34 @@ function decodeBuffer(buffer, contentType="") {
   const bytes = new Uint8Array(buffer);
   const head = new TextDecoder("latin1").decode(bytes.slice(0, 8192));
 
-  let charset = "";
-  const ct = contentType.match(/charset\s*=\s*["']?([^;"'\s]+)/i);
-  if (ct) charset = ct[1];
-
-  if (!charset) {
-    const m1 = head.match(/<meta[^>]+charset\s*=\s*["']?([^"'\s/>]+)/i);
-    const m2 = head.match(/<meta[^>]+content\s*=\s*["'][^"']*charset=([^"';\s]+)/i);
-    charset = (m1?.[1] || m2?.[1] || "utf-8");
+  const ct=contentType.match(/charset\s*=\s*["']?([^;"'\s]+)/i)?.[1];
+  const meta=head.match(/<meta[^>]+charset\s*=\s*["']?([^"';\s/>]+)/i)?.[1];
+  const label=value=>String(value||'').toLowerCase()
+    .replace(/^(?:x-)?(?:sjis|shift-jis|cp932|windows-31j)$/,'shift_jis')
+    .replace(/^euc[_-]?jp$/,'euc-jp');
+  const first=label(ct||meta||'utf-8');
+  let initial;
+  try{initial=new TextDecoder(first).decode(bytes);}catch{}
+  // A legacy declaration can disagree with the HTTP header. Keep a clean
+  // decode, and never infer a legacy encoding without a declaration.
+  if(initial!==undefined&&!initial.includes('\uFFFD'))return initial;
+  const alternatives=new Set([label(meta),'utf-8']);
+  const lossCount=text=>{
+    let n=0;
+    for(const c of text||'')if(c==='\uFFFD')n++;
+    return n;
+  };
+  let best=initial,loss=lossCount(initial);
+  for(const candidate of alternatives){
+    if(candidate===first||!['utf-8','shift_jis','euc-jp','iso-2022-jp'].includes(candidate))continue;
+    const decoded=new TextDecoder(candidate).decode(bytes);
+    const marks=lossCount(decoded);
+    if(best===undefined||marks===0||loss>=8&&marks*8<loss){
+      best=decoded;loss=marks;
+      if(!loss)break;
+    }
   }
-
-  charset = charset.toLowerCase()
-    .replace("shift-jis", "shift_jis")
-    .replace("sjis", "shift_jis")
-    .replace("x-sjis", "shift_jis");
-
-  try { return new TextDecoder(charset).decode(bytes); }
-  catch { return new TextDecoder("utf-8").decode(bytes); }
+  return best??new TextDecoder('utf-8').decode(bytes);
 }
 
 async function fetchDecoded(url) {

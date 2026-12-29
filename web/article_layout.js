@@ -127,6 +127,38 @@ function balanceReaderInk(root){
 
 // The worker checked the exact UTF-8 body. A correct URL and revision alone
 // cannot rule out a cut-off or reordered comment in a cached response.
+// Bad bytes in a site footer must not invalidate an article. Compare only
+// visible text, and allow an isolated replacement mark in normal prose.
+function readerEncodingDamaged(title,root){
+  function damaged(text,limit){
+    if(!text?.includes('\uFFFD'))return false;
+    let marks=0;
+    for(const c of text)if(c==='\uFFFD')marks++;
+    return marks>=limit&&marks*5>=text.replace(/\s+/gu,'').length;
+  }
+  if(damaged(String(title||''),4))return true;
+  const text=root.textContent;
+  if(!damaged(text,12))return false;
+  if(!root.querySelector('.site-feedback-section,.site-feedback-card'))return true;
+  const copy=root.cloneNode(true);
+  copy.querySelectorAll('.site-feedback-section,.site-feedback-card').forEach(n=>n.remove());
+  return damaged(copy.textContent,12);
+}
+
+// These publishers send the same unreadable string as numeric entities in
+// the HTML itself. No text can be reconstructed. Keep the source snapshot,
+// author, number, time and position. Do not guess the missing comment.
+function describeUnreadableComments(root,base){
+  let host;
+  try{host=new URL(base).hostname.replace(/^www\./,'');}catch{return;}
+  if(!['itainews.com','gahalog.2chblog.jp','jin115.com'].includes(host))return;
+  for(const node of root.querySelectorAll('.site-feedback-card .site-feedback-body')){
+    if(node.childElementCount||node.textContent.trim()!=='���Υ����ȤϺ���ޤ�����')continue;
+    node.classList.add('reader-source-damaged');
+    node.textContent='元サイトの文字化けで判読できません';
+  }
+}
+
 async function readerCheckedPayload(data,url,revision,cached=false){
   const article=data?.article;
   if(data?.ok===false||!article||article.complete===false||
@@ -152,6 +184,7 @@ async function readerCheckedPayload(data,url,revision,cached=false){
   t.innerHTML=article.html;
   const body=t.content;
   body.querySelectorAll('script,style,noscript').forEach(n=>n.remove());
+  if(readerEncodingDamaged(article.title,body))return false;
   if(quality?.version===2){
     const cards=body.querySelectorAll('.site-feedback-card').length;
     if(cards!==quality.reader_comments)return false;
@@ -1908,24 +1941,41 @@ function pairReaderClip(card,record,article){
   if(!image||readerMediaOwner(image)!==owner||image.dataset.preparedGif||
      !/^\/prepared\/assets\/[0-9a-f]{64}\.jpe?g$/i.test(readerPhotoSource(image)))return;
   const expected=readerPhotoSource(image);
-  const pair=()=>{
-    if(after()!==photo||image.parentNode===null||!photo.contains(image)||
-       readerPhotoSource(image)!==expected||readerMediaOwner(card)!==readerMediaOwner(image)||
-       !card.querySelector('.prepared-video-play')||!readerHasPlayGlyph(image))return false;
+  // The first load can be a placeholder or a mobile preview. A later
+  // load on the same element can expose the real bitmap. Never attach
+  // a button to a different source, a moved image, or an active player.
+  let paired=false,observed;
+  function pair(){
+    if(paired||card.closest('.reader-clip-preview'))return true;
+    if(after()!==photo||!photo.contains(image)||readerPhotoSource(image)!==expected||
+       readerMediaOwner(card)!==readerMediaOwner(image)||
+       !card.querySelector(':scope > .prepared-video-play')||!readerHasPlayGlyph(image))return false;
+    paired=true;
+    image.removeEventListener('load',ready);
+    observed?.disconnect();
     const shell=card.ownerDocument.createElement('span');
     shell.className='reader-clip-preview';
     card.before(shell);
     shell.append(card,photo);
     return true;
-  };
-  // A lazy image can report complete before a bitmap is available. WebKit
-  // may also defer the first canvas read until the async decode finishes.
+  }
   function ready(){
     if(pair()||!image.naturalWidth||typeof image.decode!=='function')return;
-    image.decode().then(pair,()=>{});
+    image.decode().then(()=>{
+      if(!pair())requestAnimationFrame(pair);
+    },()=>{});
   }
+  image.addEventListener('load',ready);
   if(image.complete&&image.naturalWidth)ready();
-  else image.addEventListener('load',ready,{once:true});
+  // WebKit can defer decoding until the article is on screen.
+  if(!paired&&image.isConnected&&typeof IntersectionObserver==='function'){
+    observed=new IntersectionObserver(entries=>{
+      if(!entries.some(entry=>entry.isIntersecting))return;
+      observed.disconnect();
+      ready();
+    });
+    observed.observe(image);
+  }
 }
 
 function bindReaderVideos(root,article){

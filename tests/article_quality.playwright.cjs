@@ -1470,6 +1470,37 @@ async function main(){
   passed('PASS preserve the isolated opening quote and the direct or contained reactions in page order');
   assert.deepEqual(quoteLayouts.slice(2),[[],[],[],[]]);
   passed('PASS reject hidden and ad reactions, ambiguous quote containers and duplicate permalinks');
+  const decoding=await p.evaluate(async()=>{
+    const declared='text/html; charset=utf-8';
+    const ascii=t=>Array.from(new TextEncoder().encode(t));
+    const jp=Uint8Array.from([...ascii('<meta charset=EUC-JP><title>'),198,252,203,220,184,236,164,206,202,184,190,207,...ascii('</title>')]);
+    const utf='元の本文と引用を保つ。誤った宣言でも日本語の情報を失わない。';
+    const mojibake='���Υ����ȤϺ���ޤ�����';
+    const label='元サイトの文字化けで判読できません';
+    const clean=(host,line,child='')=>{
+      const el=document.createElement('div');
+      el.innerHTML='<div class="site-feedback-card"><span class="site-feedback-meta">4. 名前</span><div class="site-feedback-body">'+line+child+'</div></div>';
+      describeUnreadableComments(el,'https://'+host+'/archives/300.html');
+      describeUnreadableComments(el,'https://'+host+'/archives/300.html');
+      return [el.textContent,el.querySelectorAll('.reader-source-damaged').length];
+    };
+    const read=(title,body)=>readerCheckedPayload({article:{title,html:'<p>'+body+'</p>',complete:true}},'https://test.example/3','');
+    return {euc:decodeBuffer(jp.buffer,declared),utf:decodeBuffer(new TextEncoder().encode(utf).buffer,'text/html; charset=euc-jp')===utf,
+      bad:[await read('����無効���',utf),await read('タイトル',mojibake.repeat(3))],
+      valid:[await read('入力文字「�」の説明',utf),await read('星の表示例',utf+'�')],
+      marker:clean('gahalog.2chblog.jp',mojibake),unrelated:clean('example.org',mojibake),
+      mixed:clean('itainews.com',mojibake,'<a href="/link">注釈</a>'),
+      ordinary:clean('itainews.com','一文字�の解説'),
+      expected:['4. 名前'+label,1]};
+  });
+  assert(decoding.euc.includes('<title>日本語の文章</title>')&&decoding.utf);
+  passed('PASS select a Japanese encoding from conflicting declarations only with evidence of decoding damage');
+  assert.deepEqual(decoding.bad,[false,false]);
+  assert.deepEqual(decoding.valid,[true,true]);
+  passed('PASS reject seriously garbled title or article text even with a complete response and keep isolated marks');
+  assert.deepEqual(decoding.marker,decoding.expected);
+  assert.equal(decoding.unrelated[1],0);assert.equal(decoding.mixed[1],0);assert.deepEqual(decoding.ordinary,['4. 名前一文字�の解説',0]);
+  passed('PASS report the exact unreadable publisher comment marker without changing author, link, or normal reply');
   const leadSafety=await p.evaluate(()=>{
     const headline='表紙付きの特集記事をどう読むか考えた';
     function clean(host,lead,title=headline,within=''){
@@ -1532,7 +1563,7 @@ async function main(){
   assert.deepEqual(mathMarkup,[['内積を考えると<v,e2>=2 第二成分',1],['内積を考えると=2 第二成分',1],['=2',0],['内積=2',0],['内積<v,e2>=2',0]]);
   passed('PASS repair the source inner product token without changing its following text or interpreting HTML');
   const decodedPreview=await p.evaluate(async()=>{
-    const run=async(switchSource,move=false)=>{
+    const run=async(switchSource,move=false,placeholder=false)=>{
       const root=document.createElement('div');
       root.innerHTML='<div data-reader-post="1"><div class="prepared-video" data-video-key="a"><button class="prepared-video-play">再生</button></div> <a><img></a></div>';
       const img=root.querySelector('img'),card=root.querySelector('.prepared-video');
@@ -1543,15 +1574,22 @@ async function main(){
       ctx.fillStyle='#202020';ctx.fillRect(0,0,400,400);
       ctx.fillStyle='#fff';ctx.beginPath();ctx.moveTo(184,172);ctx.lineTo(240,200);ctx.lineTo(184,228);ctx.fill();
       pairReaderClip(card,{kind:'video',key:'a',url:''},{url:'https://inutomo11.com/archives/1.html'});
+      if(placeholder){
+        const blank=document.createElement('canvas');
+        blank.width=blank.height=2;
+        img.src=blank.toDataURL();
+        await img.decode();await new Promise(done=>requestAnimationFrame(done));
+      }
       if(switchSource)img.dataset.originalSrc=src.replace('000','111');
       if(move)card.after(document.createTextNode('別の話題'));
       img.src=canvas.toDataURL();await img.decode();
       await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+      img.dispatchEvent(new Event('load'));
       return [root.querySelectorAll('.reader-clip-preview').length,root.querySelectorAll('img').length];
     };
-    return [await run(false),await run(true),await run(false,true)];
+    return [await run(false),await run(true),await run(false,true),await run(false,false,true),await run(true,false,true)];
   });
-  assert.deepEqual(decodedPreview,[[1,1],[0,1],[0,1]]);
+  assert.deepEqual(decodedPreview,[[1,1],[0,1],[0,1],[1,1],[0,1]]);
   passed('PASS match the poster after deferred image decoding and leave changed sources and unrelated photos alone');
   const restoredQuoteMedia=await p.evaluate(async()=>{
     const asset=prepareAsset;
@@ -3024,7 +3062,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,160,'article quality check count');
+  assert.equal(completed.size,163,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

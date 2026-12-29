@@ -85,6 +85,14 @@ class FeedRecovery(unittest.TestCase):
         self.assertEqual(self.fetch(url,TimeoutError()),(200,'STALE',OLD))
         self.assertEqual(self.fetch(url,NEW),(200,'MISS',NEW))
 
+    def test_article_media_discovery_keeps_euc_jp_around_a_vendor_glyph(self):
+        doc='<title>元記事の情報を文字化けさせない</title><img alt="日本語の表紙">'
+        # EUC-JP NEC extension in a comment. The strict Python codec rejects
+        # this pair even though browsers display the surrounding words.
+        data=b'<!--\xad\xd1-->'+doc.encode('euc-jp')
+        self.assertIn(doc,self.server.decode_html(data,'text/html; charset=euc-jp'))
+        self.assertIn(doc,self.server.decode_html(doc.encode('utf-8'),'text/html; charset=euc-jp'))
+
     def test_handles_feed_types_and_encoding(self):
         atom=b'<feed xmlns="http://www.w3.org/2005/Atom"><entry><title>atom news</title><link href="https://example.test/atom"/></entry></feed>'
         rdf=b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><item><title>topic</title><link>https://example.test/story</link></item></rdf:RDF>'

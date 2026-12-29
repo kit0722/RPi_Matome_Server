@@ -59,6 +59,27 @@ class ArticleQuality(unittest.TestCase):
         with self.db.connect() as c:
             return dict(c.execute('SELECT * FROM articles WHERE url=?',(u,)).fetchone())
 
+    def test_corrupt_title_is_not_a_successful_article(self):
+        self.queue(self.a)
+        with self.assertRaisesRegex(ValueError,'文字化け'):
+            self.publish(self.a,title='���読めない����')
+        self.assertEqual(self.db.completed_count(),0)
+
+    def test_bad_repair_does_not_replace_a_verified_body_or_its_revision(self):
+        self.queue(self.a)
+        self.publish(self.a)
+        previous=self.row(self.a)['revision']
+        with self.assertRaisesRegex(ValueError,'文字化け'):
+            self.publish(self.a,body='<div>'+'&#65533;原&#65533;'*12+'</div>')
+        self.assertEqual(self.row(self.a)['revision'],previous)
+        self.assertEqual(self.db.article(self.a)['html'],story())
+
+    def test_replacement_character_in_explanation_and_metadata_are_not_encoding_failure(self):
+        self.queue(self.a)
+        body='<div data-label="������������">文字化けの記号「�」について解説します。</div>'
+        self.publish(self.a,body,title='「�」の使い方')
+        self.assertEqual(self.db.article(self.a)['html'],body)
+
     def test_rotating_listing_cannot_expire_a_recent_rss_omission(self):
         self.db.discover([dict(self.item(self.a),listing=True), self.item(self.b)])
         self.db.discover([self.item(self.c)],authoritative=True)

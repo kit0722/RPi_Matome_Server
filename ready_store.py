@@ -172,6 +172,13 @@ def _publisher_listing(url):
                 or re.match(r'blog\.esuteru\.com/(?:lite/)?archives/[0-9]+/comments(?:[/?]|$)', address))
 
 
+def _damaged_text(text, minimum):
+    if not text or '\ufffd' not in text:
+        return False
+    marks = text.count('\ufffd')
+    return marks >= minimum and marks * 5 >= len(''.join(text.split()))
+
+
 def _story_address(raw):
     try:
         u = urllib.parse.urlsplit(str(raw or ''))
@@ -297,7 +304,9 @@ class _StoryText(HTMLParser):
                 self.literal = True
 
     def profile(self, url, snapshot):
-        text = unicodedata.normalize('NFKC', ''.join(self.parts)).casefold()
+        original = ''.join(self.parts)
+        self.damaged = _damaged_text(snapshot.get('title'), 4) or _damaged_text(original, 12)
+        text = unicodedata.normalize('NFKC', original).casefold()
         quality = snapshot.get('quality') or {}
         ref = quality.get('forum_ref')
         thread = (_story_hash(ref) if isinstance(ref,str) and
@@ -2081,7 +2090,10 @@ class ReadyStore:
                         not body.get('complete') or not body.get('html') or
                         self._snapshot_revision(body, body.get('assets') or []) != entry['revision']):
                     raise ValueError('inconsistent generation')
-                profile = _StoryText.read(url, body)
+                parsed = _StoryText()
+                parsed.feed(body['html'])
+                parsed.close()
+                profile = parsed.profile(url, body)
                 photo_matches = self._matching_photos(url,profile,body.get('assets') or ())
             except (ValueError, OSError, KeyError, AttributeError, TypeError, UnicodeError, RecursionError):
                 self.fail(url,'本文の完全性が未確認',observed=(entry['body_file'],entry['revision']))
@@ -2094,7 +2106,7 @@ class ReadyStore:
                     continue
                 # A valid old body is still readable until replacement. A bad
                 # body has no place in discovery, counts or the new buffer.
-                if not profile['rendered'] or profile['missing'] or profile['required_failed']:
+                if parsed.damaged or not profile['rendered'] or profile['missing'] or profile['required_failed']:
                     self._remember_vacancy(c,row)
                     self._forget_story(c, url)
                     c.execute("""UPDATE articles SET state='retry',attempts=0,retry_at=0,
@@ -2256,6 +2268,8 @@ class ReadyStore:
         if check.unit or check.card:
             raise ValueError('記事品質: 途中で切れたレスまたは読者コメント')
         evidence = check.profile(url, snapshot)
+        if check.damaged:
+            raise ValueError('記事品質: タイトルまたは本文の文字化けを検出')
         if not check.content or not evidence['rendered']:
             raise ValueError('empty extracted article')
         if quality:
