@@ -1266,8 +1266,15 @@ function dedupeReaderStatuses(root,scoped){
   }
 }
 function readerMediaOwner(el){
-  return el.closest('[data-reader-post],.site-feedback-card') ||
+  const owner=el.closest('[data-reader-post],.site-feedback-card') ||
     el.closest('[data-gossip-reply-unit],[data-required-reply="1"],.resHtml,.resBody,.t_b');
+  if(owner?.matches('[data-raw-first-reply="1"]')){
+    const head=owner.querySelector('[data-reader-head="1"]');
+    // Older saved snapshots occasionally include the article lead twice,
+    // once outside and once just inside the restored first message.
+    if(head && (el.compareDocumentPosition(head)&Node.DOCUMENT_POSITION_FOLLOWING))return null;
+  }
+  return owner;
 }
 function readerMediaKeys(scopes=new WeakMap()){
   let next=0;
@@ -1304,6 +1311,18 @@ function retainReaderPhotos(root,canonical,scoped){
       if(cards.get(card).has(key))discard(img);
       else cards.get(card).add(key);
       continue;
+    }
+    if(img.matches('.direct-image-preview')){
+      const next=img.nextElementSibling;
+      if(next?.matches('.x-static-card,.instagram-static-card')&&
+         Array.from(next.querySelectorAll('img:not(.prepared-video img)')).some(n=>canonical(readerPhotoSource(n))===key)){
+        // Keep the resolved photo with its quotation. Never match a
+        // neighbouring numbered reply or a clip's poster.
+        const link=img.previousElementSibling;
+        if(link?.matches('a[data-direct-image-expanded="1"]')&&!link.childElementCount&&
+           /^https?:\/\/\S+$/i.test(link.textContent.trim())&&canonical(link.href)===key)link.remove();
+        discard(img);continue;
+      }
     }
     const identity=scoped(img,key);
     if(seen.has(identity)){discard(img);continue}
@@ -1488,9 +1507,45 @@ function readerVideoBlocked(root,link){
   const box=link.closest('.prepared-video,.youtube-inline-card,nav,aside,footer,.ads,.ad,.sponsored,.site-feedback-card,[hidden],[aria-hidden="true"]');
   return !!box&&root.contains(box);
 }
+// A publisher may repeat one clip in a plain link, a player and an
+// embedded quote. Reuse the sources, but not a different reply's player.
+// Unknown or unresolved records never prove that a clip can be replaced.
+function consolidateReaderClips(root,items){
+  const records=[],known=new Map(),groups=new Map();
+  for(const item of items){
+    const key=readerVideoTarget(item?.url)?.key;
+    if(!key||key!==item.key||item.kind==='audio'){records.push(item);continue;}
+    let record=known.get(key);
+    if(!record){
+      record={...item,urls:[]};records.push(record);known.set(key,record);
+    }
+    for(const url of [item.url,...(Array.isArray(item.urls)?item.urls:[])]){
+      if(url&&!record.urls.includes(url))record.urls.push(url);
+    }
+    for(const k of ['poster','tweet_id','tweet_token','media_id']){
+      if(!record[k]&&item[k])record[k]=item[k];
+    }
+  }
+  if(!known.size)return records;
+  for(const card of root.querySelectorAll('.prepared-video[data-video-key]')){
+    const key=card.dataset.videoKey;
+    if(!known.has(key)||!card.querySelector('.prepared-video-play'))continue;
+    const owner=readerMediaOwner(card)||root;
+    if(!groups.has(owner))groups.set(owner,new Map());
+    const players=groups.get(owner),first=players.get(key);
+    if(!first){players.set(key,card);continue;}
+    const button=first.querySelector('.prepared-video-play');
+    const img=card.querySelector('.prepared-video-play img');
+    if(img&&!button.querySelector('img'))button.prepend(img);
+    const source=card.querySelector('a.prepared-video-source');
+    if(source&&!first.querySelector('a.prepared-video-source'))first.append(source);
+    if(card.dataset.requiredMedia==='1')first.dataset.requiredMedia='1';
+    card.remove();
+  }
+  return records;
+}
 function bindReaderVideos(root,article){
   const bindings=new WeakMap(),byKey=new Map(),clips=new Map(),players=new Map();
-  const group='.x-static-card,.instagram-static-card';
   const post='[data-reader-post],.site-feedback-card,.x-static-card,.instagram-static-card';
   function register(record){
     if(!record?.key)return;
@@ -1506,7 +1561,7 @@ function bindReaderVideos(root,article){
     if(!players.has(record.key))players.set(record.key,[]);
     players.get(record.key).push(card);
   }
-  for(const record of article.videos||[])register(record);
+  for(const record of consolidateReaderClips(root,article.videos||[]))register(record);
   for(const card of root.querySelectorAll('.prepared-video[data-video-key]')){
     let record=byKey.get(card.dataset.videoKey);
     if(!record&&card.dataset.directSource){
@@ -1526,9 +1581,9 @@ function bindReaderVideos(root,article){
       record={key:media.href,url:media.href,directOnly:true};
       register(record);
     }
-    const scope=a.closest(group);
+    const scope=readerMediaOwner(a);
     const here=a.closest(post);
-    const candidates=(players.get(record.key)||[]).filter(card=>!scope||scope===card.closest(group));
+    const candidates=(players.get(record.key)||[]).filter(card=>scope===readerMediaOwner(card));
     let card=candidates.find(card=>card.closest(post)===here)||candidates[0];
     if(!card){
       card=document.createElement('div');card.className='prepared-video';card.dataset.videoKey=record.key;

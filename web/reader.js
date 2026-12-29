@@ -1291,6 +1291,24 @@ function videoSourceUrls(video) {
   return out.filter(url=>!isNonRequiredMediaUrl(url)).sort((a,b)=>rank(a)-rank(b));
 }
 
+function readerClipContainer(node,root){
+  return node.closest('.x-static-card,.instagram-static-card')||readerMediaOwner(node)||root;
+}
+function retainVideoAlternates(keep,drop){
+  const sources=videoSourceUrls(keep);
+  for(const url of videoSourceUrls(drop)){
+    if(sources.includes(url))continue;
+    // Do not start a second network request during extraction.
+    const source=keep.ownerDocument.createElement('source');
+    source.dataset.videoSource=url;keep.append(source);
+  }
+  for(const k of ['tweetId','mediaId','videoPoster','requiredMedia']){
+    if(!keep.dataset[k]&&drop.dataset[k])keep.dataset[k]=drop.dataset[k];
+  }
+  if(!keep.dataset.videoPoster&&!keep.hasAttribute('poster')&&drop.getAttribute('poster'))
+    keep.dataset.videoPoster=drop.getAttribute('poster');
+}
+
 function removeDuplicateVideoMedia(root=document) {
   if (!root) return;
 
@@ -1298,7 +1316,7 @@ function removeDuplicateVideoMedia(root=document) {
   // 大きい direct-video-preview を優先して1つだけ残す。
   const videoGroups=new Map();
   for (const video of [...root.querySelectorAll('video')]) {
-    const post=video.closest('.x-static-card,.instagram-static-card')||root;
+    const post=readerClipContainer(video,root);
     if(!videoGroups.has(post))videoGroups.set(post,new Map());
     const byUrl=videoGroups.get(post);
     const urls = videoSourceUrls(video);
@@ -1315,6 +1333,7 @@ function removeDuplicateVideoMedia(root=document) {
     };
     const keep = score(video) >= score(prev) ? video : prev;
     const drop = keep === video ? prev : video;
+    retainVideoAlternates(keep,drop);
     drop.remove();
     byUrl.set(key, keep);
   }
@@ -1341,6 +1360,7 @@ function removeDuplicateVideoMedia(root=document) {
     const poster = normalizedMediaUrl(video.getAttribute('poster') || '');
     if (poster) {
       for (const img of [...root.querySelectorAll('img[src]')]) {
+        if (readerClipContainer(img,root)!==readerClipContainer(video,root))continue;
         if (normalizedMediaUrl(img.getAttribute('src') || img.src || '') !== poster) continue;
         const vr = video.getBoundingClientRect?.();
         const ir = img.getBoundingClientRect?.();
@@ -1358,7 +1378,7 @@ function expandDirectVideoLinks(root=document) {
         isNonRequiredMediaUrl(href)||isAffiliateAdUrl(href,location.href)) continue;
     a.dataset.videoExpanded = '1';
     const key = normalizedMediaUrl(href);
-    const already = [...root.querySelectorAll('video')].find(v => videoSourceUrls(v).includes(key));
+    const already = [...root.querySelectorAll('video')].find(v => readerClipContainer(a,root)===readerClipContainer(v,root) && videoSourceUrls(v).includes(key));
     if (already) continue;
     const video = document.createElement('video');
     video.className = 'direct-video-preview'; video.controls = true; video.preload = 'metadata';
@@ -3930,7 +3950,7 @@ function threadParts(doc,baseUrl){
     // Only the publisher's first, single-message wrapper is a valid
     // boundary. The original classes will be discarded by sanitize().
     if(host==='alfalfalfa.com'&&seq==='1'&&num==='1'&&head.matches('.res_block > .res_info')&&
-       head.nextElementSibling===body&&/^\s*1\s*[:：.]?\s*$/.test(label)&&
+       head.nextElementSibling===body&&/^\s*1(?:\s|[:：.]|$)/.test(label)&&
        head.parentElement.querySelectorAll('.res_info').length===1)
       head.parentElement.dataset.readerFirstUnit='1';
     if(head.matches('.ent_res>.ent_header'))head.dataset.readerNumber=num;
@@ -8388,6 +8408,9 @@ function rawReplyMarkerLeaves(root, allowStandalone=false) {
   if (!root?.querySelectorAll) return [];
   const selector='p,div,section,li,td,dd,dt,blockquote,span,font';
   return [...root.querySelectorAll(selector)].filter(el=>{
+    // A publication counter (for example one comment at 1:00) is not
+    // the opening post. It can precede both an introductory quote and #2.
+    if(el.closest('.posted1p,.commentprc,.commentpr'))return false;
     const n=rawReplyMarkerNumber(el,allowStandalone);
     if(n==null) return false;
     // Keep the smallest marker node so parent containers containing replies are not selected.
@@ -8427,7 +8450,7 @@ function firstReplySlice(scope, allowIsolatedStandalone=false) {
   // A Range ending inside the next nested .res_info clones an empty
   // second heading plus the intervening recommendation strip.
   const opener=scope?.querySelector?.('[data-reader-first-unit="1"] > [data-reader-head="1"]');
-  if(opener&&/^\s*1\s*[:：.]?\s*$/.test(opener.textContent)&&
+  if(opener&&/^\s*1(?:\s|[:：.]|$)/.test(opener.textContent)&&
      opener.nextElementSibling?.matches('[data-reader-post="1"]')&&
      opener.parentElement.querySelectorAll('[data-reader-head],[data-reader-post]').length===2){
     const first=opener.parentElement;

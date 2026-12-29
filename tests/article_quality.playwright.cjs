@@ -1565,6 +1565,63 @@ async function main(){
   passed('PASS keep HeartLog photo openers before the fold in three byline variants');
   assert.deepEqual(history.slice(4),[[1,'A'],[0,'DIV']]);
   passed('PASS keep the Konoyubi full cover before the first reply without promoting a third party banner');
+  const leads=await p.evaluate(()=>{
+    const parse=src=>new DOMParser().parseFromString(src,'text/html');
+    const cover='<img src="https://livedoor.blogimg.jp/a/cover.png">';
+    const post=(n,what)=>'<div class="res_block"><div class="res_info"><span class="res_num">'+n+
+       ':</span><span>読者 2026/12/29 15:02:00</span></div><div class="res_body">'+what+'</div></div>';
+    const base='https://alfalfalfa.com/articles/555.html';
+    const doc=parse('<div class="article_body"><div class="eye-catch">'+cover+'</div>'+
+      post(1,'第一声')+'</div><div class="article_bodymore">'+post(8,'別のレス')+'</div>');
+    threadParts(doc,base);
+    const first=rawFirstReplyBundle(doc,doc.body);
+    const gated=parse('<div class="blogbody"><div class="posted1p"><a href="/123#comments"><span class="commentprc">1</span><span>：コメント</span></a></div>'+
+       '<div class="main"><blockquote>冒頭の引用文</blockquote>'+cover+'</div><div class="mainmore">'+
+       '<span class="t_name">2: 読者</span><p class="r2">次の本文</p></div></div>');
+    const life='https://lifehack2ch.livedoor.biz/archives/123.html';
+    removeTemplateFurniture(gated,life);threadParts(gated,life);
+    const falseOne=prepareRawFirstReply(gated,gated.body,life);
+    const legacy=parse('<div>'+cover+'</div><div data-raw-first-reply="1" data-required-reply="1"><div>'+cover+'</div>'+
+       '<div data-reader-head="1">1</div><div data-reader-post="1">本文</div></div>'+
+       '<div data-reader-head="2">2</div><div data-reader-post="2">'+cover+'</div>'+
+       '<div data-reader-head="3">3</div><div data-reader-post="3">'+cover+'</div>');
+    retainReaderPhotos(legacy.body,canonicalMediaKey,readerMediaKeys());
+    return [!!first,first?.textContent.includes('第一声'),first?.querySelectorAll('img').length,!!falseOne,
+      legacy.images.length,legacy.querySelectorAll('[data-reader-post] img').length];
+  });
+  assert.deepEqual(leads.slice(0,4),[true,true,0,false]);
+  passed('PASS a dated opening message excludes the cover and a counter cannot introduce a bogus reply');
+  assert.deepEqual(leads.slice(4),[2,2]);
+  passed('PASS already saved duplicate covers do not hide photos intentionally quoted by two different replies');
+  const videoGallery=await p.evaluate(()=>{
+    const isolated=document.implementation.createHTMLDocument('');
+    const root=isolated.createElement('div');
+    const url='https://video.twimg.com/amplify_video/918273645/vid/avc1/400x300/sample.mp4';
+    const full=url.replace('400x300','800x600'),key=preparedVideoKey(url);
+    const card='<div class="prepared-video" data-video-key="'+key+'"><button class="prepared-video-play"></button></div>';
+    const record=(u,poster)=>({key,url:u,urls:[u],poster,kind:'video'});
+    root.innerHTML='<div data-reader-post="1">本文'+card+'<div class="x-static-card">引用も残す'+card+'</div></div>'+
+      '<div data-reader-post="2">別の投稿'+card+'</div>';
+    const items=[record(url,''),record(full,'/local.jpg'),record(url,'')];
+    const merged=consolidateReaderClips(root,items);
+    bindReaderVideos(root,{videos:merged});
+    const copies=Array.from(root.querySelectorAll('[data-reader-post]'),el=>el.querySelectorAll('.prepared-video').length);
+    const source=isolated.createElement('div');
+    const movie='<video data-video-source="'+url+'"></video>';
+    source.innerHTML='<div data-reader-post="1">'+movie+movie+'</div><div data-reader-post="2">'+movie+'</div>';
+    removeDuplicateVideoMedia(source);
+    const img='<img src="https://example.test/photo.jpg">';
+    const photos=isolated.createElement('div');
+    photos.innerHTML='<img class="direct-image-preview" src="https://example.test/photo.jpg">'+
+      '<div class="x-static-card">元の投稿'+img+'</div><div data-reader-post="2">'+img+'</div>';
+    retainReaderPhotos(photos,canonicalMediaKey,readerMediaKeys());
+    return [copies,root.textContent.includes('引用も残す'),merged.length,new Set(merged[0].urls).size,
+      merged[0].poster,items.length,source.querySelectorAll('video').length,photos.querySelectorAll('img').length];
+  });
+  assert.deepEqual(videoGallery.slice(0,6),[[1,1],true,1,2,'/local.jpg',3]);
+  passed('PASS a duplicate player in a quote is merged while both bitrates and the next reply survive');
+  assert.deepEqual(videoGallery.slice(6),[2,2]);
+  passed('PASS do not deduplicate videos across replies or duplicate a direct preview beside a quoted photo');
   const good=await read('full');
   assert.equal(good.error,undefined);
   assert.deepEqual(good.calls,[source,source+'?page=2']);
@@ -2119,7 +2176,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,102,'article quality check count');
+  assert.equal(completed.size,106,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

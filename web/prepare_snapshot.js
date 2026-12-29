@@ -757,6 +757,8 @@ async function prepareSnapshot(info) {
     }
     media.replaceWith(card);
   }
+  const clips=consolidateReaderClips(root,preparedVideos);
+  preparedVideos.splice(0,preparedVideos.length,...clips);
   verifyPreparedVideoLinks(root,preparedVideos,wantedVideos);
   // Raw post restoration and site-specific inserts may bypass the first pass.
   for(const el of root.querySelectorAll('base,link,meta,script,style,object,embed'))el.remove();
@@ -916,7 +918,7 @@ function deduplicatePreparedVideos(root) {
     return Number(v.dataset.originalArea)||((parseFloat(v.getAttribute('width'))||rect.width||0)*(parseFloat(v.getAttribute('height'))||rect.height||0));
   };
   for(const video of [...root.querySelectorAll('video')]) {
-    const post=video.closest('.x-static-card,.instagram-static-card')||root;
+    const post=readerClipContainer(video,root);
     if(!videoGroups.has(post))videoGroups.set(post,new Map());
     const byKey=videoGroups.get(post);
     const keys=videoSourceUrls(video).map(preparedVideoKey).filter(Boolean);
@@ -926,7 +928,7 @@ function deduplicatePreparedVideos(root) {
     if(previous){
       keep=score(video)>score(previous)?video:previous;
       const drop=keep===video?previous:video;
-      for(const key of ['tweetId','mediaId','videoPoster'])if(!keep.dataset[key] && drop.dataset[key])keep.dataset[key]=drop.dataset[key];
+      retainVideoAlternates(keep,drop);
       drop.remove();
     }
     for(const key of keys)byKey.set(key,keep);
