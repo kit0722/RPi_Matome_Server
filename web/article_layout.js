@@ -822,6 +822,13 @@ function removePublisherNavigation(root,base){
     }
   }
   if(host==='alfalfalfa.com'){
+    removeBoxes('article.main_article .main_article_contents_inner > .social-list:has(li.social-fb a img)');
+    for(const box of root.querySelectorAll('article.main_article .article_body > ul.manual-related#mainmore:has(> li.imageli > a img)')){
+      if(box.closest(protectedText)||box.querySelector(posts+','+safeParts+',video,.prepared-video,iframe,blockquote,.res_info'))continue;
+      const label=box.previousElementSibling;
+      if(label?.matches('#related-title')&&!label.children.length&&label.textContent.trim()==='関連記事')label.remove();
+      box.remove();
+    }
     for(const box of root.querySelectorAll('[class*="daily-pv-summary-"]')){
       if(!box.querySelector('.war-article')||box.closest(protectedText))continue;
       // In a daily digest the publisher's summaries are the article itself.
@@ -1130,6 +1137,53 @@ function splitReaderHeaderPhotos(root){
     h.textContent=text.replace(/\s+/g,' ');
   }
 }
+function xStatusId(url) {
+  if(!url)return '';
+  try{
+    const u=new URL(url);
+    if(!/^https?:$/.test(u.protocol)||u.username||u.password||u.port||
+       !/^(?:(?:www|mobile|m)\.)?(?:twitter|x)\.com$/.test(u.hostname))return '';
+    return u.pathname.match(/^\/(?:[\w]+|i\/web)\/status(?:es)?\/(\d{1,22})(?:\/|$)/i)?.[1]||'';
+  }catch{return '';}
+}
+
+// The last *own* permalink carries a native embed's publication date.
+// Other links in its paragraph can point to the same third-party status
+// from many distinct posts. Keep a single representation per reply.
+function dedupeReaderStatuses(root,scoped){
+  const seen=new Map();
+  const selector='.x-static-card,[data-tweet-id],blockquote.twitter-tweet,[data-x-embed-preserve="1"]';
+  for(const card of root.querySelectorAll(selector)){
+    if(!root.contains(card)||card.matches('video,.prepared-video')||
+        (!card.matches('.x-static-card')&&card.closest('.x-static-card')))continue;
+    const supplied=card.dataset.tweetId;
+    let id=xStatusId(card.dataset.xStaticUrl)||(/^\d{1,22}$/.test(supplied||'')?supplied:'');
+    if(!id){
+      for(const link of [...card.querySelectorAll('a[href]')].reverse()){
+        if(card.matches('blockquote')&&link.closest('blockquote')!==card)continue;
+        id=xStatusId(link.href);
+        if(id)break;
+      }
+    }
+    id=id||xStatusId(card.getAttribute('cite'));
+    if(!id)continue;
+    const key=scoped(card,id),old=seen.get(key);
+    if(!old){seen.set(key,card);continue;}
+    if(old.contains(card))continue;
+    const rank=n=>n.matches('.x-static-card:not(.x-static-fallback)')?4:
+      n.querySelector('p')?.textContent.trim()?3:n.querySelector('img,.prepared-video,video')?2:1;
+    const keep=rank(card)>rank(old)?card:old,extra=keep===card?old:card;
+    if(keep.matches('blockquote')&&extra.matches('blockquote')){
+      const sources=new Set([...keep.querySelectorAll('img')].map(readerPhotoSource));
+      for(const image of extra.querySelectorAll('img')){
+        const src=readerPhotoSource(image);
+        if(src&&!sources.has(src)){sources.add(src);keep.append(image);}
+      }
+    }
+    seen.set(key,keep);
+    extra.remove();
+  }
+}
 function readerMediaOwner(el){
   return el.closest('[data-reader-post],.site-feedback-card') ||
     el.closest('[data-gossip-reply-unit],[data-required-reply="1"],.resHtml,.resBody,.t_b');
@@ -1265,12 +1319,18 @@ function readerDigestTitle(value,url){
   const title=readerHeadline(value,'アルファルファモザイク',url);
   return title.match(/^(.+?)\s*【(?:summary|HotEntry|BestTag|BestEntry|HotComment)】$/i)?.[1]?.trim()||'';
 }
-function readerDisplayHeadline(hint,prepared,source,url){
+function readerPickupRoute(name,from,to){
+  const article=/^https:\/\/(?:www\.)?alfalfalfa\.com\/articles\/\d+\.html$/;
+  return !!to && to!==from && article.test(from) && article.test(to) &&
+    new URL(from).origin===new URL(to).origin && /[【\[]\s*Pickup(?:\d{8})?\s*[】\]]/i.test(name);
+}
+function readerDisplayHeadline(hint,prepared,source,url,resolvedUrl){
   const title=readerHeadline(prepared,source,url);
   const list=readerHeadline(hint,source,url);
   if(!list||readerTitleKey(list)===readerTitleKey(source))return title||list||'記事';
   if(title){
     const key=readerTitleKey(list),full=readerTitleKey(title);
+    if(readerPickupRoute(list,url,resolvedUrl))return title;
     const linked=readerDigestTitle(list,url);
     if(linked&&readerTitleKey(linked)===full)return title;
     const prefix=key.replace(/(?:\.{3}|…)+$/,'');

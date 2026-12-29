@@ -181,6 +181,7 @@ def _story_hash(value):
 
 class _StoryText(HTMLParser):
     """One pass over inert, prepared markup. A video poster is not a second photo."""
+    HIDDEN = re.compile(r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b', re.I)
     VOID = frozenset('area base br col embed hr img input link meta param source track wbr'.split())
     BLOCK = frozenset('div blockquote p dd dt pre li section h1 h2 h3 article br tr'.split())
     IGNORE = frozenset(('reply-meta', 'mobile-thread-meta', 'gossip-reply-meta', 'site-feedback-section',
@@ -198,9 +199,10 @@ class _StoryText(HTMLParser):
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         cls = set((a.get('class') or '').split())
+        style = a.get('style')
         invisible = ('hidden' in a or a.get('aria-hidden') == 'true' or
                      tag in ('style', 'template', 'noscript', 'script', 'nav', 'footer', 'form', 'button') or
-                     re.search(r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b', a.get('style') or '', re.I))
+                     (style and self.HIDDEN.search(style)))
         if 'site-feedback-card' in cls:
             self.comments += 1
         if not self.suppressed and not invisible:
@@ -231,6 +233,7 @@ class _StoryText(HTMLParser):
             meta = not self.suppressed and not invisible and 'data-reader-head' in a
             self.stack.append((tag, skip, start, meta))
             self.suppressed += skip
+        return a, cls, invisible
 
     def handle_endtag(self, tag):
         if tag in self.VOID:
@@ -2088,6 +2091,13 @@ class ReadyStore:
 
         if not visible(snapshot.get('html')) or not visible(snapshot.get('title')):
             raise ValueError('empty extracted article')
+        quality = snapshot.get('quality') or {}
+        if quality.get('version') == 2:
+            # Compare the exact worker bytes before legacy URL repairs.
+            if quality.get('markup_sha256') != hashlib.sha256(snapshot['html'].encode('utf-8')).hexdigest():
+                raise ValueError('記事品質: 照合済みの本文と保存前の内容が不一致')
+        structured = (snapshot.get('comment_stats') or {}).get('kind') == 'structured'
+        ordered = (quality.get('forum') or {}).get('ordered')
         snapshot=dict(snapshot,html=restore_image_fallbacks(snapshot['html']))
         assets = set(snapshot.get('assets') or [])
         if snapshot.get('thumb') not in assets:
@@ -2097,46 +2107,75 @@ class ReadyStore:
 
         class Check(_StoryText):
             content = False
-            hidden = 0
+            hidden = unit = card = 0
+            body_seen = filled = False
 
             def handle_data(self, data):
                 super().handle_data(data)
-                if not self.hidden and not self.content and visible(data):
-                    self.content = True
+                if not self.hidden and (not self.content or (self.unit and not self.filled)) and visible(data):
+                    self.content = self.filled = True
 
             def handle_endtag(self, tag):
                 super().handle_endtag(tag)
-                if tag in ('style','template','noscript') and self.hidden:
-                    self.hidden -= 1
+                depth = len(self.stack)
+                if self.hidden > depth:
+                    self.hidden = 0
+                if self.unit > depth:
+                    if not self.filled:
+                        raise ValueError('記事品質: 読者コメントまたはレスの本文が空です')
+                    self.unit = 0
+                if self.card > depth:
+                    if not self.body_seen:
+                        raise ValueError('記事品質: 読者コメントの本文がありません')
+                    self.card = 0
 
             def handle_starttag(self, tag, attrs):
-                super().handle_starttag(tag, attrs)
-                attrs = dict(attrs)
-                for field in ('data-reader-head', 'data-reader-post'):
-                    if field in attrs:
-                        boundaries.append((field, attrs[field]))
+                attrs, classes, invisible = super().handle_starttag(tag, attrs)
+                depth = len(self.stack)
+                if invisible and not self.hidden and tag not in self.VOID:
+                    self.hidden = depth
                 if tag in ('script','iframe','object','embed','base','link','meta') or any(
                         k.startswith('on') or k in ('srcdoc','ping','background') for k in attrs):
                     raise ValueError('active/unprepared element: '+tag)
+                if not attrs and tag not in ('video','audio','svg','canvas'):
+                    return
+                for field in ('data-reader-head', 'data-reader-post'):
+                    if field in attrs:
+                        boundaries.append((field, attrs[field]))
                 for key in ('src','poster','data-prepared-gif','data-prepared-poster'):
                     if attrs.get(key) and attrs[key] not in assets:
                         raise ValueError('unprepared media reference: '+attrs[key])
                 if attrs.get('srcset') or ('url(' in (attrs.get('style') or '').lower()):
                     raise ValueError('unprepared media alternative')
-                if tag in ('style','template','noscript'):
-                    self.hidden += 1
-                classes = (attrs.get('class') or '').split()
-                if not self.hidden and (tag in ('video','audio','svg','canvas') or
+                # A header, author name or neighbouring reply cannot satisfy an
+                # empty post. Only check records produced by the structured
+                # extractor. Imported unmarked HTML has no such boundaries.
+                if structured and 'site-feedback-card' in classes:
+                    if self.card or self.unit or self.hidden or tag in self.VOID:
+                        raise ValueError('記事品質: 読者コメントの枠が不正です')
+                    self.card = depth
+                    self.body_seen = False
+                comment = structured and 'site-feedback-body' in classes
+                if comment:
+                    if not self.card or self.body_seen or depth != self.card+1:
+                        raise ValueError('記事品質: 読者コメントの本文の対応が不正です')
+                    self.body_seen = True
+                if comment or (ordered and 'data-reader-post' in attrs):
+                    if self.hidden or self.unit or tag in self.VOID or (self.card and not comment):
+                        raise ValueError('記事品質: 読者コメントまたはレスの枠が不正です')
+                    self.unit, self.filled = depth, False
+                if not self.hidden and not invisible and (tag in ('video','audio','svg','canvas') or
                         (tag=='img' and (attrs.get('src') or attrs.get('data-prepared-gif'))) or
                         'prepared-video' in classes or 'youtube-inline-card' in classes):
-                    self.content = True
+                    self.content = self.filled = True
         check = Check()
         check.feed(snapshot['html'])
         check.close()
+        if check.unit or check.card:
+            raise ValueError('記事品質: 途中で切れたレスまたは読者コメント')
         evidence = check.profile(url, snapshot)
         if not check.content or not evidence['rendered']:
             raise ValueError('empty extracted article')
-        quality = snapshot.get('quality') or {}
         if quality:
             if quality.get('reader_comments') != evidence['comments']:
                 raise ValueError('記事品質: 読者コメントが抽出件数と不一致')

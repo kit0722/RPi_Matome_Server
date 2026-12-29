@@ -34,11 +34,11 @@ const raw1=pageOf(reply(1,'この町で見つけた古い写真を見てきま�
   '<div class="related-articles">ランキング用の別記事タイトル</div>',comment(1)+comment(2),'<a rel="next" href="?page=2">次のページ</a>');
 const raw2=pageOf(reply(3,'二ページ目の最初の文章です。')+
   reply(4,'二ページ目の最後の文章も読めました。'),comment(1)+comment(3),'<a rel="next" href="/archives/1001.html">次の記事</a>');
-async function stub(page,extracted,log){
+async function stub(page,extracted,log,origin=server){
   page.on('pageerror',e=>log.errors.push(e.name));
   await page.route('**/*',async r=>{
     const u=new URL(r.request().url()),key=u.pathname;
-    if(u.origin!==server){log.external++;return r.abort()}
+    if(u.origin!==origin){log.external++;return r.abort()}
     if(/^\/[\w.-]+\.(?:html|css|js)$/.test(key)){
       const f=path.join(web,path.basename(key));
       if(fs.existsSync(f))return r.fulfill({path:f});
@@ -1891,8 +1891,120 @@ async function main(){
     forced:[true,true,true,true],declined:true});
   passed('PASS only an explicit article retry refreshes the associated reader source and a partial single page stays incomplete');
   assert.deepEqual(log.errors,[]);assert.equal(log.external,0);
-  assert.equal(completed.size,90,'article quality check count');
-  console.log('PASS ARTICLE_QUALITY 90');
+  await start();
+  const promotions=await p.evaluate(()=>{
+    const source='https://alfalfalfa.com/articles/11.html';
+    const menu='<div class="social-list"><ul><li class="social-fb"><a href="/share"><img src="/facebook_64x64.png"></a></li></ul></div>';
+    const promo='<div id="related-title">関連記事</div><ul class="manual-related" id="mainmore">'+
+      '<li class="imageli"><a href="/articles/13.html"><img src="//resize.blogsys.jp/b.jpg">案内枠</a></li></ul>';
+    const layout=(host)=>{
+      const doc=new DOMParser().parseFromString('<article class="main_article"><div class="main_article_contents_inner">'+
+        menu+'<div class="article_body"><p>冒頭</p>'+promo+'<div class="res_block"><b class="res_info">2</b>'+
+        '<div class="res_body">発言'+promo+'<img src="/original.png"></div></div>'+
+        '<div class="site-feedback-card">'+promo+'最後の感想</div>'+
+        '<ul class="manual-related" id="mainmore"><li class="imageli"><a href="/"><img src="/story.png"></a>'+
+        '<div class="t_b">記事の続き</div></li></ul></div>'+menu+'</div></article>','text/html');
+      removePublisherNavigation(doc,host);
+      return [doc.querySelectorAll('.social-list').length,doc.querySelectorAll('img').length,
+        doc.querySelectorAll('#related-title').length,doc.body.textContent];
+    };
+    return [layout(source),layout('https://else.test/articles/11.html')];
+  });
+  assert.deepEqual(promotions[0],[0,4,2,'冒頭2発言関連記事案内枠関連記事案内枠最後の感想記事の続き']);
+  assert.deepEqual(promotions[1].slice(0,3),[2,7,3]);
+  passed('PASS remove only the publisher share and manual promotion widgets before media registration');
+  await start();
+  const relabel=await p.evaluate(()=>{
+    const src='https://alfalfalfa.com/articles/100.html', dest='https://alfalfalfa.com/articles/200.html';
+    const photo='https://livedoor.blogimg.jp/sample/imgs/a/b/abcdef01-s.jpg';
+    const lead='駅前の図書館で',tag='冬に見つけた図書館の古い窓を季節ごとに撮影した記録';
+    const heading='【記録】'+lead+tag, name=heading+'【Pickup20261226】', edited=lead+'建物の移り変わりを見守る写真展';
+    const extract=(mode)=>{
+      const documentFor=(url,title,pic,main,info='')=>new DOMParser().parseFromString(
+        '<meta property="og:image" content="'+pic+'"><meta property="og:url" content="'+url+'">'+
+        '<header class="main_article_header"><div class="main_article_title">'+title+'</div>'+
+        '<div class="main_article_info">'+info+'</div></header>'+
+        '<article class="main_article"><div class="article_body">'+main+'</div></article>','text/html');
+      const eye='<div class="eye-catch"><img class="pict" src="'+photo+'"></div>';
+      const row='<div class="daily_popular_title"><a href="'+dest+'">'+heading+'</a></div>';
+      const index=documentFor(src,name,photo,eye+(mode==='no-story'?'':row)+(mode==='own'?
+        '<div class="t_b">独立した本文</div>':'')+(mode==='twice'?row:''));
+      const topic='<a href="/tag/'+encodeURIComponent(mode==='bad-path'?'無関係':tag)+'">'+tag+'</a>';
+      const target=documentFor(mode==='canonical'?src:dest,edited,mode==='photo'?photo+'2':photo,
+        (mode==='cover'?'':eye)+(mode==='empty'?'':'<div class="res_block"><div class="res_info">1</div>'+
+        '<div class="res_body">本文</div></div>'),mode==='no-tag'?'':topic);
+      return confirmedPickupRetitle(index,src,name,target,dest,mode==='unrelated'?'無関係な別記事':edited);
+    };
+    return [matchesPickup(name,edited),['ok','canonical','photo','cover','no-tag','no-story','own','twice',
+      'empty','unrelated','bad-path'].map(extract),
+      readerDisplayHeadline(name,edited,'アルファルファモザイク',src,dest)===edited,
+      readerDisplayHeadline(name,edited,'アルファルファモザイク',src,'https://other.test/articles/200.html')===name,
+      readerDisplayHeadline(name,edited,'アルファルファモザイク',src,src)===name];
+  });
+  assert.deepEqual(relabel,[false,[true,...Array(10).fill(false)],true,true,true]);
+  passed('PASS distinguish a retitled Pickup with matching story link, canonical addresses, local artwork and encoded topic from unrelated pages');
+  await start();
+  const savedEmbed=await p.evaluate(async()=>{
+    const holder=document.createElement('article');
+    const url='https://x.com/sample/status/20000002';
+    const links=Array.from({length:5},(_,i)=>'<a href="https://x.com/hashtag/word'+i+'">#語'+i+'</a>').join(' ');
+    const quote='<blockquote data-x-embed-preserve="1" class="twitter-tweet"><p>前半の引用<br>後半の引用 '+links+
+      '</p>— 筆者 (@sample) <a href="'+url+'">掲載日</a></blockquote>';
+    holder.innerHTML='<div data-reader-post="2"><a href="'+url+'">'+url+'</a><b>引用直前の本文</b>'+quote+'</div>'+
+      '<div class="site-feedback-card">'+quote.replace('前半の引用','読者の引用')+'</div>'+
+      '<div data-reader-head="3" class="t_h">3: 別の人</div><div data-reader-post="3" class="t_b">別の発言と続く記事の本文を保持する</div>';
+    document.body.append(holder);
+    const old=window.fetch;let calls=0;
+    window.fetch=async()=>{calls++;return new Response('',{status:410})};
+    try{
+      removeGenericArticleNoise(holder,'https://article.test');
+      const hasText=holder.querySelector('blockquote p')?.textContent.includes('後半の引用')||false;
+      const warnings=[];
+      await prepareXPosts(holder,warnings);
+      cleanupXEmbedDuplicates(holder);
+      const cards=[...holder.querySelectorAll('.x-static-card')];
+      return [hasText,calls,warnings.length,cards.length,cards[0]?.previousElementSibling?.tagName,
+        ...cards.map(n=>[n.querySelector('p')?.textContent.split('\n')[0],
+          n.textContent.includes('後半の引用'),n.textContent.includes('#語4'),n.textContent.includes('掲載日'),
+          n.querySelector('a:last-child')?.href.endsWith('/status/20000002'),!n.querySelector('script,iframe')])];
+    }finally{window.fetch=old;holder.remove()}
+  });
+  assert.deepEqual(savedEmbed,[true,1,1,2,'B',['前半の引用',true,true,true,true,true],['読者の引用',true,true,true,true,true]]);
+  passed('PASS keep line breaks, hashtags and native quotations with their reply when an earlier bare status URL is unavailable');
+  await start();
+  const embedOrder=await p.evaluate(()=>{
+    const holder=document.createElement('div');
+    const url=id=>'https://x.com/topic/status/'+id;
+    const quote=(i,text)=>'<blockquote class="twitter-tweet" data-x-embed-preserve="1">'+
+      (text?'<p>'+text+'<a href="'+url(9999)+'">参照</a></p>':'')+'<a href="'+url(i)+'">発表日</a></blockquote>';
+    holder.innerHTML='<div data-reader-post="5">'+quote(1001,'')+quote(1001,'本文一')+
+      quote(1002,'本文二')+quote(1002,'本文二')+'</div><div data-reader-post="6">'+quote(1002,'次の人')+'</div>';
+    dedupeArticleMedia(holder);
+    return [...holder.querySelectorAll('blockquote')].map(e=>[e.parentElement.dataset.readerPost,e.querySelector('p')?.firstChild?.textContent]);
+  });
+  assert.deepEqual(embedOrder,[['5','本文一'],['5','本文二'],['6','次の人']]);
+  passed('PASS use the native status permalink to retain distinct quotes of the same source and prefer a complete caption over a placeholder');
+  const worker=await browser.newPage({serviceWorkers:'block'});
+  const loopback='http://127.0.0.1:61853';
+  const mock={errors:[],external:0,attempts:[]};
+  try{
+    await stub(worker,{},mock,loopback);
+    await worker.goto(loopback+'/prepare.html?worker=1&url='+encodeURIComponent(source));
+    const result=await worker.evaluate(async({html,url})=>{
+      fetchDecoded=async()=>({text:html,finalUrl:url});
+      const shot=await extractArticle();
+      return {html:shot.html,version:shot.quality.version,digest:shot.quality.markup_sha256};
+    },{url:source,html:pageOf(reply(1,'本文と記号 &amp; 絵文字🙂を保存する検査です。')+
+      reply(2,'続きの段落に置いた言葉も残します。'),comment(1)+comment(2),'')});
+    assert.equal(result.version,2);
+    assert.ok(result.html.includes('🙂')&&result.html.includes('site-feedback-card'));
+    assert.equal(result.digest,hash(result.html));
+    assert.notEqual(result.digest,hash(result.html.replace('言葉','文字')));
+    assert.equal(mock.external,0);assert.deepEqual(mock.errors,[]);
+  }finally{await worker.close()}
+  passed('PASS compare the exact verified worker HTML including non-ASCII text and comments at the persistence boundary');
+  assert.equal(completed.size,95,'article quality check count');
+  console.log('PASS ARTICLE_QUALITY 95');
  }finally{await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

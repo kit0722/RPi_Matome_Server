@@ -1795,13 +1795,7 @@ function dedupePreparedMediaDisplay(root){
   if(!root)return;
   const scopes=new WeakMap();
   const scoped=readerMediaKeys(scopes);
-  const xseen=new Set();
-  const xPreferred=[...root.querySelectorAll('.x-static-card')];
-  const xOthers=[...root.querySelectorAll('[data-tweet-id],blockquote[data-tweet-id],blockquote.twitter-tweet,[data-x-embed-preserve="1"]')].filter(el=>!el.closest(".x-static-card")&&!el.matches("video,.prepared-video"));
-  for(const card of [...xPreferred,...xOthers]){
-    const href=card.dataset?.xStaticUrl||card.querySelector?.('a[href*="/status/"]')?.href||card.getAttribute?.('cite')||'';const id=card.dataset?.tweetId||((String(href).match(/\/status\/(\d+)/)||[])[1])||'';
-    if(!id)continue;const ref=scoped(card,id);if(xseen.has(ref)){card.remove();continue;}xseen.add(ref);
-  }
+  dedupeReaderStatuses(root,scoped);
   const iseen=new Set();
   const iPreferred=[...root.querySelectorAll('.instagram-static-card')];
   const iOthers=[...root.querySelectorAll('[data-instagram-post-id],[data-instagram-post-url],blockquote.instagram-media')].filter(el=>!iPreferred.includes(el));
@@ -2186,7 +2180,7 @@ async function loadPreparedArticle() {
   }
   const article=data.article;
   const mobileImageProfile=data.mobile_image || {enabled:false,max_width:720,quality:55};
-  const displayedTitle=readerDisplayHeadline(params.get("title"),article.title,siteName,requestedUrl);
+  const displayedTitle=readerDisplayHeadline(params.get("title"),article.title,siteName,requestedUrl,article.original_url);
   titleEl.textContent=displayedTitle;document.title=displayedTitle;
   originalLink.href=article.original_url || requestedUrl;
   metaEl.replaceChildren();

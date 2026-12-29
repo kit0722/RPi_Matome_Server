@@ -534,6 +534,62 @@ class ArticleQuality(unittest.TestCase):
         self.publish(self.a,story()+row(1)+header(2)+row('p2_1'),quality=q)
         self.assertEqual(self.db.completed_count(),1)
 
+    def test_worker_proof_rejects_same_count_replacement_and_reordered_comments(self):
+        import hashlib
+        self.queue(self.a)
+        def comment(n, text):
+            return ('<div class="site-feedback-card" data-comment-number="'+n+'">'
+                    '<div class="site-feedback-meta">読者'+n+'</div>'
+                    '<div class="site-feedback-body">'+text+'</div></div>')
+        first, last = comment('1','最初 &amp; 本文'), comment('2','末尾の返信🙂')
+        def markup(cards):
+            return story()+'<section class="site-feedback-section" data-reader-feedback="1">'+cards+'</section>'
+        good=markup(first+last)
+        digest=hashlib.sha256(good.encode('utf-8')).hexdigest()
+        stats=dict(kind='structured',expected=2,verified=2,appended=2,final=2)
+        quality=dict(reader_comments=2,version=2,markup_sha256=digest)
+        for bad in (markup(last+first),markup(first+first),good.replace('返信','誤植'),good.replace('返信',''),
+                    good.replace('読者1','読者3'),good.replace('最初','最後')):
+            with self.subTest(size=len(bad)),self.assertRaisesRegex(ValueError,'記事品質'):
+                self.publish(self.a,bad,quality=quality,comment_stats=stats)
+        for token in ('',None,digest[:17]):
+            with self.assertRaisesRegex(ValueError,'記事品質'):
+                self.publish(self.a,good,quality=dict(quality,markup_sha256=token),comment_stats=stats)
+        self.assertEqual(self.db.completed_count(),0)
+        self.publish(self.a,good,quality=quality,comment_stats=stats)
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertIn('末尾の返信🙂',self.db.article(self.a)['html'])
+
+    def test_structured_cards_need_one_nonempty_visible_body_per_comment(self):
+        self.queue(self.a)
+        stats=dict(kind='structured',expected=1,verified=1,appended=1,final=1)
+        def markup(fields):
+            return story()+('<section class="site-feedback-section" data-reader-feedback="1">'
+                    '<div class="site-feedback-card"><div class="site-feedback-meta">読者</div>'+fields+'</div></section>')
+        def field(text):
+            return '<div class="site-feedback-body">'+text+'</div>'
+        for bad in ('',field(' '),field('&#8203;'),field('<br>'),field('<span hidden>隠れた本文</span>'),
+                    field('<div style="display:none">不可視</div>'),field('本文')+field('別の本文')):
+            with self.subTest(length=len(bad)),self.assertRaisesRegex(ValueError,'記事品質'):
+                self.publish(self.a,markup(bad),quality=dict(reader_comments=1),comment_stats=stats)
+        self.assertEqual(self.db.completed_count(),0)
+        self.publish(self.a,markup(field('一')),quality=dict(reader_comments=1),comment_stats=stats)
+        self.assertEqual(self.db.completed_count(),1)
+
+    def test_ordinal_and_earlier_post_cannot_hide_the_loss_of_last_reply(self):
+        self.queue(self.a)
+        quality=dict(reader_comments=0,forum=dict(ordered=True,strict=True,source=2,identified=2,
+                     measured=1,retained=1,sourceEmpty=[]))
+        def markup(last):
+            return ('<div data-reader-head="1">1</div><div data-reader-post="1">普通の投稿</div>'
+                    '<div data-reader-head="2">2</div><div data-reader-post="2">'+last+'</div>')
+        for bad in ('','<br>','<i>\u200b</i>','<span style="visibility:hidden">隠れたレス</span>'):
+            with self.subTest(length=len(bad)),self.assertRaisesRegex(ValueError,'記事品質'):
+                self.publish(self.a,markup(bad),quality=quality)
+        self.assertEqual(self.db.completed_count(),0)
+        self.publish(self.a,markup('？'),quality=quality)
+        self.assertEqual(self.db.completed_count(),1)
+
     def test_quality_rejects_lost_forum_and_lost_comments(self):
         self.queue(self.a)
         cases=[dict(reader_comments=2),dict(reader_comments=0,forum=dict(measured=8,retained=7)),

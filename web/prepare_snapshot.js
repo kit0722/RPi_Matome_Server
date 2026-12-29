@@ -323,12 +323,9 @@ async function prepareXPosts(root, warnings=[]) {
         reason:String(e?.message||e),completed:!required});
       // A temporarily unavailable X post must not block publication when useful body/other media remains.
       card=document.createElement('div');card.className='x-static-card x-static-fallback';card.dataset.xStaticUrl=`https://x.com/i/status/${id}`;
-      const original=[...blocks].find(el=>el?.isConnected) || [...blocks][0] || null;
-      const preserved=cleanText(original?.textContent || '');
-      const msg=document.createElement('p');msg.textContent=preserved || 'X投稿を取得できませんでした';
-      const note=document.createElement('small');note.textContent=preserved ? 'Xの追加情報を取得できませんでした' : '';
+      const msg=document.createElement('p');
       const link=document.createElement('a');link.href=card.dataset.xStaticUrl;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Xで見る';
-      card.append(msg);if(note.textContent)card.append(note);card.append(link);
+      card.append(msg,link);
     }
     // Resolve a status only once. Its quoted text and embedded images belong
     // to the quoting reply, including when the remote endpoint is unavailable.
@@ -348,19 +345,26 @@ async function prepareXPosts(root, warnings=[]) {
         delete card.dataset.requiredMedia;
         for(const media of card.querySelectorAll('[data-required-media]'))delete media.dataset.requiredMedia;
       }
+      // A bare permalink or an iframe often precedes the real quotation.
+      // Choose within this reply and leave the card at the quoted text.
+      const primary=existing.find(n=>n.matches('blockquote')&&n.querySelector('p')?.textContent.trim())||
+        existing.find(n=>n.matches('blockquote')&&n.textContent.trim())||existing[0];
       if(card.classList.contains('x-static-fallback')){
-        const preserved=cleanText(existing[0].textContent||'');
-        card.querySelector('p').textContent=preserved||'X投稿を取得できませんでした';
-        const note=card.querySelector('small');
-        if(!preserved)note?.remove();
-        else if(!note){
+        const source=primary.cloneNode(true);
+        for(const line of source.querySelectorAll('br'))line.replaceWith('\n');
+        for(const line of source.querySelectorAll('p'))line.after('\n');
+        const preserved=cleanText(source.textContent||'');
+        const msg=card.querySelector('p');
+        msg.className='x-static-text';
+        msg.textContent=preserved||'X投稿を取得できませんでした';
+        if(preserved){
           const info=document.createElement('small');
-          info.textContent='Xの追加情報を取得できませんでした';card.querySelector('p').after(info);
+          info.textContent='Xの追加情報を取得できませんでした';msg.after(info);
         }
       }
       await restoreXSourceImages(card,existing,required,warnings);
-      existing[0].replaceWith(card);
-      for(const extra of existing.slice(1))extra.remove();
+      primary.replaceWith(card);
+      for(const extra of existing)if(extra!==primary)extra.remove();
     }
   }
 }
@@ -507,6 +511,19 @@ function trimAllJungleHeader(root){
       const next=parent.parentElement;parent.remove();parent=next;
     }
   }
+}
+
+// Seal the exact serialization that was verified above, before it leaves
+// the loopback worker. Archived snapshots and non-worker WebViews stay v1.
+async function verifiedMarkup(root,quality){
+  const html=root.innerHTML;
+  if(location.hostname==='127.0.0.1'&&new URLSearchParams(location.search).get('worker')==='1'){
+    const bytes=new TextEncoder().encode(html);
+    const digest=await crypto.subtle.digest('SHA-256',bytes);
+    quality.version=2;
+    quality.markup_sha256=Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
+  }
+  return html;
 }
 
 async function prepareSnapshot(info) {
@@ -846,7 +863,7 @@ async function prepareSnapshot(info) {
     reader_comments:root.querySelectorAll('.site-feedback-card').length};
   for(const img of root.querySelectorAll('img'))preserveAssetSize(img);
   return {schema:33,complete:true,title:info.title,original_url:info.finalUrl,quality,
-    source_date:info.date,meta:metaEl.textContent,html:root.innerHTML,thumb,assets:[...preparedAssets],videos:preparedVideos,warnings,comment_stats:commentStats,site_feedback:siteFeedback,gossip_body_stats:gossipBodyStats,alfalfa_body_stats:alfalfaBodyStats,reply_stats:matometaReplyStats};
+    source_date:info.date,meta:metaEl.textContent,html:await verifiedMarkup(root,quality),thumb,assets:[...preparedAssets],videos:preparedVideos,warnings,comment_stats:commentStats,site_feedback:siteFeedback,gossip_body_stats:gossipBodyStats,alfalfa_body_stats:alfalfaBodyStats,reply_stats:matometaReplyStats};
 }
 
 // Twitter variants and temporary query strings still refer to the same underlying video.

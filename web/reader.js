@@ -6126,16 +6126,6 @@ async function fetchXPostOEmbed(statusUrl,budget={remaining:1}){
   }finally{clearTimeout(timer);}
 }
 
-function xStatusId(url) {
-  if(!url)return '';
-  try{
-    const u=new URL(url);
-    if(!/^https?:$/.test(u.protocol)||u.username||u.password||u.port||
-       !/^(?:(?:www|mobile|m)\.)?(?:twitter|x)\.com$/.test(u.hostname))return '';
-    return u.pathname.match(/^\/(?:[\w]+|i\/web)\/status(?:es)?\/(\d{1,22})(?:\/|$)/i)?.[1]||'';
-  }catch{return '';}
-}
-
 function makeXMediaEmbed(post) {
   const id = xStatusId(post?.url || "");
   if (!id || !post?.mediaHint) return null;
@@ -7815,9 +7805,12 @@ function removeGenericArticleNoise(container, baseUrl="") {
     "pre,video,source,picture,img,iframe[src*='youtube.com'],iframe[src*='youtube-nocookie.com'],iframe[src*='twitter.com'],iframe[src*='x.com'],.x-static-card,.x-static-section,[data-x-embed-preserve='1'],[data-instagram-preserve='1'],[data-instagram-post-url],.instagram-static-card"
   );
 
+  // A paragraph of hashtags and article links can resemble a link farm.
+  // Never remove one part of an identified native quote on link density.
+  const quote='blockquote[data-x-embed-preserve="1"],.x-static-card,.instagram-static-card,[data-instagram-preserve="1"]';
   // まず、名称/クラスが明確な小型モジュールを最小単位で除去。
   for (const el of [...container.querySelectorAll("aside,nav,section,div,ul,ol,table,p")].reverse()) {
-    if (!container.contains(el)) continue;
+    if (!container.contains(el)||el.closest(quote)) continue;
     if (hasRequiredArticleMedia(el)) continue;
     const text = cleanText(el.textContent || "");
     if (!text || text.length > 4200) continue;
@@ -7854,7 +7847,7 @@ function removeGenericArticleNoise(container, baseUrl="") {
   // 次の実レスがあればそこまでだけ消し、後続本文は残す。
   for (let pass = 0; pass < 10; pass++) {
     const labels = [...container.querySelectorAll("h1,h2,h3,h4,h5,h6,p,div,section,span,b,strong")].filter(el => {
-      if (!container.contains(el)) return false;
+      if (!container.contains(el)||el.closest(quote)) return false;
       const t = cleanText(el.textContent || "");
       if (!t || t.length > 100 || !labelRe.test(t)) return false;
       if (threadHeaderCount(el) > 0) return false;
@@ -8165,6 +8158,39 @@ function digestDestination(wrapper,page){
     }
   }
   return found.size===1?[...found][0]:'';
+}
+
+// A publisher can retitle the destination while keeping its old title in
+// Pickup. Check the unique cover link and the publisher's own topic. A
+// shared headline prefix or the same generic illustration is insufficient.
+function confirmedPickupRetitle(index,from,wanted,story,to,edited){
+  const a=pickupIdentity(wanted), b=pickupIdentity(edited);
+  if(!readerPickupRoute(wanted,from,to)||a.length<18||b.length<12||
+     !a.slice(0,12).includes(b.slice(0,6))||
+     index.querySelector('article.main_article :is(.res_block,.res_info,.t_b),li.comment-set .comment-body')||
+     !story.querySelector('article.main_article .article_body .res_block .res_info')||
+     !story.querySelector('article.main_article .article_body .res_block .res_body'))return false;
+  const meta=(doc,key)=>doc.querySelector('meta[property="og:'+key+'"]')?.content||'';
+  const cover=meta(index,'image');
+  if(meta(index,'url')!==from||meta(story,'url')!==to||cover!==meta(story,'image')||
+     !/^https:\/\/livedoor\.blogimg\.jp\/[\w-]+\/imgs\/[a-f0-9]\/[a-f0-9]\/[a-f0-9]{8,}(?:-[a-z])?\.(?:jpg|jpeg|png|webp)$/.test(cover))return false;
+  const section='article.main_article .article_body > ';
+  if(![index,story].every(doc=>doc.querySelector(section+'.eye-catch img.pict')?.getAttribute('src')===cover))return false;
+  const heading=doc=>pickupIdentity(doc.querySelector('.main_article_header .main_article_title')?.textContent||'');
+  if(heading(index)!==a||heading(story)!==b)return false;
+  const links=[...index.querySelectorAll(section+'.daily_popular_title > a[href]')].filter(link=>{
+    try{return new URL(link.getAttribute('href'),from).href===to && pickupIdentity(link.textContent)===a;}
+    catch{return false;}
+  });
+  if(links.length!==1)return false;
+  return [...story.querySelectorAll('.main_article_header .main_article_info a[href]')].some(link=>{
+    try{
+      const topic=new URL(link.getAttribute('href'),to),key=pickupIdentity(link.textContent);
+      return topic.origin===new URL(to).origin && !topic.username && !topic.password &&
+        /^\/tag\/[^/]+\/?$/.test(topic.pathname) && key.length>=16 && key.length>=.6*a.length &&
+        a.endsWith(key) && pickupIdentity(decodeURIComponent(topic.pathname.split('/')[2]))===key;
+    }catch{return false;}
+  });
 }
 
 function findPickupTarget(doc, baseUrl, pageTitle) {
@@ -8886,19 +8912,9 @@ function canonicalMediaKey(raw='') {
 }
 function dedupeArticleMedia(root,keepImgurLinks=false){
   if(!root)return;
-  // X cards/blockquote/placeholders: same status id only once. Generated static card wins by DOM order.
   const scopes=new WeakMap();
   const scoped=readerMediaKeys(scopes);
-  const xseen=new Set();
-  const xPreferred=[...root.querySelectorAll('.x-static-card')];
-  const xOthers=[...root.querySelectorAll('[data-tweet-id],blockquote[data-tweet-id],blockquote.twitter-tweet,[data-x-embed-preserve="1"]')].filter(el=>!el.closest(".x-static-card")&&!el.matches("video,.prepared-video"));
-  for(const card of [...xPreferred,...xOthers]){
-    // A quoted status can precede the post permalink in the card.
-    const href=card.dataset?.xStaticUrl||card.querySelector?.('a[href*="/status/"]')?.href||card.getAttribute?.('cite')||'';
-    const m=String(href).match(/\/status\/(\d+)/);const id=card.dataset?.tweetId||m?.[1]||'';
-    if(!id)continue;const ref=scoped(card,id);if(xseen.has(ref)){card.remove();continue;}xseen.add(ref);
-  }
-  // Instagram cards/placeholders: same shortcode once.
+  dedupeReaderStatuses(root,scoped);
   const iseen=new Set();
   const iPreferred=[...root.querySelectorAll('.instagram-static-card')];
   const iOthers=[...root.querySelectorAll('[data-instagram-post-id],[data-instagram-post-url],blockquote.instagram-media')].filter(el=>!iPreferred.includes(el));
@@ -9461,7 +9477,7 @@ async function extractArticle() {
     const same=digest
       ? readerTitleKey(digest.name)===readerTitleKey(readerHeadline(resolvedTitle,'アルファルファモザイク',real.finalUrl))&&
         article.querySelector('article.main_article .res_block .res_info')&&!resolved.search&&!resolved.hash
-      : matchesPickup(title,resolvedTitle);
+      : matchesPickup(title,resolvedTitle) || confirmedPickupRetitle(doc,finalUrl,title,article,real.finalUrl,resolvedTitle);
     if(resolved.origin!==target.origin||resolved.pathname!==target.pathname||resolved.username||resolved.password||!same)
       throw new Error('記事品質: Pickupの移動先と元の見出しが一致しません');
     text=real.text;
