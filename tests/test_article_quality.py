@@ -573,6 +573,45 @@ class ArticleQuality(unittest.TestCase):
         self.assertEqual(saved['quality']['markup_sha256'],hashlib.sha256(saved['html'].encode()).hexdigest())
         self.assertEqual(proof['markup_sha256'],hashlib.sha256(worker.encode()).hexdigest())
 
+    @staticmethod
+    def feedback(body,comments):
+        cards=''.join('<div class="site-feedback-card"><div class="site-feedback-meta">読者 '+str(i)+
+                      '</div><div class="site-feedback-body">'+message+'</div></div>'
+                      for i,message in enumerate(comments,1))
+        n=len(comments)
+        return dict(body=body+'<section class="site-feedback-section">'+cards+'</section>',
+                    comment_stats=dict(kind='structured',expected=n,verified=n,appended=n,final=n))
+
+    def test_reader_discussion_wins_a_close_call_in_both_orders(self):
+        # Two reports share the same conversation and photos. The longer
+        # version adds several replies, the other has a full reader discussion.
+        comments=[line+'私が見学した日の感想です。' for line in PROSE]
+        longer=story(PROSE+['見学の受付で配布される地図には、園内のおすすめの散歩道や、'
+                            '各休憩所から見える街の風景と季節の花の説明が載っていました。各月の観察会の予定や申し込み先、集合場所の記載もありました。'])
+        for reverse in [False,True]:
+            with self.subTest(reverse=reverse),tempfile.TemporaryDirectory() as d:
+                self.db=store.ReadyStore(d)
+                self.queue(self.a,self.b)
+                jobs=[(self.a,self.feedback(story(),comments)),(self.b,dict(body=longer))]
+                for u,kwargs in jobs[::-1] if reverse else jobs:
+                    self.publish(u,**kwargs)
+                self.assertEqual(self.db.completed_count(),1)
+                winner=self.db.article(self.a)
+                self.assertIsNotNone(winner)
+                self.assertEqual(winner['comment_stats']['final'],len(comments))
+                self.assertIn(comments[-1],winner['html'])
+
+    def test_quoted_names_and_repeats_cannot_outvote_a_real_discussion(self):
+        self.queue(self.a,self.b)
+        comments=['<strong>見学した日の感想</strong><br>'+line for line in PROSE]
+        padding='<span hidden>'+('広告コメントの複製'*32)+'</span>'
+        repeated=['同じ感想の引用です。'+padding+str(i%2) for i in range(len(comments))]
+        self.publish(self.a,**self.feedback(story(),repeated))
+        self.publish(self.b,**self.feedback(story(),comments))
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertIsNotNone(self.db.article(self.b))
+        self.assertIn(comments[-1],self.db.article(self.b)['html'])
+
     def test_structured_cards_need_one_nonempty_visible_body_per_comment(self):
         self.queue(self.a)
         stats=dict(kind='structured',expected=1,verified=1,appended=1,final=1)

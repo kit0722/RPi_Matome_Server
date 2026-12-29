@@ -1502,6 +1502,69 @@ async function main(){
       catch(e){return {error:e.message,calls}}
     },{mode,source,raw1,raw2});
   };
+  await start();
+  const galleryUrls=Array.from({length:7},(_,i)=>'https://i.imgur.com/Proof'+i+(i%2?'.jpeg':'.png'));
+  const gallery=pageOf(reply(1,'最初のレスです。'+galleryUrls.map(x=>'<a href="'+x+'">'+x+'</a><br>').join('')+'最後の写真です。')+
+    reply(3,'次のレスの本文をなくさずに最後まで保存する。駅前の様子も教えてほしい。')+
+    reply(9,'もう一度見に行きたいです。'),'');
+  const restored=await p.evaluate(async({gallery,source})=>{
+    const address='https://itainews.com/archives/100.html';
+    fetchDecoded=async u=>{if(u!==source)throw Error('unexpected follow');return {text:gallery,finalUrl:address}};
+    const out=await extractArticle();
+    const d=new DOMParser().parseFromString(out.html,'text/html');
+    return [[...d.querySelectorAll('img')].map(i=>i.getAttribute('src')),d.querySelectorAll('a[href*="imgur.com"]').length,
+      /最後の写真です。.*次のレスの本文.*もう一度/s.test(d.body.textContent)];
+  },{gallery,source});
+  assert.deepEqual(restored,[galleryUrls.map(u=>'/prepared/assets/'+hash(u)+'.png'),0,true]);
+  passed('PASS all seven first-reply photo links still resolve in order after the integrity check');
+  const lazyMedia=await p.evaluate(source=>{
+    const d=new DOMParser().parseFromString('<a href="/large.jpg"><img src="/plugins/lazy_placeholder.gif" data-src="/small.jpg"></a>'+
+      '<img src="/plugins/lazy-placeholder.gif?ver=1" data-src="/standalone.jpg"><img src="/plugins/lazy_placeholder.gif" data-src="/clip.gif">','text/html');
+    captureArticleMedia(d.body,source);
+    return Array.from(d.images,i=>animationCandidates(i).map(u=>new URL(u).pathname));
+  },source);
+  assert.deepEqual(lazyMedia,[['/large.jpg','/small.jpg'],['/standalone.jpg'],['/clip.gif']]);
+  passed('PASS exclude lazy image placeholders from real GIF and high resolution candidates');
+  const tutorial=await p.evaluate(()=>{
+    const picture=(name,label,linked)=>'<figure class="wp-block-image">'+(linked?'<a href="https://hb.afl.rakuten.co.jp/abc/">':'')+
+      '<img class="wp-image-721" src="https://iphone-mania.jp/wp-content/uploads/'+name+'.jpg" alt="'+label+'">'+(linked?'</a>':'')+'</figure>';
+    const d=new DOMParser().parseFromString(picture('RakutenRebates','手順の解説')+picture('step2','楽天市場で表示された設定の例')+
+      picture('example','楽天市場のおすすめ',true)+picture('sponsor-banner','説明')+'<p>'+'これは手順を解説する記事の続きの本文です。'.repeat(12)+'</p>','text/html');
+    const url='https://iphone-mania.jp/news-12345/';
+    removeStandalonePromoImages(d.body,url);
+    stripNonArticleChromeBeforePrepare(d.body,url);
+    return Array.from(d.images,i=>new URL(i.src).pathname.split('/').pop());
+  });
+  assert.deepEqual(tutorial,['RakutenRebates.jpg','step2.jpg']);
+  passed('PASS keep unlinked editorial screenshots about retailers and remove affiliate and banner images');
+  const history=await p.evaluate(()=>{
+    const base='https://blog.livedoor.jp/love120331/archives/123.html';
+    const image='<img class="pict" src="https://livedoor.blogimg.jp/sample/imgs/cover.jpg">';
+    const head='<div class="t_h"><b>※画像はGIFになっております、クリック等でお楽しみください。</b><br>29: <span>2019/08/04(日) 20:42:12 ID:abc</span>';
+    const opener=head+'</div><div class="t_b"><a href="https://livedoor.blogimg.jp/sample/imgs/run.gif">'+image+'</a></div>';
+    const probe=(intro,url=base)=>{
+      const doc=new DOMParser().parseFromString('<div class="article-body-inner">'+intro+'<div class="google-user-ad-mid">広告</div>'+
+        '<div class="article-body-more"><div class="t_h">4: 2019/08/04(日) 20:42:35</div><div class="t_b">次の投稿</div></div></div>','text/html');
+      removeTemplateFurniture(doc,url);
+      const records=threadParts(doc,url);
+      const body=pickRabbitThreadRegion(doc,doc.body);
+      return [records.map(x=>x.num),records[0]?.label.includes('20:42:12 ID:abc'),body?.querySelectorAll('[data-reader-post="1"] img').length||0];
+    };
+    const cover='<div class="article-eyecatch"><a href="https://livedoor.blogimg.jp/sample/imgs/full.png">'+image+'</a></div>';
+    const extract=photo=>{
+      const doc=new DOMParser().parseFromString('<div class="article-body-inner">'+photo+
+        '<div id="res1" class="resHtml"><div class="resBody">最初の投稿</div></div></div>','text/html');
+      const box=makeKonoyubiReplyBlockBundle(doc);
+      return [box.querySelectorAll('img').length,box.firstElementChild.tagName];
+    };
+    return [probe(opener),probe('<div class="t_h">'+opener+'</div>'),probe(head+image+'</div>'),probe(opener,'https://example.org/'),
+      extract(cover),extract(cover.replace('livedoor.blogimg.jp','affiliate.invalid'))];
+  });
+  assert.deepEqual(history.slice(0,3),Array(3).fill([['29','4'],true,1]));
+  assert.deepEqual(history[3][0],['4']);
+  passed('PASS keep HeartLog photo openers before the fold in three byline variants');
+  assert.deepEqual(history.slice(4),[[1,'A'],[0,'DIV']]);
+  passed('PASS keep the Konoyubi full cover before the first reply without promoting a third party banner');
   const good=await read('full');
   assert.equal(good.error,undefined);
   assert.deepEqual(good.calls,[source,source+'?page=2']);
@@ -2056,8 +2119,8 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,97,'article quality check count');
-  console.log('PASS ARTICLE_QUALITY 97');
+  assert.equal(completed.size,102,'article quality check count');
+  console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

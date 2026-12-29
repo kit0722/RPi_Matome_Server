@@ -357,7 +357,8 @@ def _story_tokens(p):
 
 def _story_richness(p):
     return (min(40000, p['words']) + min(160, p['replies']) * 42 + len(p['images']) * 240 +
-            len(p['players']) * 380 + min(300, p['comments']) * 6 - min(p['warnings'], 30) * 100)
+            len(p['players']) * 380 + min(300, p['comments']) * 6 +
+            min(600, p.get('discussion', 0)) - min(p['warnings'], 30) * 100)
 
 
 def _photo_pair_possible(a, b):
@@ -2111,13 +2112,25 @@ class ReadyStore:
         # Serialized DOM cannot retain live proxies, blob URLs, scripts or remote src attributes.
         boundaries = []
 
+        # Richness is evaluated only AFTER independent evidence of a
+        # duplicate. Reader text must never contribute to matching stories.
+        # Use the publication parser's visible comment boundaries and retain
+        # only a bounded total on disk. Old profiles have no such bonus.
         class Check(_StoryText):
             content = False
+            comment_text = None
+            discussion = 0
             hidden = unit = card = 0
             body_seen = filled = False
 
+            def __init__(self):
+                super().__init__()
+                self.messages = set()
+
             def handle_data(self, data):
                 super().handle_data(data)
+                if not self.hidden and self.comment_text is not None and len(self.comment_text)<192:
+                    self.comment_text += data[:192-len(self.comment_text)]
                 if not self.hidden and (not self.content or (self.unit and not self.filled)) and visible(data):
                     self.content = self.filled = True
 
@@ -2129,6 +2142,14 @@ class ReadyStore:
                 if self.unit > depth:
                     if not self.filled:
                         raise ValueError('記事品質: 読者コメントまたはレスの本文が空です')
+                    if self.comment_text is not None:
+                        text = unicodedata.normalize('NFKC', self.comment_text).casefold()
+                        text = re.sub(r'https?://[^\s<>]+|>>\s*\d{1,6}', '', text)
+                        text = re.sub(r'[\W_]+', '', text)
+                        if len(text)>=6 and len(set(text))>=4 and text not in self.messages:
+                            self.messages.add(text)
+                            self.discussion += min(len(text), 36) // 3
+                        self.comment_text = None
                     self.unit = 0
                 if self.card > depth:
                     if not self.body_seen:
@@ -2166,6 +2187,8 @@ class ReadyStore:
                     if not self.card or self.body_seen or depth != self.card+1:
                         raise ValueError('記事品質: 読者コメントの本文の対応が不正です')
                     self.body_seen = True
+                    if self.discussion<600:
+                        self.comment_text = ''
                 if comment or (ordered and 'data-reader-post' in attrs):
                     if self.hidden or self.unit or tag in self.VOID or (self.card and not comment):
                         raise ValueError('記事品質: 読者コメントまたはレスの枠が不正です')
@@ -2229,6 +2252,8 @@ class ReadyStore:
                                                     stats.get('expected') == stats.get('appended') ==
                                                     stats.get('final') == evidence['comments']):
             raise ValueError('記事品質: 読者コメントが不足')
+        if check.discussion:
+            evidence['discussion'] = min(600, check.discussion)
         photo_matches = self._matching_photos(url,evidence,assets)
         now = time.time()*1000
         with self._publication() as (c, staged):

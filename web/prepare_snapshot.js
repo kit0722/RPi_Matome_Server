@@ -446,7 +446,7 @@ function stripArticleFooterJunk(root){
   }
 }
 
-function stripNonArticleChromeBeforePrepare(root){
+function stripNonArticleChromeBeforePrepare(root,base=''){
   const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
   const mediaSel='img,video,audio,iframe,.x-static-card,.instagram-static-card,[data-instagram-post-url]';
   const {affiliate}=articleParts;
@@ -468,7 +468,7 @@ function stripNonArticleChromeBeforePrepare(root){
   for(const img of [...root.querySelectorAll('img')]){
     if(img.dataset.requiredMedia==='1'||img.closest?.('[data-gossip-reply-unit="1"],.site-feedback-section'))continue;
     const a=img.closest('a[href]'),wrap=img.closest('figure,p,li,td,div')||img;
-    const key=`${img.getAttribute('src')||''} ${img.getAttribute('data-src')||''} ${img.getAttribute('data-original')||''} ${img.alt||''} ${img.title||''} ${a?.getAttribute('href')||''} ${wrap.id||''} ${wrap.className||''}`;
+    const key=articlePhotoEvidence(img,`${img.getAttribute('src')||''} ${img.getAttribute('data-src')||''} ${img.getAttribute('data-original')||''} ${img.alt||''} ${img.title||''} ${a?.getAttribute('href')||''} ${wrap.id||''} ${wrap.className||''}`,base);
     const adKeyword=/(?:スポンサー|広告|Amazon|楽天|banner|promo|sponsor)/i.test(key);
     // PR must be a token, not the letters inside an ordinary word such as April/april.jpg.
     const prToken=/(?:^|[^A-Za-z0-9])PR(?:[^A-Za-z0-9]|$)/i.test(key);
@@ -539,7 +539,7 @@ async function prepareSnapshot(info) {
     warnings.push({media_type:el.dataset.mediaWarning||'media',failed_url:el.dataset.failedUrl||'',reason:'本文整形前のメディア解決失敗',completed:true});
     el.removeAttribute('data-media-warning');el.removeAttribute('data-failed-url');
   }
-  stripNonArticleChromeBeforePrepare(root);
+  stripNonArticleChromeBeforePrepare(root,info.finalUrl||requestedUrl);
   if(mediaHost(info.finalUrl)==='crx7601.com'){
     trimAllJungleHeader(root);
     // Inert related-link templates contain remote thumbnails outside the asset walk.
