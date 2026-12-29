@@ -617,8 +617,23 @@ async function main(){
         u===src(2)?card('prtimes.jp').replace('.jp/a"','.jp/main/html/rd/p/123.456.html"'):
         u===src(3)?card('www.satofull.jp').replace('.jp/a"','.jp/products/detail.php"'):card('store.playstation.com')}));
     const articleLinks=[media.body.textContent,media.querySelectorAll('img').length,media.querySelectorAll('a').length];
-    return {full,lost,extra,origin,verified,articleLinks};
+    const splitSource=async fake=>{
+      const url='https://footballnet.2chblog.jp/archives/555.html';
+      const header=n=>'<div class="t_h">'+n+': 記者 2026/12/24(木) 05:01:02 ID:a</div>';
+      const doc=make(wrap(header(1)+'<div><span><a href="https://news.yahoo.co.jp/articles/1">出典</a><br>'+
+        (fake?'<blockquote><img src="https://newsatcl-pctr.c.yimg.jp/a.jpg"></blockquote>':frame(1))+
+        '</span></div><br><div class="t_b">冒頭の本文</div>'+header(5)+'<div class="t_b">次の返信</div>'));
+      await recoverNewsQuotes(doc,url,u=>({finalUrl:u,text:card()}));
+      removeTemplateFurniture(doc,url);
+      return threadParts(doc,url).map(r=>[r.num,r.body.textContent.trim(),r.body.querySelectorAll('img').length]);
+    };
+    const split=[await splitSource(false),await splitSource(true)];
+    return {full,lost,extra,origin,verified,articleLinks,split};
   });
+  assert.deepEqual(richer.split,[
+    [['1','出典見出し根拠を詳しく冒頭の本文',1],['5','次の返信',0]],
+    [['5','次の返信',0]]]);
+  passed('PASS recover a split first reply with a verified citation while rejecting unrelated photos in the same slot');
   assert.deepEqual(richer.full,[1,[['冒頭見出し根拠を詳しく最後',1,0],['見出し根拠を詳しく',1,0]],1]);
   passed('PASS restore an article citation at its original position, once per post and preserve a second reply');
   assert.deepEqual(richer.lost,[1,true,false,true,true,1,0]);
@@ -1756,8 +1771,8 @@ async function main(){
   await savedClip(true);
   passed('PASS cached layout still binds one muted no-preload fallback in the Pi viewer');
   assert.deepEqual(log.errors,[]);assert.equal(log.external,0);
-  assert.equal(completed.size,85,'article quality check count');
-  console.log('PASS ARTICLE_QUALITY 85');
+  assert.equal(completed.size,86,'article quality check count');
+  console.log('PASS ARTICLE_QUALITY 86');
  }finally{await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

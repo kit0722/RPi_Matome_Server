@@ -3098,6 +3098,7 @@ function normalizeSquallRows(doc){
 // card. Resolve the publisher document while preparing, never in the viewer.
 // Keep just the citation and non-generic picture, never its frame or markup.
 const readerQuoteWarnings=new WeakMap();
+const restoredQuotePictures=new WeakSet();
 // Sanitization clones nodes. Match both the text and resolved target of a
 // verified frame so a source cannot opt an arbitrary link out of filtering.
 const resolvedCitations=new Map();
@@ -3259,7 +3260,9 @@ async function recoverNewsQuotes(doc,base,read=fetchDecoded){
     }
     const anchor=card.matches('a')?card:card.querySelector('a');
     citations.set(anchor.href,cleanText(anchor.textContent));
-    dest.replaceWith(card.cloneNode(true));
+    const copy=card.cloneNode(true);
+    for(const image of copy.querySelectorAll('img'))restoredQuotePictures.add(image);
+    dest.replaceWith(copy);
   }
 }
 
@@ -3397,7 +3400,11 @@ function normalizeLegacyHeads(doc,host){
         h.after(post);post.append(...parts);
       }else{
         const foot=host==='footballnet.2chblog.jp';
-        if(!intro.matches('div')||intro.querySelector('.t_b,.t_h,script,nav,aside,form,img,video,.ads,.ad'))continue;
+        if(!intro.matches('div')||intro.querySelector('.t_b,.t_h,script,nav,aside,form,video,.ads,.ad'))continue;
+        // Footballnet may split the source and prose of one post across
+        // two siblings. A verified card has just replaced an iframe with a
+        // picture. Only that generated node may occupy the lead image slot.
+        if([...intro.querySelectorAll('img')].some(img=>!foot||!restoredQuotePictures.has(img)))continue;
         const cite=intro.querySelector(':scope > span > a[href]');
         if(foot?(!cite||mediaHost(cite.getAttribute('href'))!=='news.yahoo.co.jp'):
            (!intro.querySelector(':scope>span>strong')||intro.querySelector('a,iframe')||intro.textContent.length>24))continue;
