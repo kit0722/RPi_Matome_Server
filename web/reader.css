@@ -395,7 +395,7 @@ html.mobile-ui .reader-font-size-control input { width:34px !important; }
 .direct-image-preview{display:block;max-width:min(100%,760px);height:auto;margin:6px 0 10px;border-radius:3px;}
 .direct-video-preview,.prepared-video,.prepared-video-player{display:block;max-width:min(100%,760px);width:100%;height:auto;margin:8px 0 12px;background:#000;box-sizing:border-box;}
 .prepared-video{background:transparent;}
-.prepared-video-play{position:relative;display:block;width:100%;padding:0;border:0;background:#111;cursor:pointer;overflow:hidden;border-radius:5px;color:#fff;}
+.prepared-video-play{position:relative;display:block;width:100%;min-height:72px;padding:0;border:0;background:#111;cursor:pointer;overflow:hidden;border-radius:5px;color:#fff;}
 .prepared-video-play img{display:block;width:100%;height:auto;margin:0;opacity:.94;}
 .prepared-video-play span{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:inline-flex;align-items:center;justify-content:center;min-width:120px;min-height:42px;padding:0 14px;border-radius:999px;background:rgba(0,0,0,.72);font-size:17px;font-weight:700;line-height:1.2;}
 .prepared-video-retry{display:block;width:100%;max-width:min(100%,760px);margin:8px 0 12px;padding:11px 12px;border:1px solid #7d5f5f;border-radius:8px;background:#2a1d1d;color:#ffe7e7;font-size:14px;}
@@ -423,8 +423,11 @@ html.mobile-ui .content > * {
   content-visibility: auto;
   contain-intrinsic-size: auto 96px;
 }
-html.mobile-ui .content img {
-  content-visibility: auto;
+/* Let WebKit lay out intrinsic media before scrolling or computing the
+   GIF viewport ratio. Keep lazy loading and the long text fast path. */
+html.mobile-ui .content img,
+html.mobile-ui .content > :has(img,video,.prepared-video,.youtube-inline-card) {
+  content-visibility: visible;
 }
 
 
@@ -1197,4 +1200,53 @@ html #content .site-feedback-card .site-feedback-meta:not(.meta-press-preview) {
 html #content .site-feedback-card .site-feedback-body {
   margin:0 !important;
   line-height:1.56 !important;
+}
+
+/* A local citation is part of the same article on tablet and phone. */
+html.setting-light-mode #content {
+  --reader-quote-bg:#f8f9fb;
+  --reader-quote-fg:#1e252d;
+}
+html.setting-dark-mode #content {
+  --reader-quote-bg:#17191c;
+  --reader-quote-fg:#eceff2;
+}
+html #content .x-static-card,
+html #content .x-fallback-card {
+  background:var(--reader-quote-bg) !important;
+  color:var(--reader-quote-fg) !important;
+  border:1px solid var(--reader-rule) !important;
+  border-radius:.55rem !important;
+  margin:.55em 0 !important;
+  padding:.5em clamp(8px,.68em,14px) !important;
+  overflow-wrap:anywhere;
+}
+html #content .x-static-card > :is(p,.x-static-text,.x-static-author) {
+  color:var(--reader-quote-fg) !important;
+  -webkit-text-fill-color:var(--reader-quote-fg) !important;
+  margin:0 !important;
+  line-height:1.5 !important;
+}
+html #content .x-static-card > :is(.x-static-meta,small),
+html #content .x-fallback-note {
+  color:var(--reader-secondary) !important;
+  -webkit-text-fill-color:var(--reader-secondary) !important;
+  opacity:1 !important;
+  font-size:var(--reader-meta-size,12px) !important;
+}
+html #content .x-static-card a,
+html #content .x-fallback-card a {
+  color:var(--reader-link) !important;
+  -webkit-text-fill-color:var(--reader-link) !important;
+}
+
+.reader-repeated-video-url[hidden]{display:none!important;}
+
+html #content [data-reader-post] .reader-quote-byline {
+  font-size: max(13px,.89em) !important;
+  font-weight: 500 !important;
+  line-height: 1.45 !important;
+  color: var(--reader-secondary, currentColor) !important;
+  -webkit-text-fill-color: currentColor !important;
+  overflow-wrap: anywhere;
 }

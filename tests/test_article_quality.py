@@ -176,6 +176,153 @@ class ArticleQuality(unittest.TestCase):
         self.assertIsNone(self.publish(self.b,raw,title='初見の別見出し 第12回',quality=q))
         self.assertEqual(self.db.completed_count(),1)
 
+    def picture_story(self,url,indices,quality=84,*,day=24,no_thread=False,extra=0):
+        from PIL import Image
+        pictures=[]
+        for k in indices:
+            image=Image.new('RGB',(144,108))
+            # Smooth gradients vary in both axes. The same photograph is
+            # encoded with distinct JPEG quality settings by each editor.
+            image.putdata([((x+k*47)%256,(2*y+k*61)%256,(x+y+k*29)%256)
+                           for y in range(108) for x in range(144)])
+            stream=io.BytesIO()
+            image.save(stream,format='JPEG',quality=quality)
+            pictures.append(self.db.save_asset(stream.getvalue(),'image/jpeg',article=url)['path'])
+        texts=[str(i)+t for i,t in enumerate(PROSE*2)]+[f'追加の情報があります。{i}' for i in range(extra)]
+        markup=self.replies(day,texts)+''.join('<img src="'+k+'">' for k in pictures)
+        q={'reader_comments':0}
+        if not no_thread:
+            q['forum_ref']='ch/example/1730000000'
+        return dict(title='同じ特集の写真と感想',html=markup,assets=pictures,thumb=pictures[0],
+                    complete=True,schema=store.SCHEMA,quality=q)
+
+    def test_publication_verifies_reencoded_photos_before_replacement(self):
+        self.queue(self.a,self.b)
+        first=self.picture_story(self.a,[2,5,9],86)
+        second=self.picture_story(self.b,[9,2,4,5],95,extra=2)
+        self.assertFalse(set(first['assets'])&set(second['assets']))
+        self.assertIsNotNone(self.db.publish(self.a,first))
+        self.assertIsNotNone(self.db.publish(self.b,second))
+        self.assertEqual(self.row(self.a)['state'],'retired')
+        self.assertEqual(self.row(self.b)['state'],'ready')
+        self.assertEqual(self.db.completed_count(),1)
+
+    def test_missing_citation_requires_full_gallery_and_post_confirmation(self):
+        self.queue(self.a,self.b)
+        first=self.picture_story(self.a,[4,5],86,no_thread=True)
+        second=self.picture_story(self.b,[5,4],91,extra=3)
+        # Only the cover file is identical. Both posts and photos are
+        # needed, even if the canonical story link is absent on one site.
+        second['html']=second['html'].replace(second['assets'][1],first['assets'][0])
+        second['assets'][1]=first['assets'][0]
+        self.db.publish(self.a,first)
+        self.assertIsNotNone(self.db.publish(self.b,second))
+        self.assertEqual(self.row(self.a)['state'],'retired')
+        self.assertEqual(self.db.completed_count(),1)
+
+    def test_full_larger_gallery_detected_in_both_directions(self):
+        a=self.picture_story(self.a,range(23),86)
+        b=self.picture_story(self.b,range(14),91)
+        left=store._StoryText.read(self.a,a)
+        right=store._StoryText.read(self.b,b)
+        self.assertTrue(store._photo_pair_possible(left,right))
+        self.assertTrue(store._photo_pair_possible(right,left))
+        self.queue(self.a,self.b)
+        self.db.publish(self.a,a)
+        self.assertIsNone(self.db.publish(self.b,b))
+        self.assertEqual(self.row(self.a)['state'],'ready')
+        self.assertEqual(self.db.completed_count(),1)
+
+    def test_same_images_conflicting_thread_or_sparse_evidence_survive(self):
+        a=self.picture_story(self.a,[3,4],86)
+        b=self.picture_story(self.b,[3,4],91)
+        left=store._StoryText.read(self.a,a)
+        right=store._StoryText.read(self.b,b)
+        right['thread']='another-thread'
+        self.assertFalse(store._photo_pair_possible(left,right))
+        right['thread']=''
+        right['times']=right['times'][:16]
+        self.assertFalse(store._photo_pair_possible(left,right))
+
+    def test_large_jpeg_comparison_requires_reduced_decode_and_compatible_orientation(self):
+        from PIL import Image
+        self.queue(self.a,self.b)
+        def sample(url,large=False,orientation=1,progressive=False):
+            row=self.picture_story(url,[1,7])
+            # Only a small baseline JPEG preview should ever be decoded
+            # while comparing this large camera picture.
+            im=Image.new('RGB',(3072,2048) if large else (384,256),(50,90,170))
+            im.paste((205,114,95),(im.width//2,0,im.width,im.height))
+            exif=Image.Exif()
+            exif[274]=orientation
+            data=io.BytesIO()
+            im.save(data,format='JPEG',quality=91,progressive=progressive,exif=exif)
+            path=self.db.save_asset(data.getvalue(),'image/jpeg',article=url)['path']
+            row.update(html=row['html'].replace(row['thumb'],path),thumb=path,assets=[path,row['assets'][1]])
+            return row
+        a=sample(self.a)
+        self.db.publish(self.a,a)
+        def compare(**kwargs):
+            b=sample(self.b,**kwargs)
+            self.assertFalse(store._story_match(store._StoryText.read(self.a,a),store._StoryText.read(self.b,b)))
+            return self.db._matching_photos(self.b,store._StoryText.read(self.b,b),b['assets'])
+        self.assertEqual(compare(large=True),{(self.a,self.row(self.a)['revision'])})
+        self.assertFalse(compare(large=True,progressive=True))
+        self.assertFalse(compare(orientation=6))
+        with patch('PIL.JpegImagePlugin.JpegImageFile.draft',return_value=None):
+            self.assertFalse(compare(large=True))
+
+    def test_solid_color_is_not_a_photographic_match(self):
+        from PIL import Image
+        self.queue(self.a,self.b)
+        def card(url,quality):
+            row=self.picture_story(url,[1,7])
+            data=io.BytesIO()
+            Image.new('RGB',(384,256),(150,20,75)).save(data,format='JPEG',quality=quality)
+            path=self.db.save_asset(data.getvalue(),'image/jpeg',article=url)['path']
+            row.update(html=row['html'].replace(row['thumb'],path),thumb=path,assets=[path,row['assets'][1]])
+            return row
+        left,right=card(self.a,85),card(self.b,94)
+        self.assertNotEqual(left['thumb'],right['thumb'])
+        self.assertFalse(store._story_match(store._StoryText.read(self.a,left),store._StoryText.read(self.b,right)))
+        self.db.publish(self.a,left)
+        self.assertFalse(self.db._matching_photos(self.b,store._StoryText.read(self.b,right),right['assets']))
+
+    def test_identical_article_copy_with_a_different_album_survives(self):
+        self.queue(self.a,self.b)
+        self.db.publish(self.a,self.picture_story(self.a,[2,5,9]))
+        self.db.publish(self.b,self.picture_story(self.b,[3,6,7],91))
+        self.assertEqual(self.db.completed_count(),2)
+
+    def test_same_cover_is_not_proof_of_an_identical_gallery(self):
+        self.queue(self.a,self.b)
+        self.db.publish(self.a,self.picture_story(self.a,[1,2,4,6]))
+        self.db.publish(self.b,self.picture_story(self.b,[1,3,5,9]))
+        self.assertEqual(self.db.completed_count(),2)
+
+    def test_same_gallery_different_date_does_not_compare_pixels(self):
+        self.queue(self.a,self.b)
+        first=self.picture_story(self.a,[4,5,9])
+        second=self.picture_story(self.b,[9,4,5],95,day=25)
+        self.db.publish(self.a,first)
+        with patch('PIL.Image.open',side_effect=AssertionError('unrelated pictures touched')):
+            self.db.publish(self.b,second)
+        self.assertEqual(self.db.completed_count(),2)
+
+    def test_unverified_gallery_or_stale_revision_is_never_positive_proof(self):
+        self.queue(self.a,self.b)
+        first=self.picture_story(self.a,[4,5,9])
+        second=self.picture_story(self.b,[9,4,5],95)
+        self.db.publish(self.a,first)
+        profile=store._StoryText.read(self.b,second)
+        proof=self.db._matching_photos(self.b,profile,second['assets'])
+        self.assertEqual(proof,{(self.a,self.row(self.a)['revision'])})
+        with self.db.connect() as c:
+            self.assertFalse(self.db._matching_stories(c,self.b,profile,{(self.a,'stale')}))
+        asset=self.db.asset_path(first['assets'][0])
+        asset.write_bytes(b'not a valid image')
+        self.assertFalse(self.db._matching_photos(self.b,profile,second['assets']))
+
     def test_single_citation_does_not_merge_different_replies_or_album(self):
         q={'reader_comments':0,'forum_ref':'ch/example/1730000000'}
         def profile(url,body):
@@ -586,6 +733,37 @@ class ArticleMediaQuality(unittest.TestCase):
         self.server=Mock(CFG={}, Handler=object)
         with patch.dict(sys.modules,server=self.server):
             self.worker=runpy.run_path(str(Path(__file__).resolve().parents[1]/'prepare_worker.py'))
+
+    def test_size_reuses_validated_headers_and_recognizes_camera_rotation(self):
+        from PIL import Image
+        check=self.worker['_validate_image_bytes']
+        for fmt,rotated in [('JPEG',True),('GIF',False),('PNG',False),('WEBP',False)]:
+            with self.subTest(fmt=fmt):
+                im=Image.new('RGB',(210,120))
+                exif=Image.Exif()
+                exif[274]=6
+                data=io.BytesIO()
+                im.save(data,format=fmt,**({'exif':exif} if rotated else {}))
+                self.assertEqual(check(data.getvalue(),'image/'+fmt.lower(),external=True),
+                                 (120,210) if rotated else (210,120))
+        self.assertIsNone(check(b'<svg></svg>','image/svg+xml'))
+
+    def test_size_survives_local_reuse_without_additional_asset_download(self):
+        from PIL import Image
+        data=io.BytesIO()
+        Image.new('RGB',(184,451)).save(data,format='PNG')
+        url='https://example.test/picture.png'
+        self.server.get_cached_or_fetch.return_value=(data.getvalue(),{'content_type':'image/png'},False)
+        self.server.CFG={'max_cache_gb':3}
+        cache=self.worker['cache_media']
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(cache.__globals__,STORE=store.ReadyStore(tmp)):
+            first=cache(url,'image')
+            second=cache(url,'image')
+            self.assertEqual(first['path'],second['path'])
+            for item in (first,second):
+                self.assertEqual((item.get('width'),item.get('height')),(184,451))
+            self.server.get_cached_or_fetch.assert_called_once()
+            self.server.invalidate_cache.assert_not_called()
 
     def test_tracking_pixel_is_not_a_successful_remote_photo(self):
         from PIL import Image

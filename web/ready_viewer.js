@@ -230,22 +230,37 @@ function visibleRatioInViewport(el) {
   return Math.max(0, Math.min(1, (iw * ih) / (r.width * r.height)));
 }
 
-function watchGifFullVisibility(img, setPlaying) {
+// Reserve space before a lazy poster loads. Once decoded the browser
+// uses the intrinsic ratio. Older snapshots still use normal sizing.
+function reserveReaderPhoto(img) {
+  if(img.matches('.reader-glyph,.emoji,.icon')||img.closest('.prepared-video,.youtube-inline-card'))return;
+  const dims=/^([1-9]\d{0,4})x([1-9]\d{0,4})$/.exec(img.dataset.preparedSize||'');
+  if(!dims||Number(dims[1])>32768||Number(dims[2])>32768)return;
+  img.style.setProperty('aspect-ratio','auto '+dims[1]+' / '+dims[2],'important');
+  if(!img.dataset.preparedGif){
+    img.style.setProperty('width','min(100%, '+dims[1]+'px)','important');
+  }
+}
+function watchGifFullVisibility(img, setPlaying, onDisconnect) {
   const target = img?.closest?.(".prepared-gif-shell,.hover-gif-wrap") || img;
   if (!target) return {check:()=>{}, disconnect:()=>{}};
   let last = null;
+  let lastOutside = null;
   let raf = 0;
   let stopped = false;
   const apply = () => {
     raf = 0;
-    if (stopped || !target.isConnected) return;
+    if (stopped) return;
+    if (!target.isConnected) {disconnect();return;}
     const ratio = visibleRatioInViewport(target);
     // v0.1.150: iPhone/Safariの動的ツールバーで90%判定が外れやすいため、
     // mobileは55%見えていれば自動再生。PCは従来どおり90%。
     const threshold = readerIsMobile() ? 0.55 : 0.90;
-    const next = ratio >= threshold;
-    if (next === last) return;
+    const next = !document.hidden && ratio >= threshold;
+    const outside=ratio<0.05;
+    if (next === last && outside === lastOutside) return;
     last = next;
+    lastOutside=outside;
     setPlaying(next, ratio);
   };
   const schedule = () => {
@@ -254,7 +269,7 @@ function watchGifFullVisibility(img, setPlaying) {
   };
   let io = null;
   if (typeof IntersectionObserver !== "undefined") {
-    io = new IntersectionObserver(schedule, {threshold:[0,0.05,0.5,0.89,0.90,1]});
+    io = new IntersectionObserver(schedule, {threshold:[0,0.05,0.5,0.55,0.89,0.90,1]});
     io.observe(target);
   }
   let ro = null;
@@ -267,23 +282,34 @@ function watchGifFullVisibility(img, setPlaying) {
   window.addEventListener('resize', schedule, passive);
   window.addEventListener('orientationchange', schedule, passive);
   window.addEventListener('pageshow', schedule, passive);
-  document.addEventListener('visibilitychange', schedule, passive);
-  img.addEventListener('load', schedule);
-  for (const ms of [0,80,250,600,1200]) setTimeout(schedule, ms);
-  return {
-    check:schedule,
-    disconnect:()=>{
-      stopped=true;
-      if (raf) cancelAnimationFrame(raf);
-      io?.disconnect();ro?.disconnect();
-      window.removeEventListener('scroll', schedule, passive);
-      window.removeEventListener('resize', schedule, passive);
-      window.removeEventListener('orientationchange', schedule, passive);
-      window.removeEventListener('pageshow', schedule, passive);
-      document.removeEventListener('visibilitychange', schedule, passive);
-      img.removeEventListener('load', schedule);
-    }
+  // The poster is restored synchronously on hide. WebKit may suspend
+  // animation frames until the page is visible again. Invalidate the cached
+  // result even when the viewport ratio did not change during suspension.
+  const visibility=()=>{
+    last=null;
+    if(raf){cancelAnimationFrame(raf);raf=0;}
+    if (!target.isConnected) {disconnect();return;}
+    if (document.hidden) setPlaying(false,0);
+    else schedule();
   };
+  document.addEventListener('visibilitychange', visibility, passive);
+  img.addEventListener('load', schedule);
+  const probes=[0,80,250,600,1200].map(ms=>setTimeout(schedule,ms));
+  function disconnect(){
+    if(stopped)return;
+    stopped=true;
+    probes.forEach(clearTimeout);
+    if (raf) cancelAnimationFrame(raf);
+    io?.disconnect();ro?.disconnect();
+    window.removeEventListener('scroll', schedule, passive);
+    window.removeEventListener('resize', schedule, passive);
+    window.removeEventListener('orientationchange', schedule, passive);
+    window.removeEventListener('pageshow', schedule, passive);
+    document.removeEventListener('visibilitychange', visibility, passive);
+    img.removeEventListener('load', schedule);
+    onDisconnect?.();
+  }
+  return {check:schedule,disconnect};
 }
 
 function directGifCandidate(img) {
@@ -453,13 +479,14 @@ function setupPreparedGifPlayback(img) {
   });
 
   watchGifFullVisibility(img, (auto, ratio) => {
+    if(document.hidden){manual=false;setPoster(false);return;}
     if (ratio < 0.05) manual = false;
-    if (auto || manual) {
+    if (!document.hidden && (auto || manual)) {
       if (mode === 'poster') start(false);
     } else if (mode !== 'failed') {
       setPoster(false);
     }
-  });
+  },clearTimers);
 }
 
 
@@ -1204,8 +1231,9 @@ function normalizeGossipReplyHeaders(root){
 function normalizeSplitReplyMeta(root){
   if(!root)return 0;
   const clean=v=>String(v||'').replace(/\u00a0/g,' ').replace(/[ \t]+/g,' ').trim();
-  const dateRe='(?:20\\d{2}\/\d{1,2}\/\d{1,2}(?:\([^)]{1,8}\))?)';
-  const timeRe='(?:\d{1,2}:\d{2}:\d{2}(?:\.\d+)?)';
+  // RegExp.source preserves \d and \( across expression concatenation.
+  const dateRe=/(?:20\d{2}\/\d{1,2}\/\d{1,2}(?:\([^)]{1,8}\))?)/.source;
+  const timeRe=/(?:\d{1,2}:\d{2}:\d{2}(?:\.\d+)?)/.source;
   const idRe='(?:[A-Za-z0-9+_./-]{2,40})';
   const whole=new RegExp('^\\s*(\\d{1,5})\\s*(?:[：:]\\s*)?(?:名前[：:]\\s*)?(.{0,90}?)\\s*(?:投稿日[：:]?\\s*)?('+dateRe+')\\s*('+timeRe+')?(?:\\s*ID[：:]\\s*('+idRe+'))?\\s*$');
   const numOnly=/^\s*(\d{1,5})\s*[：:]?\s*$/;
@@ -1214,6 +1242,15 @@ function normalizeSplitReplyMeta(root){
   const idOnly=new RegExp('^\\s*ID[：:]\\s*('+idRe+')\\s*$');
   const mediaSel='img,video,audio,iframe,table,pre,blockquote,.youtube-inline-card,.prepared-video,.x-static-card,.instagram-static-card';
   const blocks='p,li,dd,dt,div,span';
+  const reserved='[data-reader-post],[data-reader-head],.reply-meta,.mobile-thread-meta,.site-feedback-card,.site-feedback-section,a,button,blockquote,pre,code,script,style,[hidden]';
+  const usable=el=>el?.isConnected&&el.matches(blocks)&&!el.closest(reserved)&&
+    !el.querySelector(reserved+','+mediaSel);
+  const adjacent=(prev,next)=>{
+    for(let n=prev.nextSibling;n&&n!==next;n=n.nextSibling){
+      if(n.nodeType===1||n.nodeType===3&&n.textContent.trim())return false;
+    }
+    return prev.nextElementSibling===next;
+  };
   const make=(num,name,date,time,id)=>{
     const el=document.createElement('div');
     el.className='reply-meta';
@@ -1224,10 +1261,10 @@ function normalizeSplitReplyMeta(root){
   let changed=0;
   // Case 1: all metadata is inside one small metadata-only element.
   for(const el of [...root.querySelectorAll(blocks)]){
-    if(!el.isConnected||el.closest('script,style,pre,code,.reply-meta,.mobile-thread-meta,.site-feedback-card'))continue;
-    if(el.querySelector(mediaSel))continue;
+    if(el.childElementCount>6||el.textContent.length>320||!usable(el)||el.querySelector('br')||
+       (el.childElementCount>=2&&numOnly.test(clean(el.firstElementChild.textContent))))continue;
     const t=clean(el.textContent); if(!t||t.length>240)continue;
-    const m=t.match(whole); if(!m)continue;
+    const m=t.match(whole); if(!m||(!m[4]&&!m[5]))continue;
     // Avoid rewriting a large wrapper that merely contains a smaller matching child.
     if([...el.children].some(ch=>whole.test(clean(ch.textContent))))continue;
     const meta=make(m[1],m[2],m[3],m[4]||'',m[5]||'');
@@ -1236,13 +1273,14 @@ function normalizeSplitReplyMeta(root){
   // Case 2: number / name / date-time / ID are separate sibling elements.
   const parents=[root,...root.querySelectorAll('div,section,article,li,dd,td')];
   for(const parent of parents){
-    const kids=[...parent.children].filter(el=>!el.matches('script,style')&&!el.closest('.reply-meta,.site-feedback-card'));
+    if(parent.childElementCount<2||parent.closest(reserved))continue;
+    const kids=[...parent.children];
     for(let i=0;i<kids.length;i++){
-      const a=kids[i]; if(!a?.isConnected||a.querySelector(mediaSel))continue;
+      const a=kids[i]; if(!a?.isConnected||a.textContent.length>18||!usable(a))continue;
       const nm=clean(a.textContent).match(numOnly); if(!nm)continue;
       let j=i+1,name='',date='',time='',id='',consumed=[a];
       for(;j<kids.length && j<=i+4;j++){
-        const el=kids[j]; if(!el?.isConnected||el.querySelector(mediaSel))break;
+        const el=kids[j]; if(!usable(el)||!adjacent(kids[j-1],el))break;
         const t=clean(el.textContent); if(!t||t.length>140)break;
         let m;
         if(!date && (m=t.match(dateTime))){date=m[1];time=m[2]||'';consumed.push(el);continue;}
@@ -1250,7 +1288,7 @@ function normalizeSplitReplyMeta(root){
         if(!name && !date && !/^(?:投稿日|ID)[：:]/.test(t) && (m=t.match(nameOnly))){name=m[1];consumed.push(el);continue;}
         break;
       }
-      if(!date)continue;
+      if(!date||(!time&&!id))continue;
       const meta=make(nm[1],name,date,time,id);
       a.before(meta); for(const el of consumed)el.remove(); changed++;
     }
@@ -2173,6 +2211,7 @@ async function loadPreparedArticle() {
   const typedHeaders=!!template.content.querySelector('[data-reader-head][data-reader-number]');
   let preIndex=0;
   for(const img of template.content.querySelectorAll('img')){
+    reserveReaderPhoto(img);
     img.decoding='async';img.loading=(preIndex++<2?'eager':'lazy');
     if(img.closest('.youtube-inline-card,.prepared-video'))continue;
     if(!img.dataset.preparedGif){
@@ -2438,51 +2477,58 @@ async function loadPreparedArticle() {
     const out=[];
     for(const raw of [record?.url,...(record?.urls||[])]) {
       const u=String(raw||'').trim();
-      if(/^https?:\/\//i.test(u) && !out.includes(u))out.push(u);
+      try{
+        const location=new URL(u);
+        if(location.username||location.password||!/^https?:$/.test(location.protocol))continue;
+        const candidate=typeof readerVideoTarget==='function'?(readerVideoTarget(u)?.href||u):u;
+        if(!out.includes(candidate))out.push(candidate);
+      }catch{}
     }
     return out;
   };
-  const stripPreparedVideoUrlDuplicates=(root,article)=>{
-    // v0.1.78: keep original MP4/WebM links visible.  They are the last-resort recovery
-    // path when a prepared-video card or Pi relay cannot be created/played.
-    return;
-  };
-  stripPreparedVideoUrlDuplicates(contentEl,article);
-  // Every direct MP4/WebM/M4V link is playable in-article, regardless of source site.
-  // Keep the original hyperlink intact if playback fails. Do not duplicate prepared players.
-  const directPlayers=new Set();
-  const preparedKeys=new Set([...contentEl.querySelectorAll('.prepared-video[data-video-key]')].map(e=>e.dataset.videoKey));
-  for(const a of [...contentEl.querySelectorAll('a[href]')]){
-    const href=String(a.href||a.getAttribute('href')||'');
-    if(!/^https?:\/\//i.test(href)||!/\.(?:mp4|webm|m4v)(?:$|[?#])/i.test(href))continue;
-    if(a.closest('.prepared-video')||directPlayers.has(href)||a.nextElementSibling?.matches?.('video.direct-video-preview'))continue;
-    const record=(article.videos||[]).find(x=>(x.urls||[]).includes(href)||x.url===href);
-    if(record?.key && preparedKeys.has(record.key))continue;
-    const v=document.createElement('video');v.className='direct-video-preview';
-    v.controls=true;v.preload='none';v.setAttribute('playsinline','');v.playsInline=true;
-    const key=record?.key||'';
-    v.src=key?('/api/video-stream?article='+encodeURIComponent(requestedUrl)+'&key='+encodeURIComponent(key)+'&retry='+Date.now()):href;
-    a.insertAdjacentElement('afterend',v);
-    directPlayers.add(href);
+  // Cached Pi viewer shells from before the shared card binder can still
+  // load this viewer. Keep their native, no-preload recovery path until
+  // the companion script is refreshed, without running both handlers.
+  const bindings=typeof bindReaderVideos==='function'?bindReaderVideos(contentEl,article):null;
+  if(!bindings){
+    const directPlayers=new Set();
+    const preparedKeys=new Set([...contentEl.querySelectorAll('.prepared-video[data-video-key]')].map(e=>e.dataset.videoKey));
+    for(const a of [...contentEl.querySelectorAll('a[href]')]){
+      const href=String(a.href||a.getAttribute('href')||'');
+      if(!/^https?:\/\//i.test(href)||!/\.(?:mp4|webm|m4v)(?:$|[?#])/i.test(href))continue;
+      if(a.closest('.prepared-video')||directPlayers.has(href)||a.nextElementSibling?.matches?.('video.direct-video-preview'))continue;
+      const record=(article.videos||[]).find(x=>(x.urls||[]).includes(href)||x.url===href);
+      if(record?.key && preparedKeys.has(record.key))continue;
+      const v=document.createElement('video');v.className='direct-video-preview';
+      v.controls=true;v.muted=true;v.defaultMuted=true;v.preload='none';v.setAttribute('playsinline','');v.playsInline=true;
+      const key=record?.key||'';
+      v.src=key?('/api/video-stream?article='+encodeURIComponent(requestedUrl)+'&key='+encodeURIComponent(key)+'&retry='+Date.now()):href;
+      a.insertAdjacentElement('afterend',v);
+      directPlayers.add(href);
+    }
   }
   for(const card of contentEl.querySelectorAll('.prepared-video[data-video-key]')) {
-    const record=(article.videos||[]).find(v=>v.key===card.dataset.videoKey);
+    const record=bindings?bindings.get(card):(article.videos||[]).find(v=>v.key===card.dataset.videoKey);
     // Saved articles may predate fallback links. Restore from video metadata.
     const storedVideoUrl=httpVideoCandidates(record)[0] || '';
     const tweetId=String(record?.tweet_id||'');
     const sourceUrl=storedVideoUrl || (/^\d{6,}$/.test(tweetId)?'https://x.com/i/status/'+encodeURIComponent(tweetId):'');
     let sourceLink=card.querySelector('a.prepared-video-source');
+    if(!sourceLink && sourceUrl){
+      sourceLink=Array.from(card.querySelectorAll('a[href]')).find(a=>a.href===sourceUrl);
+      if(sourceLink)sourceLink.classList.add('prepared-video-source');
+    }
     if(!sourceLink && /^https?:\/\//i.test(sourceUrl)) {
       sourceLink=document.createElement('a');sourceLink.className='prepared-video-source';
       sourceLink.href=sourceUrl;sourceLink.target='_blank';sourceLink.rel='noopener noreferrer';
       sourceLink.textContent=storedVideoUrl?'動画URLを開く':'Xで動画を見る';card.append(sourceLink);
     }
-    if(record?.tweet_id || /^twimg:/.test(record?.key||'')) warmVideoCard(card,record);
+    if(!record?.directOnly && (record?.tweet_id || /^twimg:/.test(record?.key||''))) warmVideoCard(card,record);
     const start=(preferProxy=false)=>{
-      warmVideoCard(card,record);
+      if(!record?.directOnly)warmVideoCard(card,record);
       const video=document.createElement(record?.kind==='audio'?'audio':'video');
       video.className='prepared-video-player';
-      video.controls=true;video.preload='metadata';video.setAttribute('playsinline','');video.playsInline=true;
+      video.controls=true;video.muted=true;video.defaultMuted=true;video.preload='metadata';video.setAttribute('playsinline','');video.playsInline=true;
       if(record?.poster)video.poster=record.poster;
       const proxy='/api/video-stream?article='+encodeURIComponent(requestedUrl)+'&key='+encodeURIComponent(card.dataset.videoKey)+'&retry='+Date.now();
       const direct=httpVideoCandidates(record);
@@ -2490,8 +2536,8 @@ async function loadPreparedArticle() {
       let candidateIndex=0;
       // Safari/iPhone often stalls on a direct video.twimg.com URL because the CDN expects
       // X-oriented request headers.  Route X/Twitter video through the Raspberry Pi first.
-      let usingProxy=preferProxy || isXVideo || direct.length===0;
-      let proxyTried=usingProxy;
+      let usingProxy=!record?.directOnly && (preferProxy || isXVideo || direct.length===0);
+      let proxyTried=usingProxy || !!record?.directOnly;
       let settled=false;let timer=0;let sourceGeneration=0;
       const loading=document.createElement('div');loading.className='prepared-video-loading';loading.innerHTML='<span class="prepared-video-spinner" aria-hidden="true"></span><span>動画読み込み中…</span>';
       const retry=document.createElement('button');retry.type='button';retry.className='prepared-video-retry';retry.textContent='再生できませんでした。再試行';retry.hidden=true;
@@ -2533,7 +2579,8 @@ async function loadPreparedArticle() {
       const io=new IntersectionObserver((entries,observer)=>{
         for (const entry of entries) {
           if (!entry.isIntersecting) continue;
-          warmVideoCard(card,record);observer.disconnect();break;
+          if(!record?.directOnly)warmVideoCard(card,record);
+          observer.disconnect();break;
         }
       },{rootMargin:'240px 0px'});
       io.observe(card);

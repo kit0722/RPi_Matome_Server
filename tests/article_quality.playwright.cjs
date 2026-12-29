@@ -62,6 +62,397 @@ async function main(){
   await stub(p,{},log);
   const start=()=>p.goto(server+'/prepare.html?worker=1&url='+encodeURIComponent(source));
   await start();
+  const compactNews=await p.evaluate(()=>{
+    const address='https://news4vip.livedoor.biz/archives/91400201.html';
+    const row=(n,text,num=n)=>'<div id="n'+n+'" data-res="'+num+'"><div><div>'+
+      '<a href="https://hayabusa9.5ch.io/test/read.cgi/news/1798393225/'+n+'">'+n+'</a>: '+
+      '<b>住人</b> 2026/12/28(月) 15:22:32.01 ID:aa'+n+'</div><div>'+text+'</div></div></div>';
+    const photo='<img data-src="https://livedoor.blogimg.jp/archive/pic.jpg">';
+    const html='<div class="ently_text"><div><img src="https://livedoor.blogimg.jp/archive/lead.jpg"></div>'+
+      row(1,'見出しを含む記事の本文です。').replace('</div></div></div>','</div><div class="source"><a href="https://hayabusa9.5ch.io/">出典</a></div></div></div>')+'</div>'+
+      '<div class="article-body-more"><div class="nq-amazon">買い物の枠</div>'+
+      row(7,'はじめの返信')+row(92,'<a class="ref" href="#n7">&gt;&gt;7</a>追記'+photo)+row(11,'最後の返信')+
+      '<aside>'+row(8,'サイドバー')+'</aside>'+row(40,'不正な番号',17)+'</div>';
+    const d=new DOMParser().parseFromString(html,'text/html');
+    removeTemplateFurniture(d,address);
+    const posts=threadParts(d,address);
+    const box=rebuildNumberedThread(d,posts,address);
+    return [posts.map(x=>x.num),box?[...box.querySelectorAll('[data-reader-post]')].map(x=>x.textContent.trim()):[],
+      box?.querySelectorAll('[data-reader-post="3"] img').length||0,
+      box?.querySelectorAll('img').length||0,box?.querySelector('img')?.getAttribute('src')===displayImageUrl('https://livedoor.blogimg.jp/archive/lead.jpg'),
+      box?.textContent.includes('サイドバー')||false,box?.textContent.includes('買い物の枠')||false];
+  });
+  assert.deepEqual(compactNews,[['1','7','92','11'],['見出しを含む記事の本文です。','はじめの返信','>>7追記','最後の返信'],1,2,true,false,false]);
+  passed('PASS anonymous news blocks with nonconsecutive post numbers, photos and a false neighbour');
+  const legacyReplies=await p.evaluate(()=>{
+    const stamp='2026/12/24(木) 12:34:56.07 ID:abc';
+    const name='<b>投稿者</b>';
+    const reply='&gt;&gt;7 番号を保持する';
+    const hidden='<details id="nwk-r8-photo"><summary>写真</summary><img src="https://livedoor.blogimg.jp/verify/main.png"></details>';
+    function read(host,html){
+      const address='https://'+host+'/archives/701321.html';
+      const d=new DOMParser().parseFromString(html,'text/html');
+      removeTemplateFurniture(d,address);
+      const posts=threadParts(d,address);
+      return posts.map(r=>[r.num,r.label.includes('12:34:56.07'),r.label.includes('ID:abc'),r.body.textContent.trim(),
+        r.body.querySelectorAll('details[open]>img').length]);
+    }
+    const chapter=(n,label,contents)=>'<div id="nwk-r-'+n+'">'+label+': '+name+'<span>'+stamp+'</span><br><b>'+reply+'</b>'+contents+'</div>';
+    const ham=(n,t)=>'<div><span>'+n+':</span><span>住人</span><span>'+t+'</span></div>';
+    const watch=(n,el)=>'<p><'+el+'>'+n+': <span>'+stamp+'</span></'+el+'><br><'+el+'><strong>'+reply+'</strong></'+el+'></p>';
+    return [
+      read('nwknews.jp','<div class="article-body-more"><div id="nwk-ch-01">'+chapter(8,8,hidden)+chapter(23,24,'')+
+        '<div id="nwk-r-9"><a href="https://example.org/">9: '+stamp+'</a><br>商品</div>'+
+        '<blockquote>'+chapter(3,3,'')+'</blockquote></div></div>'),
+      read('hamusoku.com','<div class="article-body-inner">'+ham(5,stamp)+ham(11,stamp)+'<div>'+reply+'</div>'+
+        '<aside>'+ham(13,stamp)+'<div>広告</div></aside>'+ham(12,'日付なし')+'<div>宣伝</div></div>'),
+      read('watch2chan.com','<div class="entry-content">'+watch(17,'font')+watch(32,'span')+'</div>'+watch(1,'span'))
+    ];
+  });
+  assert.deepEqual(legacyReplies[0],[['8',true,true,'>>7 番号を保持する写真',1]]);
+  passed('PASS chapter reply identity, dates and expandable photos without nested sources');
+  assert.deepEqual(legacyReplies[1],[['11',true,true,'>>7 番号を保持する',0]]);
+  passed('PASS sibling reply after a missing body with a non-post control');
+  assert.deepEqual(legacyReplies[2],[['17',true,true,'>>7 番号を保持する',0],['32',true,true,'>>7 番号を保持する',0]]);
+  passed('PASS mixed inline forum templates preserve post order across explicit breaks');
+  const splitRows=await p.evaluate(()=>{
+    const day='2025/08/13(水) 02:45:57.13 ID:reply';
+    const photo='<img data-src="https://livedoor.blogimg.jp/gallery/photo.jpg">';
+    function read(url,content){
+      const d=new DOMParser().parseFromString('<div class="article-body-more">'+content+'</div>','text/html');
+      removeTemplateFurniture(d,url);
+      return threadParts(d,url).map(({num,body,label})=>[num,body.textContent.trim(),body.querySelectorAll('img').length,label.includes(day)]);
+    }
+    const label=n=>'<span>'+n+'：</span><span>住人</span><span>'+day+'</span>';
+    const gap=(a,b,n)=>'<div id="resid'+a+'">'+label(n)+'</div><div id="resid'+b+'"><b>返信'+photo+'</b><br></div>';
+    const thin='<div id="resid23"><span>23: 住人 '+day+'</span>途中<div><blockquote><b>記録</b></blockquote></div></div>';
+    const block='<div id="resid9"><div>9：住人 '+day+'</div><br><span><b>引用</b><br></span></div>';
+    const section='<div class="entry-content"><p><span>33: <span>'+day+'</span></span></p><p><span><strong>'+photo+'添付</strong></span></p></div>';
+    const field='<span>住人</span><span>'+day+'</span><div class="t_b">本文</div>';
+    const bare=n=>'<div><br>'+n+': 住人 '+day+'</div>';
+    return [
+      read('https://blog.livedoor.jp/kinisoku/archives/921278.html',gap(3,5,5)+gap(10,13,11)+thin),
+      read('https://rabitsokuhou.2chblog.jp/archives/321.html',block+'<aside>'+thin+'</aside>'),
+      read('https://ideal2ch.livedoor.biz/archives/328.html','<br>31: '+field+'<br>前文32: '+field+'<blockquote>2: '+field+'</blockquote>'),
+      read('https://taikankyohou.com/archives/224.html','<div class="t_h">1: 住人 '+day+'</div><div class="t_h %indentc%"><div class="t_b">先頭</div><div class="t_h">7: 住人 '+day+'</div><div class="t_b">後続</div></div>'),
+      read('https://hamusoku.com/archives/123.html','<div>'+label(14)+'</div><br><span><b>画像'+photo+'</b></span><br><br><div>'+label(15)+'</div><div>本文</div>'),
+      read('https://watch2chan.com/archives/492.html',section),
+      read('https://ayacnews2nd.com/archives/920.html',bare(97)+'<div>引用元</div><div>続き'+bare(113)+'<div>別レス</div></div><div class="quote">終端</div>')
+    ];
+  });
+  assert.deepEqual(splitRows[0],[['5','返信',1,true],['23','途中記録',0,true]]);
+  passed('PASS moved byline requires exact visible ordinal and adjacent body, preserving inline citation');
+  assert.deepEqual(splitRows[1],[['9','引用',0,true]]);
+  passed('PASS quote and span below an explicit reply break');
+  assert.deepEqual(splitRows[2],[['31','本文',0,true]]);
+  passed('PASS isolated preceding text ordinal, author and time without surrounding prose');
+  assert.deepEqual(splitRows[3],[['1','先頭',0,true],['7','後続',0,true]]);
+  passed('PASS malformed indentation around existing replies preserves the opening message');
+  assert.deepEqual(splitRows[4],[['14','画像',1,true],['15','本文',0,true]]);
+  assert.deepEqual(splitRows[5],[['33','添付',1,true]]);
+  passed('PASS photo and quotation leads spanning two adjacent containers');
+  assert.deepEqual(splitRows[6],[['97','引用元続き',0,true],['113','別レス',0,true]]);
+  passed('PASS adjacent text rows interrupted by nested source replies and end credits');
+  const articleLeads=await p.evaluate(()=>{
+    const day='2026/12/28(月) 11:44:10.99';
+    const label=n=>'<div class="t_h">'+n+': <span>住人</span><span>'+day+' ID:123</span></div>';
+    const post='<div class="t_b">本文</div>';
+    const img='<img data-src="https://livedoor.blogimg.jp/sample/file.jpg">';
+    const row='<span class="num">7:</span><span class="name">投稿者</span><span class="time">'+day+'</span><span class="unq-id">ID:reply</span>';
+    const quote='<blockquote>参照文</blockquote>';
+    function read(host,html){
+      const address='https://'+host+'/archives/981121.html';
+      const d=new DOMParser().parseFromString('<div class="article-body-inner">'+html+'</div>','text/html');
+      removeTemplateFurniture(d,address);
+      return threadParts(d,address).map(r=>[r.num,r.body.textContent.trim(),r.body.querySelectorAll('img').length]);
+    }
+    return [
+      read('kinisoku.com','<div id="resid1"><span>1：投稿者 '+day+'</span>'+quote+'<b>続き</b></div><div id="resid19"><div>19：投稿者 '+day+'</div><span>'+img+'</span></div>'),
+      read('rabitsokuhou.2chblog.jp','<div id="resid23_1"><div>23：投稿者 '+day+'</div><br><span><b>画像'+img+'</b></span></div>'),
+      read('ayacnews2nd.com','<div class="div-custom">'+row+'</div><div class="div-custom"><p>続き</p></div><div class="article-body-more"><div>23:住人 '+day+'ID:foo</div><div>メッセージ</div></div>'),
+      read('kasemato.net',label(1)+'<br>先頭<div>'+img+'</div>'+label(1001)+'<br>編集部'),
+      read('nwknews.jp',label(1)+'<div><div><p>冒頭の記事</p></div></div>'+label(9)+post),
+      read('gadget2ch.com',label(1)+'<div><span><strong>補足</strong></span></div><div></div>'+post),
+      read('footballnet.2chblog.jp',label(1)+'<div><span><a href="https://news.yahoo.co.jp/story">参照</a></span></div><br><br>'+post)
+    ];
+  });
+  assert.deepEqual(articleLeads.slice(0,2),[[['1','参照文続き',0],['19','',1]],[['23','画像',1]]]);
+  passed('PASS source quotation before bold text, photo-only post and repeated suffix');
+  assert.deepEqual(articleLeads[2],[['7','続き',0],['23','メッセージ',0]]);
+  passed('PASS a byline in another container and a timestamp without an ID separator');
+  assert.deepEqual(articleLeads.slice(3),[[['1','先頭',1]],[['1','冒頭の記事',0],['9','本文',0]],
+    [['1','補足本文',0]],[['1','参照本文',0]]]);
+  passed('PASS text, editorial, image and source link at the start of a thread');
+  const headerFixtures=await p.evaluate(()=>{
+    const stamp='2024/08/08(木) 12:34:56.07 ID:abc';
+    const title='<h1>記事の題名</h1>';
+    const head='<div class="t_h">11: 住人 '+stamp+'</div>';
+    const pic='<img data-src="https://livedoor.blogimg.jp/test/a.jpg">';
+    const end='<div class="t_b">末尾</div>';
+    function read(url,content){
+      const doc=new DOMParser().parseFromString(content,'text/html');
+      removeTemplateFurniture(doc,url);
+      const posts=threadParts(doc,url);
+      return [posts.map(r=>[r.num,r.body.textContent.trim(),r.body.querySelectorAll('img').length]),
+        doc.body.textContent.includes('誘導文'),doc.body.textContent.includes('記事の題名')];
+    }
+    return [
+      read('https://blog.livedoor.jp/kinisoku/archives/792.html','<div class="section clearfix">'+title+
+        '<p class="section_comment"><a>誘導文</a></p><ul class="info"><li class="info_category">誘導文</li></ul>'+
+        '<div class="article_body"><div id="resid24"><span>24: 住人 '+stamp+'</span></div><div><span>'+pic+'</span><b>'+pic+'</b></div></div></div>'),
+      read('https://www.gadget2ch.com/archives/19.html',title+head+'<div><span><strong>要点</strong></span></div><div>&nbsp;</div>'+end),
+      read('https://ayacnews2nd.com/archives/732.html',title+'<div class="article-body-more">'+head+
+          '<br><div></div><br><div>'+pic+'</div><div></div>'+end+'<span class="num"><br>23:</span><span class="name">住人</span>'+
+          '<span class="time">'+stamp+'</span><p>返信</p></div>'),
+      read('https://kasemato.net/archives/247.html',title+'<div class="article-header-inner"><div class="article-header-top"><ul class="article-header-category">誘導文</ul></div></div>'+
+          '<div class="article-body">'+head+'<div class="t_b"><span class="article-header-top">本文の記事情報</span></div></div>')
+    ];
+  });
+  assert.deepEqual(headerFixtures,[[[['24','',2]],false,true],[[['11','要点末尾',0]],false,true],
+    [[['11','末尾',1],['23','返信',0]],false,true],[[['11','本文の記事情報',0]],false,true]]);
+  passed('PASS side widgets, adjacent photo bodies and loose authored bylines preserve story text');
+  const breaks=await p.evaluate(()=>{
+    const body='一行目<br>\n  二行目<br>\n<br>\n三行目<br>四行目\n五行目';
+    const html='<ol id="comment_list"><li id="comment-86" class="comment-set"><span class="comment-author">読者</span>'+
+      '<div class="comment-body">'+body+'</div></li></ol>';
+    return captureReaderFeedback(new DOMParser().parseFromString(html,'text/html'),'https://example.test/archives/11.html').map(r=>r.body);
+  });
+  assert.deepEqual(breaks,['一行目\n二行目\n\n三行目\n四行目\n五行目']);
+  passed('PASS HTML source whitespace after a break is not an extra paragraph');
+  const toc=await p.evaluate(()=>{
+    const label='<span class="p-toc__ttl">目次</span>';
+    const markup='<div class="post_content"><div class="p-toc">'+label+'</div><p>目次</p>'+
+      '<div class="p-toc">'+label+'<a href="#1">第1節</a></div><div class="w-beforeToc"><div class="widget_swell_ad_widget">購入</div></div></div>';
+    const d=new DOMParser().parseFromString(markup,'text/html');
+    removePublisherNavigation(d,'https://iphone-mania.jp/news-616612/');
+    return [d.querySelectorAll('.p-toc').length,d.body.textContent];
+  });
+  assert.deepEqual(toc,[1,'目次目次第1節']);
+  passed('PASS empty contents widget only, keep working section links and body text');
+  const lateVideos=await p.evaluate(()=>{
+    const root=document.createElement('div');
+    const url='https://video.twimg.com/ext_tw_video/795863214529/vid/a.mp4?tag=14';
+    const alt='https://example.org/second.webm';
+    const third='https://example.org/third.mp4';
+    const anchor=u=>'<a href="'+u+'">'+u+'</a>';
+    root.innerHTML='<div data-reader-post="1">'+anchor(url)+'</div>';
+    expandDirectVideoLinks(root);
+    // The restore pass replaces a damaged first reply AFTER the initial video pass.
+    root.firstElementChild.innerHTML='<a href="'+url+'" data-video-expanded="1" data-required-media="1">'+url+'</a>'+anchor(url);
+    root.insertAdjacentHTML('beforeend','<div data-reader-post="8"><a href="'+alt+'"><img data-src="https://example.org/preview.jpg"></a></div>'+
+      '<div data-reader-post="11">'+anchor(third)+'<video data-video-source="'+third+'"></video></div>'+
+      '<aside class="ads">'+anchor('https://doubleclick.net/movie.mp4')+anchor('https://example.org/ads.mp4')+'</aside>');
+    const wanted=repairPreparedVideoLinks(root);
+    repairPreparedVideoLinks(root);
+    const players=[...root.querySelectorAll('video')];
+    const sources=players.map(n=>videoSourceUrls(n));
+    const records=players.map((n,i)=>({url:sources[i][0],key:preparedVideoKey(sources[i][0]),urls:sources[i]}));
+    const verify=entries=>{
+      const bound=document.createElement('div');
+      for(const x of entries){
+        const n=document.createElement('div');n.className='prepared-video';n.dataset.videoKey=x.key;bound.append(n);
+      }
+      return verifyPreparedVideoLinks(bound,entries,wanted);
+    };
+    let mismatch=false;
+    try{verify(records.slice(1));}catch(e){mismatch=e.message.includes('動画');}
+    return [sources.map(list=>new URL(list[0]).pathname.split('/').pop()),players.map(n=>n.parentElement.dataset.readerPost),
+      players[1]?.dataset.videoPoster,players[0]?.dataset.requiredMedia,verify(records),mismatch];
+  });
+  assert.deepEqual(lateVideos,[['a.mp4','second.webm','third.mp4'],['1','8','11'],'https://example.org/preview.jpg','1',3,true]);
+  passed('PASS direct MP4/WebM restored after the initial pass with poster, player metadata and omission check');
+  const savedVideos=await p.evaluate(()=>{
+    const root=document.createElement('div');
+    const src='https://video.twimg.com/amplify_video/24401/vid/source.mp4?tag=7';
+    const jump='https://jump.5ch.io/?'+src,clip='https://example.test/f.webm';
+    const link=(href,text=href)=>'<a href="'+href+'">'+text+'</a>';
+    const card='<div class="prepared-video" data-video-key="cov"><button>再生</button></div>';
+    root.innerHTML='<div data-reader-post="1">'+link(jump,src.slice(0,-17)+'…')+card+
+      link(src,'撮影時の映像')+link('https://jump5.ch/?'+src,'中継')+'</div>'+
+      '<div data-reader-post="4">'+link(clip)+link(clip)+'</div>'+
+      '<div class="x-static-card">'+link(src,'別投稿内の映像')+card+'</div>'+
+      '<p>'+link('https://example.test/?u=https://example.test/x.mp4')+
+      link('https://name@example.test/y.mp4')+'</p><aside class="ads">'+link('https://example.test/b.mp4')+'</aside>';
+    const article={videos:[{key:'cov',url:src}]};
+    const bindings=bindReaderVideos(root,article);
+    const players=()=>[...root.querySelectorAll('.prepared-video')];
+    const data=players().map(e=>[bindings.get(e)?.key,!!bindings.get(e)?.directOnly]);
+    const order=players().map(e=>e.parentElement.dataset.readerPost||'X');
+    bindReaderVideos(root,article);
+    return [data,order,players().length,article.videos.length,Array.from(root.querySelectorAll('a'),a=>a.textContent)
+      .filter(t=>/映像|中継/.test(t)),root.querySelectorAll('video').length,
+      root.querySelectorAll('[data-reader-post="1"] > a:not([hidden])').length,
+      readerVideoTarget('https://video.twimg.com.evil.test/amplify_video/24401/vid/source.mp4').key.startsWith('twimg:')];
+  });
+  assert.deepEqual(savedVideos,[[['cov',false],['https://example.test/f.webm',true],['cov',false]],['1','4','X'],3,1,
+      ['撮影時の映像','中継','別投稿内の映像'],0,2,false]);
+  passed('PASS saved X jump links and independent WebM share one tap player per clip while preserving attribution and containment');
+  const frameControls=await p.evaluate(()=>{
+    const cases=[
+      ['news4vip.livedoor.biz','<div class="ently_outline"><div class="ently_navi_top"><span class="ently_navi-comment">不要</span></div></div>'],
+      ['nanjpride.blog.jp','<div class="article-header"><div class="article-date-outer"><abbr class="updated">不要</abbr></div></div>'],
+      ['negisoku.com','<div class="article-category-outer"><dl class="article-category"><dt>不要</dt></dl></div>'],
+      ['hamusoku.com','<div class="article-category-outer"><dl class="article-category"><dt>不要</dt></dl></div>'],
+      ['kanasoku.info','<div class="headrank2"><div class="headrank2_title">不要</div></div>'],
+      ['taikankyohou.com','<div id="main-inner"><br><table><tr><td><ins class="adsbygoogle"></ins>不要</td></tr></table><br><article class="first-article"><time>本文の日付</time></article></div>'],
+      ['world-fusigi.net','<section class="article_title_box1"><h1 class="article_title"><a href="/1">不要</a></h1><h1 class="article_title"><a href="/2">他記事への引用</a></h1></section>'],
+      ['www.gadget2ch.com','<article class="post"><header><div class="date-tags"><span class="post-date"><time class="entry-date">不要</time></span></div></header></article>']
+    ];
+    return cases.map(([host,html])=>{
+      const el=document.createElement('div');
+      el.innerHTML=html+'<div class="t_b">'+html+'</div><section class="site-feedback-card">'+html+'</section>';
+      removePublisherNavigation(el,'https://'+host+'/1');
+      return [(el.textContent.match(/不要/g)||[]).length,el.textContent.includes('本文の日付'),el.textContent.includes('他記事への引用')];
+    });
+  });
+  assert.deepEqual(frameControls,Array.from({length:8},(_,i)=>[2,i===5,i===6]));
+  passed('PASS publisher dates, blank ad table, category strips and duplicate heading removed outside posts and comments only');
+  const parallelBylines=await p.evaluate(()=>{
+    const stamp='2026/12/27(日) 11:24:45.87 ID:abcde/fg';
+    const nested='3 ：引用の人 ：'+stamp;
+    const doc=new DOMParser().parseFromString('<div class="article-body-inner">'+
+      '<div id="tbr6">6: <b>投稿者</b> '+stamp+'<br><b>最初</b></div>'+
+      '<div id="tbr4">4: <b>別の人</b> '+stamp+'<div><div>'+nested+'</div><b>引用文</b></div></div>'+
+      '<div id="tbr8">9: <b>別の人</b> '+stamp+'<br>番号の異なる例</div>'+
+      '</div>','text/html');
+    normalizeLegacyHeads(doc,'nwknews.jp');
+    const sequence=threadParts(doc,'https://nwknews.jp/archives/123.html');
+    formatPreparedReplies(doc.body);formatPreparedReplies(doc.body);
+    const itai=new DOMParser().parseFromString('<div id="articlebody"><div class="blogbody">'+
+        '<div class="main entry-content"><link>1 名前：読者 ：'+stamp+'<br><div><b>冒頭</b></div><a href="/a">出典</a></div>'+
+        '<div class="mainmore"><div class="t_h">8: 著者 '+stamp+'</div><div class="t_b">後半</div></div></div></div>','text/html');
+    normalizeLegacyHeads(itai,'itainews.com');
+    const list=threadParts(itai,'https://itainews.com/archives/123.html');
+    const world=new DOMParser().parseFromString('<div class="main_content_bgColor"><header>ロゴ</header>'+
+      '<div class="article_box_upper"><div class="kiji_box"><article><img data-src="/cover.jpg"><div class="t_h">1</div><div class="t_b">冒頭</div></article></div></div>'+
+      '<div class="OUTBRAIN">広告</div><div class="more_body"><div class="t_h">5</div><div class="t_b">末尾</div></div></div>','text/html');
+    const kept=makeWorldFusigiBodyBundle(world);
+    return [sequence.map(n=>n.num),doc.body.querySelectorAll('.reader-quote-byline').length,
+      doc.body.querySelectorAll('[data-reader-head]').length,doc.body.textContent.includes('引用文'),
+      list.map(n=>[n.num,n.body.textContent]),kept?.textContent,kept?.querySelectorAll('img').length];
+  });
+  assert.deepEqual(parallelBylines,[['6','4'],1,2,true,[['1','冒頭出典'],['8','後半']],'1冒頭5末尾',1]);
+  passed('PASS first raw byline, split body and quoted older posts preserve reading order and independent numbers');
+  const emptySource=await p.evaluate(()=>{
+    const src='https://itaishinja.com/archives/14533.html';
+    const raw=n=>'<div id="resid'+n+'"><span>'+n+'：投稿者：2026/12/24(木) 01:42:02.30 ID:abc<br></span><b><span>'+(n===3?'':'実文'+n)+'</span></b></div>';
+    const doc=new DOMParser().parseFromString(raw(1)+raw(3)+raw(8)+'<div id="resid9"><span>9:</span><b></b></div>','text/html');
+    const rec=threadParts(doc,src),out=rebuildNumberedThread(doc,rec,src);
+    const stats=inspectThreadParts(out,rec,true);
+    const original=out.querySelectorAll('[data-reader-head]').length;
+    const seq=[...out.querySelectorAll('[data-reader-post]')].map(e=>e.textContent);
+    out.querySelector('[data-reader-post="3"]').remove();
+    try{inspectThreadParts(out,rec,true);return 'missing post accepted';}catch{}
+    return [stats.source,stats.sourceEmpty,original,seq];
+  });
+  assert.deepEqual(emptySource,[2,['2'],3,['実文1','実文8']]);
+  passed('PASS genuine empty source includes its own dated byline but cannot mask a missing next post');
+  const numberedOnly=await p.evaluate(()=>{
+    const src='https://kanasoku.info/archives/100.html';
+    const marker=(n,cl,txt)=>'<div class="num">'+n+'</div><br><div class="'+cl+'">'+txt+'<br><br><br></div>';
+    const part=(html)=>'<div class="article-body"><div class="article-body-inner">'+html+'</div></div>';
+    const doc=new DOMParser().parseFromString('<article class="article">'+
+      part('<img data-src="/photo.jpg">'+marker(1,'ic','冒頭')+marker(2,'aoo','次'))+
+      '<aside>関連ニュース</aside>'+part('<div class="article-body-more">'+marker(21,'ako','続き')+
+      marker(16,'tt','&gt;&gt;1 最後')+'</div>')+'</article>','text/html');
+    removeTemplateFurniture(doc,src);
+    const seq=threadParts(doc,src),out=makeKanasokuBundle(doc,src);
+    const info=inspectThreadParts(out,seq,true);
+    return [seq.map(n=>n.num),info.measured,out.querySelectorAll('img').length,out.textContent.includes('関連ニュース'),out.textContent.endsWith('最後')];
+  });
+  assert.deepEqual(numberedOnly,[['1','2','21','16'],4,1,false,true]);
+  passed('PASS Kanasoku numbers without dates retain the whole discussion on both sides of a feed');
+  const oldEscapes=await p.evaluate(()=>{
+    const doc=new DOMParser().parseFromString('<div id="resid8"><span>8: <span>&amp;#21517;&amp;#21069;&amp;#60;</span> 2026/11/23(月) 18:57:21.90</span><b><span>&amp;#21517;&amp;#21069;</span></b></div>','text/html');
+    normalizeLegacyHeads(doc,'itaishinja.com');
+    return [doc.querySelector('#resid8 > span > span').textContent,doc.querySelector('b').textContent];
+  });
+  assert.deepEqual(oldEscapes,['名前&#60;','&#21517;&#21069;']);
+  passed('PASS second encoding layer handled only on author labels and never interpreted as markup');
+  const widgets=await p.evaluate(()=>{
+    const samples=[
+      ['vippers.jp','<div class="articleHeader"><p class="comment">外枠</p></div>'],
+      ['inutomo11.com','<header class="article-header"><div class="article-header-inner"><div class="article-header-top"><ul class="article-header-category"><li>外枠</li></ul></div></div></header>'],
+      ['goldennews.blog.jp','<div class="radius5px"><div class="article-title"><a href="/42">外枠</a></div></div>'],
+      ['akb48matomemory.com','<div class="popular-header"><ul class="nav-popular-list"><li>外枠</li></ul></div>'],
+      ['onecall2ch.com','<div class="article-body-inner"><div class="selector00"><a href="https://2ch-c.net/1">外枠</a></div></div>'],
+      ['news30over.com','<div id="main"><div class="column-inner"><div class="toptitle">外枠</div></div></div>'],
+      ['watch2chan.com','<div class="breadcrumb"><div class="breadcrumb-item">外枠</div></div>'],
+      ['anihatsu.com','<div class="article-body-more"><div><b>厳選オススメ記事</b><a href="https://2ch-c.net/1">外枠</a><a href="https://2ch-c.net/2">リンク</a></div></div>'],
+      ['footballnet.2chblog.jp','<div class="right-container-ads"><div class="sidewrapper"><div class="sidetitle">外枠</div></div></div>']
+    ];
+    return samples.map(([host,html])=>{
+      const root=document.createElement('div');
+      root.innerHTML=html+'<div class="t_b">'+html+'</div><div class="site-feedback-card">'+html+'</div><p>通常の関連記事という文章</p>';
+      removePublisherNavigation(root,'https://'+host+'/42');
+      return [(root.textContent.match(/外枠/g)||[]).length,root.textContent.includes('通常の関連記事')];
+    });
+  });
+  assert.deepEqual(widgets,Array.from({length:9},()=>[2,true]));
+  passed('PASS nine more inspected publisher controls removed without discarding reader comments, posts or free text');
+  const splitLead=await p.evaluate(()=>{
+    const head='1: <span>空</span><span>2026/12/01(火) 12:34:56 ID:aa</span>';
+    const photo='<a href="/normal.jpg"><img src="/normal.jpg" class="pict"></a>';
+    const story='本文の一行です。'.repeat(29);
+    const check=(host,css,html)=>{
+      const address='https://'+host+'/archives/234.html';
+      const d=new DOMParser().parseFromString('<article class="article"><div class="article-body"><div class="'+css+'">'+html+
+        '<div class="t_h">12: <span>雲</span>2026/12/01(火) 12:36:17 ID:b</div><div class="t_b">次</div></div></div></article>','text/html');
+      removeTemplateFurniture(d,address);
+      const posts=threadParts(d,address),first=posts[0];
+      return [posts.map(r=>r.num),first.label.includes('ID:aa'),first.body.textContent.includes(story),
+        first.body.querySelectorAll('img').length,d.querySelectorAll('img').length,d.body.textContent.includes('独立した見出し')];
+    };
+    const lead='<div class="t_h"><b><span><br><span>独立した見出しです<br></span></span></b><br>'+head+'</div>';
+    return [
+      check('www.akb48matomemory.com','article_body_more',lead+'<div class="t_b">'+story+'</div>'),
+      check('chaos2ch.com','article-body-inner','<div>'+photo+'<br></div<div class="t_h">'+head+'</div><div class="t_b">'+photo+'</div>'),
+      check('nwknews.jp','article-body-inner','<div class="t_h">'+head+'</div><div class="t_h"><span><div><p>'+story+'</p></div>'+photo+
+        '</span></div><div class="t_b"><blockquote class="twitter-tweet"></blockquote>'+photo+'</div>')
+    ];
+  });
+  assert.deepEqual(splitLead,[[['1','12'],true,true,0,0,true],[['1','12'],true,false,1,2,false],[['1','12'],true,true,2,2,false]]);
+  passed('PASS mixed lead headers keep the title, cover and two-part opening post separate from the next post');
+  const protectedNav=await p.evaluate(()=>{
+    const samples=[
+      ['anihatsu.com','<div class="article-header-inner"><div class="article-header-top"><span class="article-header-category-kobetu">外枠</span></div></div>'],
+      ['pokemon-goh.doorblog.jp','<div class="article-header-inner-k"><div class="article-header-top"><time class="article-header-date">外枠</time></div></div>'],
+      ['footballnet.2chblog.jp','<div class="topArticle"><div class="pankuzu">外枠</div></div>'],
+      ['news30over.com','<div class="mainmore"><div class="fb-box"><div class="fb-box-text">外枠</div></div></div>'],
+      ['anige-sokuhouvip.com','<div class="entry-body3"><div class="komentitiran">外枠</div></div>'],
+      ['kyousoku.net','<div class="article-body-inner"><p class="today">外枠</p><ul class="pickup1"></ul></div>'],
+      ['watch2chan.com','<header class="entry-header"><div class="eye-catch-wrap display-none"><img class="eye-catch-image">外枠</div></header>'],
+      ['ideal2ch.livedoor.biz','<article class="article"><h1 class="sita-rss">外枠</h1></article>'],
+      ['onecall2ch.com','<article class="article"><div class="name2">最新記事 外枠</div></article>'],
+      ['akb48matomemory.com','<div class="popular-header"><ul class="nav-popular-list"><li>1日 3日 7日 外枠</li></ul></div>']
+    ];
+    return samples.map(([host,html])=>{
+      const root=document.createElement('div');
+      root.innerHTML=html+'<div class="t_b">'+html+'</div><div class="site-feedback-card">'+html+'</div><p>1日 3日 7日</p><img class="eye-catch-image" alt="写真">';
+      removePublisherNavigation(root,'https://'+host+'/42');
+      return [(root.textContent.match(/外枠/g)||[]).length,root.textContent.endsWith('1日 3日 7日'),!!root.querySelector('img[alt="写真"]')];
+    });
+  });
+  assert.deepEqual(protectedNav,Array.from({length:10},()=>[2,true,true]));
+  passed('PASS menus, hidden covers and ranking links distinguished from the same content in replies and comments on ten sites');
+  const sizes=await p.evaluate(async()=>{
+    const original=window.fetch;
+    try{
+      const asset='/prepared/assets/'+'a'.repeat(64)+'.gif';
+      window.fetch=async()=>new Response(JSON.stringify({path:asset,width:209,height:353}));
+      const img=document.createElement('img');
+      img.dataset.preparedSize='1x1';
+      const value=el=>{preserveAssetSize(el);return el.dataset.preparedSize||null};
+      const unverified=value(img);
+      img.dataset.preparedGif=await prepareAsset('https://example.test/dimension-check.gif');
+      const verified=value(img);
+      window.fetch=async()=>new Response(JSON.stringify({path:asset.replace('aaa','bbb'),width:40960,height:1}));
+      img.dataset.preparedGif=await prepareAsset('https://example.test/abnormal-check.gif');
+      return [unverified,verified,value(img)];
+    }finally{window.fetch=original}
+  });
+  assert.deepEqual(sizes,[null,'209x353',null]);
+  passed('PASS reserve the intrinsic size only from verified local media for a GIF with a different poster');
   const postCases=await p.evaluate(()=>{
     function render(host,middle){
       const root=new DOMParser().parseFromString('<article>'+middle+
@@ -882,6 +1273,62 @@ async function main(){
     await page.addInitScript(k=>localStorage.setItem('matome_theme_dark_v1',k),mode==='dark'?'1':'0');
     await page.goto(server+'/reader.html?url='+encodeURIComponent(source)+'&rev=qa');
     await page.locator('#article #content').waitFor({state:'visible',timeout:5400});
+    const placeholder=await page.evaluate(()=>{
+      const root=document.querySelector('#content'),block=document.createElement('div');
+      block.style.cssText='width:240px;margin:0;padding:0';
+      block.innerHTML='<div><img loading="lazy" data-prepared-size="480x720"></div>'+
+        '<img data-prepared-size="80x48"><img data-prepared-size="forged"><img class="reader-glyph" data-prepared-size="100x100">';
+      for(const img of block.querySelectorAll('img'))reserveReaderPhoto(img);
+      root.append(block);
+      const [large,small,bad,glyph]=block.querySelectorAll('img');
+      const r=el=>[Math.round(el.getBoundingClientRect().width),Math.round(el.getBoundingClientRect().height)];
+      const result=[r(large),r(small),bad.style.aspectRatio,glyph.style.aspectRatio,
+        getComputedStyle(block).contentVisibility,getComputedStyle(large).contentVisibility,large.loading];
+      block.remove();
+      return result;
+    });
+    assert.deepEqual(placeholder,[[240,360],[80,48],'','','visible','visible','lazy']);
+    passed('PASS lazy portrait and small image have their actual space before decoding without changing glyphs',mode);
+    const oldLabels=await page.evaluate(()=>{
+      const el=document.createElement('div');
+      el.innerHTML='<div><span>17:</span><span>名前：海</span><span>2026/12/24(木) 09:31:42.01</span><span>ID:q+7</span></div>'+
+         '<div>21：別の人 2026/12/24(木) 09:45:42 ID:ef</div>'+
+         '<p data-reader-post="2"><span>9: 引用 2026/12/24(木) 09:46:11 ID:g1</span></p>'+
+         '<div><span>11:</span><a href="#date">2026/12/24(木) 10:01:15</a></div>'+
+         '<div><span>12:</span>本文<span>2026/12/24(木) 10:01:15</span></div>'+
+         '<div class="site-feedback-card"><span>18:</span><span>名前：木</span><span>2026/12/24(木) 10:41:42.02</span></div>';
+      document.body.append(el);
+      const count=normalizeSplitReplyMeta(el);
+      const list=[...el.querySelectorAll('.reply-meta')].map(n=>n.textContent);
+      const r=[count,normalizeSplitReplyMeta(el),list,el.querySelectorAll('a').length,el.textContent.includes('本文'),el.querySelectorAll('.site-feedback-card span').length];
+      el.remove();return r;
+    });
+    assert.deepEqual(oldLabels,[2,0,['17: 海 2026/12/24(木) 09:31:42.01 ID:q+7','21: 別の人 2026/12/24(木) 09:45:42 ID:ef'],1,true,3]);
+    passed('PASS legacy split byline and date/time preserve text, anchors, quotes and reader comments '+mode);
+    const quoteStyle=await page.evaluate(()=>{
+      const html=document.documentElement,old=html.className,root=document.getElementById('content');
+      const block=document.createElement('div');
+      block.innerHTML='<div class="x-static-card x-static-fallback"><p>投稿本文</p><small>出典</small><a href="#source">URL</a></div>';
+      root.prepend(block);
+      try{
+        const check=()=>{
+          const n=block.firstElementChild,style=getComputedStyle(n);
+          return [style.backgroundColor,getComputedStyle(n.firstElementChild).color,parseFloat(style.paddingLeft),
+            getComputedStyle(n.querySelector('a')).color,n.scrollWidth<=root.clientWidth+1];
+        };
+        const mobile=check();
+        html.classList.remove('mobile-ui');html.classList.add('tablet-ui');
+        return [mobile,check()];
+      }finally{html.className=old;block.remove();}
+    });
+    for(const [bg,fg,pad,link,fits] of quoteStyle){
+      const dark=mode==='dark';
+      assert.equal(bg,dark?'rgb(23, 25, 28)':'rgb(248, 249, 251)');
+      assert.equal(fg,dark?'rgb(236, 239, 242)':'rgb(30, 37, 45)');
+      assert.equal(link,dark?'rgb(136, 202, 255)':'rgb(18, 93, 156)');
+      assert.ok(pad>=7&&pad<=16&&fits);
+    }
+    passed('PASS X fallback contrast and inset in both phone and tablet layouts',mode);
     const sharedMedia=await page.evaluate(()=>{
       const holder=document.createElement('article');
       const jpg='<img src="/prepared/assets/photo.jpg">';
@@ -1027,9 +1474,39 @@ async function main(){
     await page.close();
     passed('PASS final reader',mode,'anchors, emphasis, post order and width');
   }
+  // Load through the viewer, not just the link parser. No video body or
+  // third-party page may be contacted while reading the posts.
+  const savedClip=async stale=>{
+    const screen=await browser.newPage({...devices['iPhone 13'],serviceWorkers:'block'});
+    const src='https://example.test/inside.webm',link='<a href="'+src+'">'+src+'</a>';
+    const recovered={...article,html:'<div data-reader-head="1" data-reader-number="1">1: 山</div>'+
+        '<div data-reader-post="1">本文の最初<br>'+link+'<br>'+link+'<br>本文の最後</div>',videos:[]};
+    await stub(screen,recovered,log);
+    if(stale)await screen.route('**/article_layout.js*',r=>r.fulfill({contentType:'text/javascript',
+      body:fs.readFileSync(path.join(web,'article_layout.js'),'utf8')+'\nwindow.bindReaderVideos=undefined;\nwindow.readerVideoTarget=undefined;'}));
+    await screen.goto(server+'/reader.html?url='+encodeURIComponent(source)+'&rev=qa');
+    await screen.locator(stale?'#content video.direct-video-preview':'#content .prepared-video-play').first().waitFor({state:'visible',timeout:5000});
+    if(!stale){
+      const size=await screen.locator('#content .prepared-video-play').boundingBox();
+      assert.ok(size.height>=72&&size.width>=230&&size.x+size.width<=391,'no-poster button must be visible and fit the phone');
+    }
+    const result=await screen.locator('#content').evaluate(el=>{
+      const v=el.querySelector('video.direct-video-preview');
+      return [el.querySelectorAll('video.direct-video-preview,.prepared-video').length,
+        el.querySelector('a.prepared-video-source')?.href||v?.src,
+        el.innerText.includes('本文の最初')&&el.innerText.includes('本文の最後'),
+        v?v.preload==='none'&&v.muted:!el.querySelector('video')];
+    });
+    assert.deepEqual(result,[1,src,true,true]);
+    await screen.close();
+  };
+  await savedClip(false);
+  passed('PASS real viewer one unprepared WebM tap card and fallback without loading a video while scrolling');
+  await savedClip(true);
+  passed('PASS cached layout still binds one muted no-preload fallback in the Pi viewer');
   assert.deepEqual(log.errors,[]);assert.equal(log.external,0);
-  assert.equal(completed.size,35,'article quality check count');
-  console.log('PASS ARTICLE_QUALITY 35');
+  assert.equal(completed.size,70,'article quality check count');
+  console.log('PASS ARTICLE_QUALITY 70');
  }finally{await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

@@ -190,18 +190,38 @@ def _validate_image_bytes(body,mime, *, external=False):
         try:
             with Image.open(io.BytesIO(body)) as im:
                 w,h=im.size
+                # Dimensions used for the reader come from this verified
+                # asset, never the potentially tiny lazy-load placeholder.
+                # Only read EXIF already present in the header. Some PNG
+                # readers otherwise decode the full file before verify().
+                if im.info.get('exif'):
+                    try:
+                        if im.getexif().get(274) in (5,6,7,8):w,h=h,w
+                    except (KeyError,TypeError,ValueError,OSError,SyntaxError):
+                        pass
                 im.verify()
         except Exception as e:
             raise ValueError('画像データが破損しています') from e
         if external and 0 < w <= 2 and 0 < h <= 2:
             raise ValueError('実画像を含まないプレースホルダーです')
+        if 0<w<=32768 and 0<h<=32768:
+            return w,h
+
+
+def _with_image_size(result,size):
+    # This is response metadata only. The shared asset index and the
+    # public file, path and digest remain unchanged.
+    if size:
+        result.update(width=size[0],height=size[1])
+    return result
 
 
 def _prepared_asset_valid(existing, *, external=False):
     try:
         path=STORE.asset_path(existing.get('path') or '')
         body=path.read_bytes()
-        _validate_image_bytes(body,existing.get('mime') or '',external=external)
+        size=_validate_image_bytes(body,existing.get('mime') or '',external=external)
+        _with_image_size(existing,size)
         return True
     except Exception:
         return False
@@ -245,7 +265,7 @@ def cache_media(url, kind, article=''):
             header,payload=url.split(',',1)
             mime=header[5:].split(';')[0]
             body=base64.b64decode(payload,validate=True) if ';base64' in header else urllib.parse.unquote_to_bytes(payload)
-            _validate_image_bytes(body,mime)
+            size=_validate_image_bytes(body,mime)
         else:
             parsed=urllib.parse.urlparse(url)
             if parsed.scheme not in ('http','https'):
@@ -261,7 +281,7 @@ def cache_media(url, kind, article=''):
                 if heartlog_gif and body[:6] in (b'GIF87a',b'GIF89a'):
                     mime='image/gif'
                 try:
-                    _validate_image_bytes(body,mime,external=True)
+                    size=_validate_image_bytes(body,mime,external=True)
                     last=None;break
                 except Exception as e:
                     last=e;server.invalidate_cache(url)
@@ -275,7 +295,7 @@ def cache_media(url, kind, article=''):
         if not token:
             raise ValueError('完成メディアの容量上限＋入替予約領域に達したため準備を保留します')
         try:
-            return STORE.save_asset(body,mime,url,article)
+            return _with_image_size(STORE.save_asset(body,mime,url,article),size)
         finally:
             STORE.release_asset_capacity(token)
 

@@ -1,5 +1,6 @@
 """Durable publication gate. Only validated, complete local snapshots are visible."""
 import hashlib
+import io
 import math
 import html
 import urllib.parse
@@ -356,6 +357,63 @@ def _story_richness(p):
             len(p['players']) * 380 + min(300, p['comments']) * 6 - min(p['warnings'], 30) * 100)
 
 
+def _photo_pair_possible(a, b):
+    # A file comparison is the last step, never a way to nominate a pair.
+    # Both the selected messages and their timestamps must independently
+    # support a repost. Exclude mixed videos and unrelated threads.
+    if (not a.get('images') or not b.get('images') or
+            max(len(a['images']), len(b['images'])) > 26 or
+            len(a['images']) + len(b['images']) > 40 or
+            a.get('players') or b.get('players') or
+            a.get('ambiguous') or b.get('ambiguous') or
+            a.get('thread') and b.get('thread') and a['thread']!=b['thread']):
+        return False
+    def shared(key, minimum, fraction):
+        left, right = set(a.get(key, ())), set(b.get(key, ()))
+        return len(left & right) >= max(minimum, min(len(left),len(right))*fraction)
+    if a.get('thread') and a['thread']==b.get('thread'):
+        return shared('posted',10,.72) and shared('times',12,.72)
+    if a['host']==b['host'] or _topic_important_conflict(a['title'],b['title']):
+        return False
+    if len(a['images'])==len(b['images'])==1:
+        return shared('posted',14,.85) and shared('times',14,.90)
+    # A missing citation needs stronger evidence than related titles.
+    # The exact cover alone is insufficient. Every other image in the
+    # smaller set must also be accounted for by _same_album.
+    return (min(len(a['images']),len(b['images'])) >= 2 and
+            bool(set(a['images']).intersection(b['images'])) and
+            shared('posted',18,.75) and shared('times',18,.75))
+
+
+def _same_album(left, right, preview):
+    """One-to-one match of the shorter album. No unmatched or reused prints."""
+    if not left or not right:
+        return False
+    if len(left)>len(right):
+        left, right=right, left
+    todo=set(right)-set(left)
+    for key in sorted(set(left)-set(right)):
+        sample=preview(key)
+        if not sample:
+            return False
+        ratio, rgb=sample
+        best, which = None, None
+        for other in sorted(todo):
+            check=preview(other)
+            if not check or abs(ratio/check[0]-1)>.015:
+                continue
+            # The existing encoded bytes may differ after resizing or JPEG
+            # recompression. Reject color changes and localized replacements.
+            delta=[abs(u-v) for u,v in zip(rgb,check[1])]
+            cost=sum(delta)
+            if cost<=len(delta)*1.8 and max(delta)<=24 and (best is None or cost<best):
+                best, which = cost, other
+        if which is None:
+            return False
+        todo.remove(which)
+    return True
+
+
 def _story_match(a, b):
     # Exact URL aliases are decisive. A title, similarity score or a shared
     # quote/hero image on its own is never sufficient for cross-site removal.
@@ -369,6 +427,12 @@ def _story_match(a, b):
         shorter = min(len(left), len(right))
         return count, count / max(1, shorter), shorter
 
+    # An article can reuse the exact same introduction or transcript for
+    # different galleries. A common cover is not agreement on the album.
+    if min(len(a['images']),len(b['images']))>=2 and shared('images')[1]<.75:
+        return ''
+    if a['players'] and b['players'] and not set(a['players']).intersection(b['players']):
+        return ''
     messages, coverage, message_count = shared('posted')
     stamps, synchronized, stamp_count = shared('times')
     if a.get('thread') and a.get('thread') == b.get('thread'):
@@ -602,7 +666,7 @@ class ReadyStore:
                         c.executemany("UPDATE articles SET release_time=0 WHERE url=?",[(r['url'],) for r in excess])
             c.execute('INSERT OR IGNORE INTO status(key,value) VALUES (?,?)',('standby_target',json.dumps(DEFAULT_STANDBY)))
             self._topic_seed_history(c)
-            c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',('topic_dedupe_policy_version',json.dumps(317)))
+            c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',('topic_dedupe_policy_version',json.dumps(318)))
 
     @contextmanager
     def connect(self):
@@ -1684,7 +1748,95 @@ class ReadyStore:
         c.executemany('INSERT OR IGNORE INTO article_probes VALUES (?,?)',
                       [(token, url) for token in _story_tokens(profile)])
 
-    def _matching_stories(self, c, url, profile):
+    def _matching_photos(self, url, profile, assets):
+        """Bounded, local comparisons before acquiring the publication lock."""
+        photos=profile['images']
+        if (not photos or len(photos)>26 or profile['players'] or profile.get('ambiguous') or
+                len(profile.get('times',()))<12 or len(profile.get('posted',()))<10):
+            return set()
+        # Nominate at most four potential matches through the citation,
+        # time and asset indexes. Do not read files under a write lock.
+        tokens=[]
+        if profile['thread']:
+            tokens.append('r'+profile['thread'])
+        if len(photos)==1 or (len(profile['posted'])>=18 and len(profile['times'])>=18):
+            tokens.extend('d'+t for t in profile['times'][:2])
+            if len(photos)>1:
+                tokens.extend('i'+t for t in photos[:2])
+        if not tokens:
+            return set()
+        query=','.join('?' for _ in tokens)
+        with self.connect() as c:
+            rows=c.execute(f'''SELECT a.url,a.revision,a.assets,f.data FROM article_probes k
+                JOIN article_fingerprints f ON f.url=k.url
+                JOIN articles a ON a.url=f.url AND a.revision=f.revision
+                WHERE k.token IN ({query}) AND a.url<>? AND a.state='ready'
+                GROUP BY a.url ORDER BY count(*) DESC,a.ready_time DESC LIMIT 4''',
+                [*tokens,url]).fetchall()
+        if not rows:
+            return set()
+        found=set()
+        paths={_story_hash(k):k for k in assets if isinstance(k,str)}
+        memo={}
+        remaining=16_000_000
+        def preview(key):
+            nonlocal remaining
+            if key in memo:
+                return memo[key]
+            if key not in paths or len(memo)>=40:
+                return None
+            memo[key]=None
+            try:
+                from PIL import Image
+            except ImportError:
+                return None
+            try:
+                path=self.asset_path(paths[key])
+                info=path.lstat()
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink!=1 or
+                        not 0<info.st_size<=min(remaining,3_000_000)):
+                    return None
+                remaining-=info.st_size
+                content=path.read_bytes()
+                if len(content)!=info.st_size or hashlib.sha256(content).hexdigest()!=path.stem:
+                    return None
+                with Image.open(io.BytesIO(content),formats=('JPEG','PNG','WEBP')) as original:
+                    w,h=original.size
+                    if min(w,h)<48 or w*h>24_000_000 or getattr(original,'is_animated',False):
+                        return None
+                    # A camera JPEG can have far more pixels than its
+                    # republished thumbnail. Only compare a large baseline
+                    # JPEG if the decoder can subsample before allocating
+                    # pixels. Progressive scans and other formats keep the
+                    # original limit. Never merge differently rotated views.
+                    large=w*h>6_000_000
+                    if large and (original.format!='JPEG' or original.info.get('progressive') or
+                                  original.info.get('progression')):
+                        return None
+                    if original.info.get('exif') and original.getexif().get(274,1)!=1:
+                        return None
+                    original.draft('RGB',(96,96))
+                    if large and original.width*original.height>500_000:
+                        return None
+                    # Downsample before converting to avoid a full-size copy.
+                    thumb=original.resize((20,20), Image.Resampling.BILINEAR, reducing_gap=2.0).convert('RGB')
+                    rgb=thumb.tobytes()
+                    if any(hi-lo>=40 for lo,hi in thumb.getextrema()):
+                        memo[key]=(w/h,rgb)
+            except (OSError, Image.DecompressionBombError, SyntaxError, ValueError, AttributeError, KeyError, TypeError, OverflowError, EOFError):
+                return None
+            return memo[key]
+
+        for row in rows:
+            other=json.loads(row['data'])
+            if not _photo_pair_possible(profile,other) or _story_match(profile,other):
+                continue
+            paths.update((_story_hash(k),k) for k in json.loads(row['assets'] or '[]') if isinstance(k,str))
+            if _same_album(photos,other['images'],preview):
+                found.add((row['url'],row['revision']))
+        return found
+
+    def _matching_stories(self, c, url, profile, photo_matches=()):
         tokens = list(_story_tokens(profile))
         placeholders = ','.join('?' for _ in tokens)
         candidates = c.execute(f'''SELECT a.url,a.item,a.source_time,a.ready_time,a.release_time,
@@ -1699,16 +1851,18 @@ class ReadyStore:
         for row in candidates:
             other = json.loads(row['data'])
             reason = _story_match(profile, other)
+            if not reason and (row['url'], row['revision']) in photo_matches:
+                reason = 'photographic_replies'
             if reason:
                 matches.append((row, other, reason))
         return matches
 
-    def _retain_richest(self, c, source, profile, now):
+    def _retain_richest(self, c, source, profile, now, photo_matches=()):
         """Return the inherited position or None when a better copy already exists.
         Retirement keeps current readers' leases and asset ownership intact.
         """
         url = source['url']
-        matches = self._matching_stories(c, url, profile)
+        matches = self._matching_stories(c, url, profile, photo_matches)
         if not matches:
             return {}
         row, other, reason = max(matches, key=lambda m: _story_richness(m[1]))
@@ -1814,6 +1968,7 @@ class ReadyStore:
                         self._snapshot_revision(body, body.get('assets') or []) != entry['revision']):
                     raise ValueError('inconsistent generation')
                 profile = _StoryText.read(url, body)
+                photo_matches = self._matching_photos(url,profile,body.get('assets') or ())
             except (ValueError, OSError, KeyError, AttributeError, TypeError, UnicodeError, RecursionError):
                 self.fail(url,'本文の完全性が未確認',observed=(entry['body_file'],entry['revision']))
                 continue
@@ -1831,7 +1986,7 @@ class ReadyStore:
                     c.execute("""UPDATE articles SET state='retry',attempts=0,retry_at=0,
                               schema_version=0,error='表示品質チェックによる優先再抽出' WHERE url=?""", (url,))
                     continue
-                inherited = self._retain_richest(c, row, profile, time.time()*1000)
+                inherited = self._retain_richest(c, row, profile, time.time()*1000,photo_matches)
                 if inherited is not None:
                     self._remember_story(c, url, entry['revision'], profile)
                     if not body.get('quality'):
@@ -1970,6 +2125,7 @@ class ReadyStore:
                                                     stats.get('expected') == stats.get('appended') ==
                                                     stats.get('final') == evidence['comments']):
             raise ValueError('記事品質: 読者コメントが不足')
+        photo_matches = self._matching_photos(url,evidence,assets)
         now = time.time()*1000
         with self._publication() as (c, staged):
             for asset in assets:
@@ -2023,7 +2179,7 @@ class ReadyStore:
                             (old['replies'] >= 8 and evidence['replies'] < old['replies'] * .5 and
                              evidence['words'] < old['words'] * .8)):
                             raise ValueError('記事品質: 再抽出で既存の本文・レス・読者コメントが減少')
-                inherited = self._retain_richest(c, previous, evidence, now)
+                inherited = self._retain_richest(c, previous, evidence, now,photo_matches)
                 if inherited is None:
                     return None
                 if inherited:

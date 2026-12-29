@@ -2,6 +2,15 @@
 const preparedAssets = new Set();
 const preparedRequests = new Map();
 const preparedVideos = [];
+const preparedSizes = new Map();
+function preserveAssetSize(img) {
+  // Do not import a publisher-supplied size or the dimensions of its
+  // tracking image. Prefer the animation to its poster.
+  delete img.dataset.preparedSize;
+  const key=img.dataset.preparedGif||img.getAttribute('src');
+  const dims=preparedSizes.get(key);
+  if(dims)img.dataset.preparedSize=dims;
+}
 async function prepareAsset(raw, kind='image') {
   const value = String(raw || '');
   if (!value) throw new Error('必要メディアのURLがありません');
@@ -19,6 +28,8 @@ async function prepareAsset(raw, kind='image') {
       });
       const data = await res.json();
       if (!res.ok || !data.path) throw new Error(data.error || 'メディア取得失敗');
+      if([data.width,data.height].every(n=>Number.isInteger(n)&&n>0&&n<=32768))
+        preparedSizes.set(data.path,data.width+'x'+data.height);
       preparedAssets.add(data.path);
       return data.path;
     })();
@@ -575,6 +586,7 @@ async function prepareSnapshot(info) {
     }
   }
   expandYouTubeLinks(root);
+  const wantedVideos=repairPreparedVideoLinks(root);
   removeDuplicateVideoMedia(root);
   deduplicatePreparedVideos(root);
   // Resolve actual media once, before publication, keeping every nonduplicate image.
@@ -728,6 +740,7 @@ async function prepareSnapshot(info) {
     }
     media.replaceWith(card);
   }
+  verifyPreparedVideoLinks(root,preparedVideos,wantedVideos);
   // Raw post restoration and site-specific inserts may bypass the first pass.
   for(const el of root.querySelectorAll('base,link,meta,script,style,object,embed'))el.remove();
   const notes=document.createTreeWalker(root,NodeFilter.SHOW_COMMENT);
@@ -831,11 +844,43 @@ async function prepareSnapshot(info) {
   }:null;
   const quality={version:1,forum:threadStats||null,...(info.forumRef?{forum_ref:info.forumRef}:{}),pages:Number(articleEl.dataset.joinedPages||1),
     reader_comments:root.querySelectorAll('.site-feedback-card').length};
+  for(const img of root.querySelectorAll('img'))preserveAssetSize(img);
   return {schema:33,complete:true,title:info.title,original_url:info.finalUrl,quality,
     source_date:info.date,meta:metaEl.textContent,html:root.innerHTML,thumb,assets:[...preparedAssets],videos:preparedVideos,warnings,comment_stats:commentStats,site_feedback:siteFeedback,gossip_body_stats:gossipBodyStats,alfalfa_body_stats:alfalfaBodyStats,reply_stats:matometaReplyStats};
 }
 
 // Twitter variants and temporary query strings still refer to the same underlying video.
+// A page or first-response recovery can occur after the normal link pass.
+// Treat the *current* sources as evidence, not data-video-expanded inherited
+// from an earlier DOM. Keep one fallback link for an unavailable player.
+function repairPreparedVideoLinks(root) {
+  const wanted=new Set();
+  for(const link of root.querySelectorAll('a[href]')){
+    if(link.closest('nav,aside,footer,.ads,.ad,.sponsored,.prepared-video,.youtube-inline-card,.site-feedback-card,[hidden],[aria-hidden="true"]'))continue;
+    const href=link.href||link.getAttribute('href');
+    if(!/\.(?:mp4|webm|m4v)(?:[?#]|$)/i.test(href)||!isDirectVideoUrl(href,location.href)||
+       isNonRequiredMediaUrl(href)||isAffiliateAdUrl(href,location.href))continue;
+    delete link.dataset.videoExpanded;
+    const probe=document.createElement('video');
+    probe.dataset.videoSource=href;
+    const src=videoSourceUrls(probe)[0];
+    if(src)wanted.add(preparedVideoKey(src));
+  }
+  if(wanted.size)expandDirectVideoLinks(root);
+  return wanted;
+}
+function verifyPreparedVideoLinks(root,records,wanted) {
+  if(!wanted.size)return 0;
+  const cards=new Set(Array.from(root.querySelectorAll('.prepared-video[data-video-key]'),n=>n.dataset.videoKey));
+  const keys=new Set();
+  for(const v of records){
+    if(!cards.has(v.key))continue;
+    for(const src of [v.url,...(v.urls||[])])if(src)keys.add(preparedVideoKey(src));
+  }
+  for(const id of wanted)if(!keys.has(id))throw new Error('記事品質: 本文内の動画を準備できません');
+  return wanted.size;
+}
+
 function preparedVideoKey(raw) {
   if(!String(raw||'').trim())return '';
   try {
