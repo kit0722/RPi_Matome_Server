@@ -3097,68 +3097,169 @@ function normalizeSquallRows(doc){
 // On this template the first message is sometimes *only* a Livedoor OGP
 // card. Resolve the publisher document while preparing, never in the viewer.
 // Keep just the citation and non-generic picture, never its frame or markup.
+const readerQuoteWarnings=new WeakMap();
+// Sanitization clones nodes. Match both the text and resolved target of a
+// verified frame so a source cannot opt an arbitrary link out of filtering.
+const resolvedCitations=new Map();
+function isResolvedCitation(a,base){
+  if(!PREPARING||!a?.hasAttribute('href'))return false;
+  const text=cleanText(a.textContent);
+  return !!text&&resolvedCitations.get(base)?.get(a.href)===text;
+}
+const quoteTemplates={
+  'goldennews.blog.jp':':is(.article-main1,.article-main2) dl > dd iframe[src]',
+  'news.2chblog.jp':'.article-body div[id^="resid"] > div:first-child + div iframe[src]',
+  'nanjpride.blog.jp':'.article-body .t_b iframe[src]',
+  'footballnet.2chblog.jp':'.article-body .article-text iframe[src]',
+  'kasemato.net':'.article-body .article-body-inner iframe[src]',
+  'openworldnews.net':'article > :is(section#introtext,section#maintext) iframe[src]'
+};
+// A known publisher/CDN pair only permits a thumbnail, never requests
+// to the quoted article. Never fall back to accepting arbitrary image hosts.
+const quoteImageHosts={
+  'www.47news.jp':['img.cf.47news.jp'],
+  'news.yahoo.co.jp':['newsatcl-pctr.c.yimg.jp','news-pctr.c.yimg.jp'],
+  'news.ntv.co.jp':['image.gallery.play.jp','news.ntv.co.jp'],
+  'x.com':['pbs.twimg.com'],'weather.yahoo.co.jp':['s.yimg.jp'],
+  'www.tokyo-sports.co.jp':['tokyo-sports.ismcdn.jp'],'web.gekisaka.jp':['f.image.geki.jp'],
+  'www.playstation.com':['image.api.playstation.com'],'gameinformer.com':['static.gameinformer.com'],
+  'vdf.nexon.com':['lwi.nexon.com','dszw1qtcnsa5e.cloudfront.net'],
+  'www.thewitcher.com':['public.cdn.cdpr.app'],'www.exodusgame.com':['assets.exodusgame.com'],
+  'www.pocketpair.jp':['cdn.getshifter.co'],'silverpalace.elementagames.com':['s.elementagames.com'],
+  'live.nicovideo.jp':['listing-thumbnail.live.nicovideo.jp'],'press.disneyplus.com':['lumiere-a.akamaihd.net'],
+  'www.adhocla.com':['adhoc-studios-website-assets.lon1.digitaloceanspaces.com'],
+  'www.ahiru.co.jp':['static.wixstatic.com'],
+  'store.steampowered.com':['clan.fastly.steamstatic.com']
+};
+const quoteSameHostImages=new Set([
+  'switch-news.com','www.yomiuri.co.jp','www.jiji.com','news.tv-asahi.co.jp',
+  'www.inside-games.jp','www.scope-inc.co.jp','www.soccer-king.jp','football-tribe.com',
+  'hochi.news','www.nikkansports.com','www.sponichi.co.jp','mag.minkabu.jp','densho-cho.com',
+  'www.gamecity.ne.jp','www.inazuma.jp','sekiro-anime.jp','www.kemco.jp','bexide.co.jp',
+  'blog.ja.playstation.com','stranger-than-heaven.com','www.jp.square-enix.com','www.sony.com',
+  'sonybank.jp','www.4gamer.net','www.meti.go.jp','www.gamespark.jp','sonyinteractive.com',
+  'www.jetro.go.jp','cedec.cesa.or.jp','beep-company.com','teamninja-studio.com',
+  'www.gran-turismo.com','game.watch.impress.co.jp','rtypetactics.com','www.satofull.jp',
+  'www.fmvinteractive.com','mundfish.com','www.playway.com'
+]);
+function citationImage(link,raw){
+  if(!raw||/(?:\/(?:apple-touch-icon|ogp[_-]default|favicon|logo)[._-])/i.test(raw))return '';
+  let url;
+  try{url=new URL(raw);}catch{return '';}
+  const h=url.hostname;
+  if(url.protocol!=='https:'||url.username||url.password||url.port||
+      !(quoteImageHosts[link.hostname]?.includes(h)||(h===link.hostname&&quoteSameHostImages.has(h))))return '';
+  if(/\.(?:jpe?g|gif|webp|png|avif)$/i.test(url.pathname)||
+     (h==='pbs.twimg.com'&&/^\/media\/[\w-]+$/.test(url.pathname)&&/^(?:png|jpg|webp)$/.test(url.searchParams.get('format')))||
+     (h==='news-pctr.c.yimg.jp'&&/^\/[\w-]{40,1024}={0,2}$/.test(url.pathname))||
+     (h==='listing-thumbnail.live.nicovideo.jp'&&url.pathname==='/'&&url.search))return url.href;
+  return '';
+}
+function readNewsCard(doc,host,source,url){
+  if(source?.finalUrl!==url||!source.text||source.text.length>65536)throw new Error('引用カードの取得先が一致しません');
+  const card=new DOMParser().parseFromString(source.text,'text/html');
+  const links=card.querySelectorAll('.ogp-body > a.ogp-link[href]');
+  const title=links[0]?.querySelector('.ogp-box > .ogp-title');
+  if(links.length!==1||!title||title.children.length||!title.textContent.trim()||title.textContent.length>512)
+    throw new Error('記事内の引用見出しを確認できません');
+  const link=new URL(links[0].getAttribute('href'));
+  if(link.protocol!=='https:'||link.username||link.password||link.port||
+    !/^(?:[a-z0-9-]+\.)+[a-z]{2,}$/i.test(link.hostname)||
+    /(?:^|\.)(?:amazon\.[a-z.]+|amzn\.(?:asia|to)|rakuten\.co\.jp|a8\.net|fanza\.co\.jp|doubleclick\.net|googlesyndication\.com|localhost|local|internal)$/i.test(link.hostname))
+    throw new Error('引用先を確認できません');
+  if(host==='openworldnews.net'){
+    if(['store.playstation.com','store.rwear.jp'].includes(link.hostname)||
+       (link.hostname==='store.steampowered.com'&&!/^\/news\/app\/\d+\/view\/\d+\/?$/.test(link.pathname))||
+       (link.hostname==='www.satofull.jp'&&link.pathname==='/products/detail.php'))return null;
+    if(link.hostname==='prtimes.jp'){
+      // A publisher may list the press release as a source. Preserve that
+      // citation only in the references, never its ad copy or product art.
+      if(!/^\/main\/html\/rd\/p\/\d+\.\d+\.html$/.test(link.pathname))return null;
+      const linkOnly=doc.createElement('a');
+      linkOnly.href=link.origin+link.pathname;
+      linkOnly.textContent='プレスリリース';
+      return linkOnly;
+    }
+  }
+  const box=doc.createElement('blockquote');
+  const a=doc.createElement('a');
+  a.href=link.href;a.textContent=cleanText(title.textContent);box.append(a);
+  if(host!=='news.2chblog.jp'){
+    const excerpt=links[0].querySelector('.ogp-box > .ogp-sub');
+    const text=cleanText(excerpt?.textContent||'');
+    if(text&&text!==a.textContent&&!excerpt.children.length&&text.length<=1000)
+      box.append(doc.createElement('br'),doc.createTextNode(text));
+  }
+  const bg=links[0].querySelector('.ogp-image')?.style.backgroundImage||'';
+  const raw=/^url\(["']?(https:\/\/[^"'\s()]+)["']?\)$/i.exec(bg)?.[1];
+  const picture=citationImage(link,raw);
+  if(picture){
+    const img=doc.createElement('img');img.setAttribute('src',picture);img.alt='';
+    box.append(doc.createElement('br'),img);
+  }
+  return box;
+}
+function listedReference(frame){
+  let n=frame.previousSibling;
+  for(let left=24;n&&left>0;n=n.previousSibling,left--){
+    if(n.nodeType===1&&n.matches('br,iframe'))continue;
+    const t=cleanText(n.textContent||'');
+    if(t)return t.length<96&&/参考資料(?:置き場)?/.test(t);
+  }
+  return false;
+}
 async function recoverNewsQuotes(doc,base,read=fetchDecoded){
   const host=mediaHost(base);
-  if(!PREPARING||!['news.2chblog.jp','goldennews.blog.jp'].includes(host))return;
-  const golden=host==='goldennews.blog.jp';
-  const frames=[...doc.querySelectorAll(golden?
-    ':is(.article-main1,.article-main2) dl > dd iframe[src]':
-    '.article-body div[id^="resid"] > div:first-child + div iframe[src]')];
-  const found=new Map();
+  if(!PREPARING||!Object.prototype.hasOwnProperty.call(quoteTemplates,host))return;
+  const strict=host==='goldennews.blog.jp'||host==='news.2chblog.jp';
+  const found=new Map(),seen=new WeakMap(),warnings=[];
+  const limit=host==='openworldnews.net'?12:4;
+  readerQuoteWarnings.set(doc,warnings);
+  const citations=new Map();
+  if(resolvedCitations.size>=16)resolvedCitations.delete(resolvedCitations.keys().next().value);
+  resolvedCitations.set(base,citations);
+  const frames=[...doc.querySelectorAll(quoteTemplates[host])];
+  const references=new Set(host==='openworldnews.net'?frames.filter(listedReference):[]);
   for(const frame of frames){
     if(frame.closest('aside,nav,footer,.ad,.ads,.affiliate,.amazon,.kjs,.related-articles,.comment-set,.comment-body,[hidden]'))continue;
     const url=mediaAbsUrl(frame.getAttribute('src'),base);
     if(!/^https:\/\/richlink\.blogsys\.jp\/embed\/[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(url))continue;
-    if(!found.has(url)){
-      if(found.size>=4)throw new Error('記事内の引用カードが取得上限を超えました');
-      const source=await read(url);
-      if(source?.finalUrl!==url||!source.text||source.text.length>65536)throw new Error('引用カードの取得先が一致しません');
-      const card=new DOMParser().parseFromString(source.text,'text/html');
-      const links=card.querySelectorAll('.ogp-body > a.ogp-link[href]');
-      const title=links[0]?.querySelector('.ogp-box > .ogp-title');
-      if(links.length!==1||!title||title.children.length||!title.textContent.trim()||title.textContent.length>512)
-        throw new Error('記事内の引用見出しを確認できません');
-      // Never resolve or download the link target. Only known press hosts
-      // may supply a thumbnail and it goes through the normal snapshot path.
-      const link=new URL(links[0].getAttribute('href'));
-      const images={
-        'www.47news.jp':'img.cf.47news.jp','news.yahoo.co.jp':'newsatcl-pctr.c.yimg.jp',
-        'switch-news.com':'switch-news.com','www.yomiuri.co.jp':'www.yomiuri.co.jp',
-        'www.jiji.com':'www.jiji.com','news.ntv.co.jp':'image.gallery.play.jp',
-        'news.tv-asahi.co.jp':'news.tv-asahi.co.jp',
-        'www.inside-games.jp':'www.inside-games.jp','www.scope-inc.co.jp':'www.scope-inc.co.jp',
-        'x.com':'pbs.twimg.com'
-      };
-      if(link.protocol!=='https:'||link.username||link.password||link.port||
-        !/^(?:[a-z0-9-]+\.)+[a-z]{2,}$/i.test(link.hostname)||
-        /(?:^|\.)(?:amazon\.[a-z.]+|amzn\.(?:asia|to)|rakuten\.co\.jp|a8\.net|fanza\.co\.jp|doubleclick\.net|googlesyndication\.com|localhost|local|internal)$/i.test(link.hostname))
-        throw new Error('引用先を確認できません');
-      const box=doc.createElement('blockquote');
-      const a=doc.createElement('a');
-      a.href=link.href;a.textContent=cleanText(title.textContent);box.append(a);
-      if(golden){
-        const excerpt=links[0].querySelector('.ogp-box > .ogp-sub');
-        const text=cleanText(excerpt?.textContent||'');
-        if(text&&text!==a.textContent&&!excerpt.children.length&&text.length<=1000)
-          box.append(doc.createElement('br'),doc.createTextNode(text));
-      }
-      const bg=links[0].querySelector('.ogp-image')?.style.backgroundImage||'';
-      const picture=/^url\(["']?(https:\/\/[^"'\s()]+)["']?\)$/i.exec(bg)?.[1];
-      if(picture&&!/(?:\/(?:apple-touch-icon|ogp[_-]default|favicon|logo)[._-])/i.test(picture)){
-        const imgUrl=new URL(picture);
-        if(!imgUrl.username&&!imgUrl.password&&!imgUrl.port&&images[link.hostname]===imgUrl.hostname&&
-          (/\.(?:jpe?g|gif|webp|png|avif)$/i.test(imgUrl.pathname)||
-           imgUrl.hostname==='pbs.twimg.com'&&/^\/media\/[\w-]+$/.test(imgUrl.pathname)&&
-           /^(?:png|jpg|webp)$/.test(imgUrl.searchParams.get('format')))){
-          const img=doc.createElement('img');img.setAttribute('src',imgUrl.href);img.alt='';
-          box.append(doc.createElement('br'),img);
-        }
-      }
-      found.set(url,box);
-    }
     const wrap=frame.closest('a');
     const dest=wrap&&wrap.children.length===1&&wrap.firstElementChild===frame&&!wrap.textContent.trim()?wrap:frame;
-    dest.replaceWith(found.get(url).cloneNode(true));
+    const scope=frame.closest('.t_b,[id^="post-"],dd,[id^="resid"]');
+    if(!found.has(url)){
+      if(found.size>=limit)throw new Error('記事内の引用カードが取得上限を超えました');
+      try{
+        found.set(url,readNewsCard(doc,host,await read(url),url));
+      }catch(err){
+        if(strict)throw err;
+        // The citation may be the only content of a post. Keep its visible
+        // source and fail quality admission instead of dropping that post.
+        const fallback=doc.createElement('a');
+        fallback.href=url;fallback.textContent='引用元を開く';
+        found.set(url,fallback);
+        warnings.push({media_type:'quote',failed_url:url,reason:'引用カードの取得または内容照合に失敗しました',completed:false,required_reply:true});
+      }
+    }
+    const card=found.get(url);
+    if(!card||(card.matches('a')&&mediaHost(card.href)==='prtimes.jp'&&!references.has(frame))){
+      dest.remove();continue;
+    }
+    const target=card.querySelector('a')?.href;
+    if(target){
+      // The same source may be cited in two different replies. De-duplicate
+      // only the publisher's repeated cards within one message.
+      if(!scope&&['openworldnews.net','kasemato.net'].includes(host)&&mediaHost(target)===host){
+        dest.remove();continue;
+      }
+      const owner=scope||frame.closest('article')||doc;
+      const prior=seen.get(owner)||new Set();
+      if(!strict&&prior.has(target)){dest.remove();continue;}
+      prior.add(target);seen.set(owner,prior);
+    }
+    const anchor=card.matches('a')?card:card.querySelector('a');
+    citations.set(anchor.href,cleanText(anchor.textContent));
+    dest.replaceWith(card.cloneNode(true));
   }
 }
 
@@ -7398,7 +7499,7 @@ function removeMidArticleExternalCards(container, baseUrl="") {
   for (const a of anchors) {
     // A source cited by a numbered reply is not a recommended-article card.
     // Affiliate destinations are removed by unlinkShopTargets independently.
-    if (!container.contains(a)||a.closest('[data-reader-post],[data-imgur-preserve]')) continue;
+    if (!container.contains(a)||a.closest('[data-reader-post],[data-imgur-preserve]')||isResolvedCitation(a,baseUrl)) continue;
     if (isRabbitSokuhoUrl(baseUrl) && a.closest('blockquote.twitter-tweet,[data-x-embed-preserve="1"]')) continue;
     if (a.closest('[data-required-reply="1"]')) continue;
 
@@ -7473,7 +7574,7 @@ function removeMidArticleLinkModules(container, baseUrl="") {
       const links=[...el.querySelectorAll("a[href]")].filter(a=>isLikelyArticleOrPromoLink(a, baseUrl));
       if(links.some(a=>a.closest('[data-reader-post] blockquote')&&
          !isAffiliateAdUrl(a.href,baseUrl)&&!/(?:関連記事|おすすめ記事|こちらも|あわせて読みたい)/.test(cleanText(a.textContent))))continue;
-      if (!links.length || links.length>8 || links.some(a=>replySourceLinks.has(a))) continue;
+      if (!links.length || links.length>8 || links.some(a=>isResolvedCitation(a,baseUrl)) || links.some(a=>replySourceLinks.has(a))) continue;
       const text=cleanText(el.textContent||"");
       if (!text || text.length>1800) continue;
       const linkText=links.reduce((n,a)=>n+cleanText(a.textContent||"").length,0);
@@ -9237,6 +9338,7 @@ async function extractArticle() {
   if (isEsuteruUrl(finalUrl) && !hasInlineComments(doc)) { try { await augmentEsuteruCommentDocument(doc, finalUrl); } catch {} }
   if(PREPARING&&offerOnlyPage(doc,finalUrl,title))throw new Error('記事対象外:広告専用ページ');
   await recoverNewsQuotes(doc,finalUrl);
+  const quoteWarnings=[...(readerQuoteWarnings.get(doc)||[])];
   const feedbackPages=[await collectPublishedFeedback(doc,finalUrl)];
   removeTemplateFurniture(doc,finalUrl);
   const forumRef=PREPARING?citedThread(doc):'';
@@ -9406,6 +9508,7 @@ async function extractArticle() {
     const extraPages = await fetchAdditionalArticlePages(doc, finalUrl, title, 12);
     const feedback=[...contentEl.querySelectorAll('.site-feedback-section')];
     for (const page of extraPages) {
+      quoteWarnings.push(...(readerQuoteWarnings.get(page.doc)||[]));
       feedbackPages.push(await collectPublishedFeedback(page.doc,page.url));
       threadRecords.push(...page.records);
       const divider = document.createElement("div");
@@ -9532,7 +9635,7 @@ async function extractArticle() {
   const jinPostIds=PREPARING&&restoreJin115NestedPosts(contentEl,doc,finalUrl);
   if(isJin115Url(finalUrl))removePublisherNavigation(contentEl,finalUrl);
   if(!PREPARING)appendReaderFeedback(contentEl,feedbackPages);
-  if (PREPARING) return await prepareSnapshot({title,finalUrl,date,feedbackPages,threadRecords,forumRef,structured:!!structured,jinPostIds,newsPostIds:quotedNews?.ids,kanasoku,
+  if (PREPARING) return await prepareSnapshot({title,finalUrl,date,quoteWarnings,feedbackPages,threadRecords,forumRef,structured:!!structured,jinPostIds,newsPostIds:quotedNews?.ids,kanasoku,
     thumb:metaContent(doc,['meta[property="og:image"]','meta[name="twitter:image"]'])});
   initHoverGifs(contentEl);
   for (const img of contentEl.querySelectorAll("img")) {

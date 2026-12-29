@@ -1106,6 +1106,13 @@ html #content :where(.reply-meta,.mobile-thread-meta,.site-feedback-meta):not(.m
   overflow-wrap:anywhere !important;
   line-height:1.45 !important;
 }
+html #content hr.reader-post-divider {
+  height:0 !important;
+  border:0 !important;
+  border-top:1px solid var(--reader-secondary) !important;
+  opacity:.32;
+  margin:8px 0 !important;
+}
 html #content .reader-editor-heading,
 html #content [data-reader-head] {
   display:block !important;

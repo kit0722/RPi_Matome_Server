@@ -517,7 +517,7 @@ async function prepareSnapshot(info) {
   }
   const requiredExpected=root.querySelectorAll('img[data-required-media="1"]').length;
   let requiredResolved=0;
-  const warnings=[];
+  const warnings=[...(info.quoteWarnings||[])];
   for(const el of root.querySelectorAll('[data-media-warning]')){
     warnings.push({media_type:el.dataset.mediaWarning||'media',failed_url:el.dataset.failedUrl||'',reason:'本文整形前のメディア解決失敗',completed:true});
     el.removeAttribute('data-media-warning');el.removeAttribute('data-failed-url');

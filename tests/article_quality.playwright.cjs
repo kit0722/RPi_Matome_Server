@@ -564,6 +564,97 @@ async function main(){
   assert.deepEqual(legacyBoxes.vip,['作品別の記事',0,0,1]);
   assert.deepEqual(legacyBoxes.shelf,['作品名購入',0,1,3]);
   passed('PASS distinguish three stored affiliate card structures from editorial text and quoted products');
+  const richer=await p.evaluate(async()=>{
+    const make=s=>new DOMParser().parseFromString(s,'text/html');
+    const src=k=>'https://richlink.blogsys.jp/embed/'+String(k).padStart(8,'0')+'-1111-2222-3333-444444444444';
+    const frame=k=>'<iframe src="'+src(k)+'"></iframe>';
+    const wrap=s=>'<div class="article-body"><div class="article-body-inner"><div class="article-text">'+s+'</div></div></div>';
+    const card=(host='news.yahoo.co.jp',pic='newsatcl-pctr.c.yimg.jp/a.jpg')=>
+      '<div class="ogp-body"><a href="https://'+host+'/a" class="ogp-link"><span style="background-image:url(https://'+pic+')" class="ogp-image"></span>'+
+      '<div class="ogp-box"><span class="ogp-title">見出し</span><span class="ogp-sub">根拠を詳しく</span></div><script>document.body.remove()</script></a></div>';
+    let calls=0;
+    async function load(host,source,read=u=>({finalUrl:u,text:card()})){
+      const doc=make(source);
+      try{
+        await recoverNewsQuotes(doc,'https://'+host+'/archives/123.html',u=>{calls++;return read(u);});
+      }catch(e){return String(e.message);}
+      return doc;
+    }
+    const first='<div class="t_b">冒頭<a href="/x">'+frame(1)+'</a>'+frame(1)+'最後</div>';
+    const doc=await load('footballnet.2chblog.jp',wrap(first+'<div class="t_b">'+frame(1)+'</div><aside>'+frame(2)+'</aside>'));
+    const rows=[...doc.querySelectorAll('.t_b')].map(r=>[r.textContent,r.querySelectorAll('img').length,r.querySelectorAll('a > blockquote,script,iframe').length]);
+    const full=[calls,rows,doc.querySelectorAll('aside iframe').length];
+    const miss=await load('nanjpride.blog.jp',wrap(first),u=>({finalUrl:u,text:'<b>見つかりません</b>'}));
+    const gone=readerQuoteWarnings.get(miss);
+    const redir=await load('kasemato.net',wrap(frame(3)),u=>({finalUrl:u+'?r',text:card()}));
+    const lost=[gone.length,gone[0].required_reply,gone[0].completed,gone[0].failed_url===src(1),
+      miss.querySelector('a[href]')?.href===src(1),readerQuoteWarnings.get(redir)?.length,redir.querySelectorAll('img').length];
+    const group=s=>'<article><section id="maintext">'+s+'</section></article>';
+    const stores=await load('openworldnews.net',group('発表'+frame(1)+frame(2)+frame(3)+frame(4)+frame(5)+'感想'),
+      u=>({finalUrl:u,text:card(['store.playstation.com','openworldnews.net','store.steampowered.com','store.rwear.jp','news.yahoo.co.jp'].find((_,k)=>u===src(k+1)))}));
+    const cap=await load('openworldnews.net',group(Array.from({length:13},(_,k)=>frame(k)).join('')));
+    const extra=[stores.body.textContent,stores.querySelectorAll('img').length,stores.querySelectorAll('iframe').length,/上限/.test(cap)];
+    const hostile=await load('footballnet.2chblog.jp',wrap(frame(5)+frame(6).replace('blogsys.jp','blogsys.jp.example.com')),
+      u=>({finalUrl:u,text:card('news.yahoo.co.jp','news-pctr.c.yimg.jp.example.com/b.jpg')}));
+    const ext=await load('nanjpride.blog.jp',wrap('<div class="t_b">'+frame(4)+'</div>'),
+      u=>({finalUrl:u,text:card('news.yahoo.co.jp','news-pctr.c.yimg.jp/'+'a'.repeat(61)+'==')}));
+    const origin=[hostile.querySelectorAll('img').length,hostile.querySelectorAll('iframe').length,
+      hostile.querySelectorAll('blockquote').length,ext.querySelectorAll('img').length];
+    // A citation outside .t_b used to lose its headline in both later
+    // promotion passes. The same-looking unverified link must not opt out.
+    const official=await load('kasemato.net',wrap(frame(2)),u=>({finalUrl:u,text:card('watchcharts.com','cdn.watchcharts.com/logo/apple-touch-icon.png')}));
+    const copy=official.querySelector('.article-body-inner').cloneNode(true);
+    const following=document.createElement('p');following.textContent='続きの本文を最後まで保持する。'.repeat(40);
+    copy.append(following);
+    const base='https://kasemato.net/archives/123.html';
+    removeMidArticleExternalCards(copy,base);
+    removeMidArticleLinkModules(copy,base);
+    const a=copy.querySelector('blockquote > a');
+    const verified=[a?.textContent,a?.href,copy.querySelectorAll('img').length,!!a&&isResolvedCitation(a,base)];
+    if(a){a.textContent='無関係なおすすめ';verified.push(isResolvedCitation(a,base));}
+    const media=await load('openworldnews.net',group(frame(2)+'参考資料置き場<br>'+frame(1)+frame(2)+frame(3)+frame(4)),
+      u=>({finalUrl:u,text:u===src(1)?card('store.steampowered.com','clan.fastly.steamstatic.com/test.png').replace('.com/a"', '.com/news/app/123/view/456"'):
+        u===src(2)?card('prtimes.jp').replace('.jp/a"','.jp/main/html/rd/p/123.456.html"'):
+        u===src(3)?card('www.satofull.jp').replace('.jp/a"','.jp/products/detail.php"'):card('store.playstation.com')}));
+    const articleLinks=[media.body.textContent,media.querySelectorAll('img').length,media.querySelectorAll('a').length];
+    return {full,lost,extra,origin,verified,articleLinks};
+  });
+  assert.deepEqual(richer.full,[1,[['冒頭見出し根拠を詳しく最後',1,0],['見出し根拠を詳しく',1,0]],1]);
+  passed('PASS restore an article citation at its original position, once per post and preserve a second reply');
+  assert.deepEqual(richer.lost,[1,true,false,true,true,1,0]);
+  passed('PASS a missing or redirected source remains visible, incomplete and eligible for retry');
+  assert.deepEqual(richer.extra,['発表見出し根拠を詳しく感想',1,0,true]);
+  assert.deepEqual(richer.origin,[0,1,1,1]);
+  assert.deepEqual(richer.articleLinks,['参考資料置き場見出し根拠を詳しくプレスリリース',1,2]);
+  assert.deepEqual(richer.verified,['見出し','https://watchcharts.com/a',0,true,false]);
+  passed('PASS separate store cards from quotations and limit lookups to verified frames and paired media origins');
+  const furniture=await p.evaluate(()=>{
+    function render(host,markup){
+      const root=document.createElement('div');root.innerHTML=markup;
+      for(let i=0;i<2;i++)removePublisherNavigation(root,'https://'+host+'/archives/1.html');
+      return root;
+    }
+    const frame='<iframe src="/nsq.html"></iframe>';
+    const link='<a href="/nsq.html" data-required-media="1">埋め込みを開く</a>';
+    const reply=render('news4vip.livedoor.biz','<div class="t_b">'+link+frame+'本文<a href="/nsq.html">自分のリンク</a>'+
+      '<iframe src="/watch"></iframe></div><div><div>Follow Me!</div><span><a href="#top">このページの上へ</a></span><div>│</div></div>'+
+      '<div class="site-feedback-card">'+link+'</div>');
+    const count='<li><a href="/archives/1.html#comments">Comment(104)</a></li>';
+    const thread=render('nwknews.jp','<ul>'+count+count.replace('1.html','2.html')+'</ul><div class="t_b"><ul>'+count+'</ul></div>');
+    const shop='<section><h3>🛒 在庫・価格をチェックしてみる</h3><h3>関連記事の感想</h3></section>';
+    const cta=render('openworldnews.net',shop+'<blockquote>'+shop+'</blockquote>');
+    const before='<div><a href="/">TOP</a> &gt;&gt;</div>';
+    const crumbs=render('footballnet.2chblog.jp',before+'<article>本文<hr color="green" size="1"></article><blockquote>'+before+'</blockquote>');
+    const note='<p>コメント1げっとおおおお≡≡≡≡≡≡</p><p>誹謗中傷な投稿内容には訴訟リスクが発生します。自己責任でお願いします。</p>';
+    const posting=render('lifehack2ch.livedoor.biz',note+'<h3>みんなが見てる</h3><div class="comment-body">'+note+'</div>');
+    return [[reply.textContent,reply.querySelectorAll('iframe').length,reply.querySelectorAll('.t_b a').length],
+      [thread.querySelectorAll('li').length,cta.querySelectorAll('h3').length,crumbs.querySelectorAll('a').length,
+       crumbs.querySelectorAll('.reader-post-divider').length,posting.querySelectorAll('p').length,posting.querySelectorAll('h3').length]];
+  });
+  assert.deepEqual(furniture[0],['本文自分のリンク埋め込みを開く',1,1]);
+  passed('PASS drop only the publisher form frame or its legacy placeholder, keep inline videos and comments');
+  assert.deepEqual(furniture[1],[2,3,1,1,2,0]);
+  passed('PASS trim standalone navigation, comment counter and store hints, preserving quotes and reader text');
   const hiddenAssembly=await p.evaluate(()=>{
     const frame=document.createElement('article');
     frame.hidden=true;
@@ -1665,8 +1756,8 @@ async function main(){
   await savedClip(true);
   passed('PASS cached layout still binds one muted no-preload fallback in the Pi viewer');
   assert.deepEqual(log.errors,[]);assert.equal(log.external,0);
-  assert.equal(completed.size,80,'article quality check count');
-  console.log('PASS ARTICLE_QUALITY 80');
+  assert.equal(completed.size,85,'article quality check count');
+  console.log('PASS ARTICLE_QUALITY 85');
  }finally{await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

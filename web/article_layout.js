@@ -406,7 +406,63 @@ function trimPublisherControls(root,url,host,href,posts,safe){
   if(host==='watch2chan.com'){
     heading('.widget-above-single-content-title > .main-widget-label,article > div > div',/^人気記事(?:画像|リスト)RSS$/);
   }
-  if(host==='openworldnews.net')heading('section > h3',/^📌(?:いま読まれている)?関連記事$/);
+  if(host==='news4vip.livedoor.biz'){
+    // Some older archives turned the publisher's own NSQ frame into a
+    // "required media" link inside #1. Strip that exact frame or fallback,
+    // not a reader's link to an article or a different embedded player.
+    for(const node of root.querySelectorAll('iframe[src],a[href]')){
+      const frame=node.tagName==='IFRAME';
+      if(node.closest(safe+',blockquote')||(!frame&&(!node.matches('[data-required-media],.embedded-video-source > a')||
+         !/^埋め込み(?:動画・外部メディア)?を開く$/.test(short(node))||node.querySelector(payload))))continue;
+      const src=href(node,frame?'src':'href');
+      if(src?.hostname==='news4vip.livedoor.biz'&&src.pathname==='/nsq.html'&&!src.search)node.remove();
+    }
+    heading('div > div',/^FollowMe[!！]$/);
+    // Surviving single pipes originally separated the previous/next buttons.
+    const top=[...root.querySelectorAll('div > span > a[href]')].filter(a=>{
+      const u=href(a);
+      return owned(a)&&u.pathname===url.pathname&&short(a)==='このページの上へ'&&
+        !a.closest(protectedText)&&!a.querySelector(payload);
+    });
+    for(const a of top)a.remove();
+    if(top.length||root.querySelector('.ently_body > .menu,.pagetop_navi')){
+      prune('div > div',e=>!e.childElementCount&&short(e)==='│');
+    }
+  }
+  if(host==='nwknews.jp'){
+    prune('ul > li',li=>{
+      const a=li.querySelector(':scope > a[href]:only-child');
+      if(!a||!owned(a)||short(a)!==short(li)||!/^Comment\(\d+\)$/i.test(short(a)))return false;
+      const target=href(a);
+      return target.pathname===url.pathname&&target.hash==='#comments';
+    });
+  }
+  if(host==='lifehack2ch.livedoor.biz'){
+    for(const note of root.querySelectorAll('p + p')){
+      if(note.closest(protectedText)||note.querySelector(payload+',a')||
+         !/^誹謗中傷な投稿内容には訴訟リスクが発生します。自己責任でお願いします。$/.test(short(note)))continue;
+      const prompt=note.previousElementSibling;
+      if(!prompt||prompt.querySelector(payload+',a')||!/^コメント1げっとお{3,}≡{5,}/.test(short(prompt))||
+         short(prompt).length>60)continue;
+      prompt.remove();note.remove();
+    }
+    heading('h3',/^みんなが見てる$/);
+  }
+  if(host==='footballnet.2chblog.jp'){
+    for(const first of root.querySelectorAll('article')){
+      const crumb=first.previousElementSibling;
+      if(!crumb?.matches('div')||crumb.closest(protectedText)||crumb.querySelector(payload)||
+         !/^TOP(?:>>|＞＞)$/.test(short(crumb)))continue;
+      const home=crumb.querySelector('a[href]:only-child');
+      if(home&&short(home)==='TOP'&&owned(home)&&href(home).pathname==='/')crumb.remove();
+    }
+    for(const hr of root.querySelectorAll('hr[color="green" i][size="1"]')){
+      if(!hr.closest(safe+',blockquote'))hr.classList.add('reader-post-divider');
+    }
+  }
+  if(host==='openworldnews.net'){
+    heading('section > h3',/^(?:📌(?:いま読まれている)?関連記事|🛒在庫・価格をチェックしてみる)$/);
+  }
   if(host==='anihatsu.com'){
     heading('article > div',/^おすすめサイトの人気記事$/);
     heading('section > div > h2,section > h2',/^(?:この記事のコメント|コメントの投稿)$/);

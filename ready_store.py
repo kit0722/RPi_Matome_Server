@@ -1816,11 +1816,14 @@ class ReadyStore:
             return set()
         query=','.join('?' for _ in tokens)
         with self.connect() as c:
-            rows=c.execute(f'''SELECT a.url,a.revision,a.assets,f.data FROM article_probes k
-                JOIN article_fingerprints f ON f.url=k.url
-                JOIN articles a ON a.url=f.url AND a.revision=f.revision
-                WHERE k.token IN ({query}) AND a.url<>? AND a.state='ready'
-                GROUP BY a.url ORDER BY count(*) DESC,a.ready_time DESC LIMIT 4''',
+            rows=c.execute(f'''WITH candidates AS (
+                  SELECT url,count(*) AS hits FROM article_probes
+                  WHERE token IN ({query}) AND url<>? GROUP BY url)
+                SELECT a.url,a.revision,a.assets,f.data FROM candidates k
+                CROSS JOIN articles a ON a.url=k.url
+                CROSS JOIN article_fingerprints f ON f.url=k.url AND f.revision=a.revision
+                WHERE a.state='ready'
+                ORDER BY k.hits DESC,a.ready_time DESC,k.url LIMIT 4''',
                 [*tokens,url]).fetchall()
         if not rows:
             return set()
@@ -1888,13 +1891,20 @@ class ReadyStore:
     def _matching_stories(self, c, url, profile, photo_matches=()):
         tokens = list(_story_tokens(profile))
         placeholders = ','.join('?' for _ in tokens)
-        candidates = c.execute(f'''SELECT a.url,a.item,a.source_time,a.ready_time,a.release_time,
-                                    a.title,a.state,a.revision,f.data,count(*) AS hits
-            FROM article_probes k JOIN article_fingerprints f ON f.url=k.url
-            JOIN articles a ON a.url=k.url AND a.revision=f.revision
-            WHERE k.token IN ({placeholders}) AND k.url<>? AND a.state='ready'
-              AND a.schema_version>=? AND a.body_file IS NOT NULL AND a.ready_time IS NOT NULL
-            GROUP BY k.url ORDER BY hits DESC, a.ready_time ASC LIMIT 32''',
+        # Count only matching tokens first. An unconstrained join picked
+        # ready_order then probed every stored article for each new one.
+        # Apply the cap *after* checking the published revision and eligibility.
+        candidates = c.execute(f'''WITH candidates AS (
+                SELECT url,count(*) AS hits FROM article_probes
+                WHERE token IN ({placeholders}) AND url<>? GROUP BY url)
+            SELECT a.url,a.item,a.source_time,a.ready_time,a.release_time,
+                   a.title,a.state,a.revision,f.data,k.hits
+            FROM candidates k
+            CROSS JOIN articles a ON a.url=k.url
+            CROSS JOIN article_fingerprints f ON f.url=k.url AND a.revision=f.revision
+            WHERE a.state='ready' AND a.schema_version>=?
+              AND a.body_file IS NOT NULL AND a.ready_time IS NOT NULL
+            ORDER BY k.hits DESC,a.ready_time ASC,k.url LIMIT 32''',
                                    [*tokens, url, VIEW_SCHEMA_MIN]).fetchall()
         matches = []
         for row in candidates:

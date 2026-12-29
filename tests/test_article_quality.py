@@ -712,6 +712,43 @@ class ArticleQuality(unittest.TestCase):
         self.assertEqual(self.db.completed_count(),0)
         self.assertEqual(self.db.app_manifest('all'),[])
 
+    def test_article_and_photo_candidates_are_bounded_by_matches_not_all_ready_rows(self):
+        from contextlib import nullcontext
+        # Measure SQLite VM work, independent of the clock or the host's load.
+        self.queue(self.a)
+        self.publish(self.a)
+        with self.db.connect() as c:
+            profile=json.loads(c.execute("SELECT data FROM article_fingerprints WHERE url=?",(self.a,)).fetchone()[0])
+            # Exercise a multi-token lookup. The former plan scanned every
+            # ready article even when there was exactly one matching message.
+            self.assertGreaterEqual(len(list(store._story_tokens(profile))),5)
+            photo=dict(profile,images=['notpresent'],players=[],thread='missing',
+                       times=[str(i) for i in range(12)],posted=[str(i) for i in range(10)])
+            self.assertTrue(list(store._story_tokens(photo)))
+            def measured():
+                ticks=[]
+                c.set_progress_handler(lambda:ticks.append(1) or 0,100)
+                try:
+                    matches=self.db._matching_stories(c,self.c,profile)
+                    with patch.object(self.db,'connect',return_value=nullcontext(c)):
+                        self.assertEqual(self.db._matching_photos(self.c,photo,[]),set())
+                finally:
+                    c.set_progress_handler(None,0)
+                return [(row['url'],row['hits'],reason) for row,_,reason in matches],len(ticks)
+            before,low=measured()
+            self.assertEqual([row[0]for row in before],[self.a])
+            n=2999
+            others=[('https://unrelated.example/'+str(i),'r'+str(i)) for i in range(n)]
+            c.executemany("""INSERT INTO articles
+                (url,item,source_time,ready_time,state,body_file,schema_version,release_time,revision)
+                VALUES (?, '{}', 1, 2, 'ready', 'mock', ?, 1, ?)""",
+                [(u,store.SCHEMA,r) for u,r in others])
+            c.executemany("INSERT INTO article_fingerprints VALUES (?,?,'{}')",others)
+            c.executemany("INSERT INTO article_probes VALUES (?,?)",[('z'+r,u) for u,r in others])
+            after,high=measured()
+            self.assertEqual(before,after)
+            self.assertLessEqual(high,low+20,'lookup scaled with unrelated articles')
+
     def test_visible_missing_body_is_not_a_valid_refresh_fallback(self):
         self.queue(self.a,self.b)
         self.publish(self.a)
