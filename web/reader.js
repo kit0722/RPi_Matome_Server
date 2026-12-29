@@ -3204,10 +3204,16 @@ function citationImage(link,raw){
      (h==='listing-thumbnail.live.nicovideo.jp'&&url.pathname==='/'&&url.search))return url.href;
   return '';
 }
+const missingQuoteReason='配信元の引用カードにリンク先なし（削除・掲載終了の可能性）';
 function readNewsCard(doc,host,source,url){
   if(source?.finalUrl!==url||!source.text||source.text.length>65536)throw new Error('引用カードの取得先が一致しません');
   const card=new DOMParser().parseFromString(source.text,'text/html');
   const links=card.querySelectorAll('.ogp-body > a.ogp-link[href]');
+  if(!links.length&&card.querySelector('.ogp-body .ogp-sub-error')){
+    const problem=new Error(missingQuoteReason);
+    problem.cardMissing=true;
+    throw problem;
+  }
   const title=links[0]?.querySelector('.ogp-box > .ogp-title');
   if(links.length!==1||!title||title.children.length||!title.textContent.trim()||title.textContent.length>512)
     throw new Error('記事内の引用見出しを確認できません');
@@ -3287,7 +3293,8 @@ async function recoverNewsQuotes(doc,base,read=fetchDecoded){
         const fallback=doc.createElement('a');
         fallback.href=url;fallback.textContent='引用元を開く';
         found.set(url,fallback);
-        warnings.push({media_type:'quote',failed_url:url,reason:'引用カードの取得または内容照合に失敗しました',completed:false,required_reply:true});
+        warnings.push({media_type:'quote',failed_url:url,reason:err?.cardMissing===true?
+          missingQuoteReason:'引用カードの取得または内容照合に失敗しました',completed:false,required_reply:true});
       }
     }
     const card=found.get(url);

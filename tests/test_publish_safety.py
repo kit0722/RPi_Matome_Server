@@ -32,6 +32,36 @@ class PublishSafety(unittest.TestCase):
         with self.db.connect() as c:
             c.execute("UPDATE articles SET state='preparing' WHERE url=?", (self.url,))
 
+    def test_app_inventory_reuses_only_the_request_connection(self):
+        from unittest.mock import patch
+        self.write()
+        with patch.object(self.db, 'connect', wraps=self.db.connect) as connect:
+            actual, info = self.db.app_article(self.url)
+            self.assertEqual(connect.call_count, 1)
+            self.assertEqual(actual['revision'], info['revision'])
+            self.assertEqual(self.db.app_article(self.url+'absent'), (None, None))
+            self.assertEqual(connect.call_count, 2)
+        self.assertEqual(actual, self.db.article(self.url))
+        self.assertEqual(info, self.db.app_cache_info(self.url))
+
+    def test_app_inventory_sees_commit_between_body_and_media(self):
+        from unittest.mock import patch
+        self.write()
+        original = self.db.app_cache_info
+
+        def interleave(url, **kwargs):
+            self.assertFalse(kwargs['_reader'].in_transaction)
+            self.prepare()
+            self.write('<p>new revision</p>')
+            return original(url, **kwargs)
+
+        with patch.object(self.db, 'app_cache_info', side_effect=interleave):
+            old, inventory = self.db.app_article(self.url)
+        self.assertNotEqual(old['revision'], inventory['revision'])
+        new, fresh = self.db.app_article(self.url)
+        self.assertEqual(new['revision'], fresh['revision'])
+        self.assertEqual(new['html'], '<p>new revision</p>')
+
     def test_blank_vectors_do_not_enter_the_database(self):
         samples = json.loads((Path(__file__).parent/'article_content.json').read_bytes())
         self.assertEqual((len(samples['empty']),len(samples['visible'])), (14,14))

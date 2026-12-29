@@ -1242,6 +1242,12 @@ html #content .x-static-card > :is(p,.x-static-text,.x-static-author) {
   margin:0 !important;
   line-height:1.5 !important;
 }
+html #content .x-static-text > .x-static-meta {
+  display: block;
+  margin: .35em 0 0;
+  font-weight: 400;
+}
+html #content .x-static-card > .x-static-text > .x-static-meta,
 html #content .x-static-card > :is(.x-static-meta,small),
 html #content .x-fallback-note {
   color:var(--reader-secondary) !important;
@@ -1343,3 +1349,32 @@ html #content .reader-table .reader-table-head mark {
   }
 }
 html #content .reader-table-value { min-width:0; overflow-wrap:anywhere; }
+
+/* Keep the still and its zoom target. Only the printed play disc starts
+   playback. The source link stays in the normal flow below the picture. */
+html #content .reader-clip-preview {
+  display:grid; grid-template-columns:minmax(0,1fr); align-items:start;
+  max-width:500px; margin:8px 0 12px;
+}
+html #content .reader-clip-preview > :is(a,img,.prepared-video),
+html #content .reader-clip-preview > a > img {
+  display:block; grid-area:1/1; width:100% !important; margin:0 !important;
+  padding:0 !important; border:0; box-sizing:border-box;
+}
+html #content .reader-clip-preview > .prepared-video {
+  position:relative; z-index:1; pointer-events:none; background:transparent;
+}
+html #content .reader-clip-preview .prepared-video-play {
+  width:100%; min-height:0; aspect-ratio:1; background:transparent;
+  clip-path:circle(15%); pointer-events:auto;
+}
+html #content .reader-clip-preview .prepared-video-play span {
+  min-width:0; min-height:0; width:28%; aspect-ratio:1; padding:0;
+  background:rgba(0,0,0,.58); box-sizing:border-box;
+  border:1.5px solid white; text-indent:-9999px; overflow:hidden;
+}
+html #content .reader-clip-preview .prepared-video-play span::after {
+  content:""; position:absolute; width:52%; height:54%; left:31%; top:23%;
+  clip-path:polygon(0 0,100% 50%,0 100%); background:white;
+}
+html #content .reader-clip-preview .prepared-video-source { pointer-events:auto; }

@@ -229,6 +229,63 @@ async function main(){
   });
   assert.deepEqual(toc,[1,'目次目次第1節']);
   passed('PASS empty contents widget only, keep working section links and body text');
+  const posterStatus=await p.evaluate(async()=>{
+    const status=async raw=>{
+      const v=document.createElement('video'),warnings=[];
+      if(raw)v.dataset.videoPoster=raw;
+      const poster=await prepareVideoPoster(v,'https://fixture.test/p/1',warnings);
+      return [poster.startsWith('/prepared/assets/'),warnings.map(w=>[w.media_type,w.completed,w.failed_url])];
+    };
+    return [await status(''),await status('/preview.jpg'),await status('/unavailable.jpg?size=320')];
+  });
+  assert.deepEqual(posterStatus,[[false,[]],[true,[]],[false,[['video-poster',false,'https://fixture.test/unavailable.jpg']]]]);
+  passed('PASS distinguish absent, available and failed movie thumbnails without leaking URL parameters');
+
+  const pairStatus=await p.evaluate(async()=>{
+    const canvas=document.createElement('canvas');canvas.width=canvas.height=500;
+    const ctx=canvas.getContext('2d');
+    ctx.fillStyle='#aaa';ctx.fillRect(0,0,500,500);
+    const plain=canvas.toDataURL();
+    ctx.fillStyle='#202020';ctx.beginPath();ctx.arc(250,250,66,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='#fff';ctx.beginPath();ctx.moveTo(230,215);ctx.lineTo(300,250);ctx.lineTo(230,285);ctx.fill();
+    const glyph=canvas.toDataURL();
+    const run=async(host,still,between='',extra={},attached=true)=>{
+      const root=document.createElement('div');
+      root.innerHTML='<div data-reader-post="1"><div class="prepared-video" data-video-key="a">'+
+        '<button class="prepared-video-play"><span>動画を再生</span></button></div>'+between+
+        '<a><img></a><span>結び</span></div>';
+      const img=root.querySelector('img'),button=root.querySelector('button');
+      img.dataset.originalSrc='/prepared/assets/'+'3'.repeat(64)+'.jpg';
+      img.src=still;await img.decode();
+      const article={url:'https://'+host+'/archives/100.html',videos:[
+        {key:'a',url:'https://video.twimg.com/ext_tw_video/795863214529/vid/a.mp4',...extra}]};
+      if(attached!==true){
+        const clip=root.querySelector('.prepared-video'),link=document.createElement('a');
+        const src=article.videos[0].url;
+        clip.dataset.videoKey=article.videos[0].key=readerVideoTarget(src).key;
+        link.dataset.directVideoPreserve='1';link.href=attached?src:'https://i.imgur.com/another.mp4';
+        link.textContent=link.href;
+        root.append(link,clip,...clip.parentNode.querySelectorAll(':scope > a,:scope > span'));
+      }
+      bindReaderVideos(root,article);
+      const pair=root.querySelector('.reader-clip-preview');
+      // A different direct MP4 must retain its own recovery player as well.
+      const players=root.querySelectorAll('.prepared-video > button.prepared-video-play');
+      if(root.querySelector('img')!==img||players.length!==(attached===false?2:1)||
+         players[players.length-1]!==button||root.querySelectorAll('img').length!==1||
+         !root.textContent.endsWith('結び'))return 'changed';
+      return !!pair&&pair.contains(img)&&pair.contains(button);
+    };
+    const host='inutomo11.com';
+    return [await run(host,glyph),await run('www.negisoku.com',glyph,'\n'),await run(host,plain),
+      await run(host,glyph,'</div><div data-reader-post="2">'),await run(host,glyph,'説明'),
+      await run('other.test',glyph),await run(host,glyph,'',{poster:'poster.jpg'}),
+      await run(host,glyph,'',{url:'https://example.org/movie.mp4'}),
+      await run(host,glyph,'',{url:'https://i.imgur.com/verified.mp4'},'after'),
+      await run(host,glyph,'',{},false)];
+  });
+  assert.deepEqual(pairStatus,[true,true,false,false,false,false,false,false,true,false]);
+  passed('PASS join only a matching printed play glyph to its clip within one reply, keeping photo and control');
   const lateVideos=await p.evaluate(()=>{
     const root=document.createElement('div');
     const url='https://video.twimg.com/ext_tw_video/795863214529/vid/a.mp4?tag=14';
@@ -564,6 +621,20 @@ async function main(){
   assert.deepEqual(legacyBoxes.vip,['作品別の記事',0,0,1]);
   assert.deepEqual(legacyBoxes.shelf,['作品名購入',0,1,3]);
   passed('PASS distinguish three stored affiliate card structures from editorial text and quoted products');
+  const gone=await p.evaluate(async()=>{
+    const src='https://richlink.blogsys.jp/embed/a1111111-2222-3333-4444-555555555555';
+    const news='https://news.yahoo.co.jp/articles/example';
+    const doc=new DOMParser().parseFromString('<div class="article-body"><div class="article-text">'+
+      '<a href="'+news+'">ニュースの出典</a><br><iframe src="'+src+'"></iframe> 続きの段落</div></div>','text/html');
+    await recoverNewsQuotes(doc,'https://footballnet.2chblog.jp/archives/123456.html',
+      async url=>({finalUrl:url,text:'<div class="ogp-body"><div class="ogp-box"><div class="ogp-sub-error">'+
+        'リンク先のページが見つかりません</div></div></div>'}));
+    const note=readerQuoteWarnings.get(doc)?.[0];
+    return [doc.querySelector('a')?.href===news,doc.body.textContent.includes('続きの段落'),
+      !!doc.querySelector('iframe'),note?.failed_url===src,note?.completed,note?.required_reply,note?.reason];
+  });
+  assert.deepEqual(gone,[true,true,false,true,false,true,'配信元の引用カードにリンク先なし（削除・掲載終了の可能性）']);
+  passed('PASS classify an unavailable citation returned with HTTP 200 while preserving the neighbouring news source');
   const richer=await p.evaluate(async()=>{
     const make=s=>new DOMParser().parseFromString(s,'text/html');
     const src=k=>'https://richlink.blogsys.jp/embed/'+String(k).padStart(8,'0')+'-1111-2222-3333-444444444444';
@@ -1119,6 +1190,139 @@ async function main(){
     assert.deepEqual(fields,[terminal?0:1,true,true,quoted,false,kind!=='good',true],kind);
   }
   passed('PASS 11 official text fallback, missing media, upstream refusal, unsafe and mismatched responses');
+  const retailRecovery=await p.evaluate(()=>{
+    const box=document.createElement('section');
+    const product='https://www.amazon.co.jp/dp/B012345678';
+    const search='https://search.rakuten.co.jp/search/event/demo/?ev=47';
+    const short='https://link.amazon/example';
+    box.innerHTML='<div data-reader-post="1">前半<a href="'+short+'">'+short+'</a><br>'+
+      '<a href="'+product+'?tag=demo-22"><strong>本のタイトル</strong></a>後半</div>'+
+      '<div class="x-static-card"><p class="x-static-text">読者の話 <a href="https://amzn.to/test">https://t.co/source</a></p></div>'+
+      '<div data-reader-post="2"><a href="'+product+'">読んだ本の出典</a>'+
+      '<a href="'+search+'">'+search+'</a>'+
+      '<a href="'+product+'" rel="sponsored">こちらから</a>'+
+      '<a href="'+product+'?campaign=x">読んだ本</a>'+
+      '<a href="'+product+'">今すぐ購入</a></div>'+
+      '<div class="site-feedback-card"><p class="site-feedback-body">感想<a href="'+short+'">作者名</a></p></div>';
+    document.body.append(box);
+    try{
+      stripRestoredOffers(box);const once=box.innerHTML;stripRestoredOffers(box);
+      return [once===box.innerHTML,box.firstElementChild.textContent,box.querySelector('strong')?.textContent,
+        box.querySelector('.x-static-text').textContent.trim(),box.querySelector('.site-feedback-body').textContent,
+        [...box.querySelectorAll('a')].map(isReaderStoreCitation)];
+    }finally{box.remove()}
+  });
+  assert.deepEqual(retailRecovery,[true,'前半本のタイトル後半','本のタイトル','読者の話','感想作者名',[true,true,false,false,false]]);
+  passed('PASS remove restored affiliate destinations without losing citations, reader names, post labels or adjacent lines');
+  const adjacent=await p.evaluate(async()=>{
+    const normal=window.fetch,results=[];
+    const url='https://x.com/example/status/1234512345123';
+    try{
+      window.fetch=async()=>new Response('',{status:403});
+      for(const kind of ['legacy','paragraph','repaired','raw','other','text','gap','media','split']){
+        const root=document.createElement('div');
+        document.body.append(root);
+        const rich='<div class="x-static-card x-static-fallback" data-x-static-url="'+url+'"><p>元記事の本文</p><a href="'+url+'">Xで見る</a></div>';
+        const one='<a href="'+url+'">'+(kind==='text'?'出典についての意見':url)+'</a>';
+        const prev=kind==='legacy'?rich.replace('元記事の本文',url):one;
+        const end=kind==='legacy'?rich:'<blockquote class="twitter-tweet" data-x-embed-preserve="1"><p>元記事の本文</p>'+
+          '<a href="'+(kind==='other'?url+'1':url)+'">日付</a></blockquote>';
+        root.innerHTML='<div data-reader-post="1"><strong>発言<br>'+prev+'<br></strong>'+
+          (kind==='media'?'<video muted></video>':'')+'</div>'+(kind==='gap'?'新しい段落':'')+
+          (kind==='split'?'<div data-reader-post="2">'+end+'</div>':end);
+        if(kind==='repaired'){
+          const intro=document.createElement('div');
+          intro.dataset.requiredReply='1';intro.dataset.rawFirstReply='1';
+          intro.innerHTML='<p data-reader-head="1">1 名前</p>';
+          intro.append(...root.childNodes);root.append(intro);
+        }
+        if(kind==='paragraph'){
+          root.dataset.requiredReply='1';
+          const para=document.createElement('p');para.dataset.readerPost='1';
+          para.append('段落の先頭に写真があっても同じ発言です。'.repeat(4),...root.firstElementChild.childNodes);root.firstElementChild.replaceWith(para);
+        }
+        if(kind==='legacy')dedupeReaderStatuses(root,readerMediaKeys());
+        else{
+          const warnings=[];
+          await prepareXPosts(root,warnings);
+          if(kind==='repaired'&&!warnings.some(w=>w.required_reply&&!w.completed))throw Error('remote media incorrectly confirmed');
+        }
+        const copy=document.createElement('template');
+        copy.innerHTML=readerMediaMarkup(root.innerHTML);
+        const post=copy.content.querySelector('[data-reader-post]');
+        results.push([kind,root.querySelectorAll('.x-static-card').length,
+          post.textContent.includes('元記事の本文'),root.textContent.includes('発言'),
+          !!root.querySelector('video'),root.textContent.includes('出典についての意見')]);
+        root.remove();
+      }
+      const thin=document.createElement('div');thin.dataset.requiredReply='1';
+      thin.innerHTML='<a href="'+url+'">X</a>';document.body.append(thin);
+      let rejected=false;
+      try{await prepareXPosts(thin,[])}catch(e){rejected=e.message.includes('レス1のX投稿')}
+      thin.remove();if(!rejected)throw Error('link only passed');
+    }finally{window.fetch=normal}
+    return results;
+  });
+  assert.deepEqual(adjacent,[['legacy',1,true,true,false,false],['paragraph',1,true,true,false,false],['repaired',1,true,true,false,false],['raw',1,true,true,false,false],
+    ['other',2,false,true,false,false],['text',2,false,true,false,true],['gap',2,false,true,false,false],
+    ['media',2,false,true,true,false],['split',2,false,true,false,false]]);
+  passed('PASS link-only repeat followed by a detached native quote rejoins its own reply only when contiguous and identical');
+  const inlineCopies=await p.evaluate(async()=>{
+    const original=window.fetch,root=document.createElement('div'),calls=[],warnings=[];
+    document.body.append(root);
+    try{
+      const href='https://x.com/letters/status/123456789012';
+      const source='<blockquote class="twitter-tweet"><p>本文一行目<br>二行目 <em>大事</em> '+
+        '<a href="https://example.org/article?a=1&amp;b=2" onclick="bad()">記事の出典</a> '+
+        '<a href="https://x.com/other/status/123456789011">別の投稿</a> '+
+        '<a href="javascript:bad()">会話は残す</a><a rel="sponsored" href="https://example.org/foo">広告への誘導</a>'+
+        '<a href="https://www.amazon.co.jp/dp/X?tag=refer-22">商品名の引用</a></p>'+
+        '— 山田 (@letters) <a href="'+href+'">2026年1月2日</a></blockquote>';
+      root.innerHTML='<div data-required-reply="1" data-reader-post="1">'+source+'</div>'+
+        '<div data-reader-post="2">'+source.replace('一行目','別のレス')+'</div>'+
+        '<div data-reader-post="3"><a href="https://x.com/letters/status/123456789013">後の会話</a></div>';
+      protectXEmbeds(root,location.href);
+      window.fetch=async url=>{calls.push(new URL(url,location.href).hostname);return new Response('',{status:429})};
+      await prepareXPosts(root,warnings);
+      const [one,two,three]=[...root.querySelectorAll('.x-static-card')];
+      const p=one.querySelector('p');
+      return {copies:root.querySelectorAll('.x-static-card').length,
+        body:p?.textContent.includes('二行目')&&two.textContent.includes('別のレス')&&three.textContent.includes('後の会話'),
+        author:one.querySelector('.x-static-meta')?.textContent,
+        hrefs:[...p.querySelectorAll('a')].map(a=>a.href),
+        breaks:p.textContent.split('\n').length-1,lines:p.innerText.split('\n').slice(0,2).map(s=>s.trim().slice(0,4)),emphasis:p.querySelector('em')?.textContent,
+        safe:!root.querySelector('[onclick],a[rel~="sponsored"],a[href^="javascript:"],script,form,iframe'),
+        words:['会話は残す','商品名の引用'].every(value=>p.textContent.includes(value)),
+        errors:warnings.length,incomplete:warnings.filter(w=>w.required_reply&&!w.completed).length,
+        refused:warnings.every(w=>w.reason.includes('429')),calls};
+    }finally{window.fetch=original;root.remove()}
+  });
+  assert.deepEqual(inlineCopies,{copies:3,body:true,author:'— 山田 (@letters) 2026年1月2日',
+    hrefs:['https://example.org/article?a=1&b=2','https://x.com/other/status/123456789011'],
+    breaks:1,lines:['本文一行','二行目 '],emphasis:'大事',safe:true,words:true,errors:2,incomplete:1,refused:true,
+    calls:['cdn.syndication.twimg.com']});
+  passed('PASS keep publisher post lines, citation labels, safe links and attribution at each reply after X refusal');
+  const fallbackProof=await p.evaluate(async()=>{
+    const original=window.fetch,box=document.createElement('div'),warnings=[];
+    document.body.append(box);
+    try{
+      box.dataset.requiredReply='1';
+      const href='https://x.com/letters/status/223456789012';
+      const native='<blockquote class="twitter-tweet"><p>掲載された文章<br>後半 <a href="https://example.org/report">参照</a></p>'+
+        '— 図書室 (@letters) <a href="'+href+'">掲載日の表示</a></blockquote>';
+      box.innerHTML='読者が紹介したレポートについての書き込み。'.repeat(4)+native;
+      protectXEmbeds(box,location.href);
+      window.fetch=async u=>new URL(u).hostname==='cdn.syndication.twimg.com'?new Response('',{status:404}):
+        Response.json({provider_name:'X',type:'rich',url:href,author_name:'図書室',author_url:'https://x.com/letters',html:native});
+      await prepareXPosts(box,warnings);
+      const card=box.querySelector('.x-static-card');
+      return [card?.dataset.xSource,card?.querySelector('.x-static-text a')?.href,
+        card?.querySelector('.x-static-text')?.innerText.split('\n').length-1,card?.textContent.includes('掲載日の表示'),
+        card?.textContent.match(/図書室/g)?.length,warnings.some(w=>w.required_reply&&!w.completed)];
+    }finally{window.fetch=original;box.remove()}
+  });
+  assert.deepEqual(fallbackProof,['oembed','https://example.org/report',1,true,1,true]);
+  passed('PASS keep the exact local quote with matching oEmbed text and retain unresolved attachment status');
   const sourceProof=await p.evaluate(()=>{
     const make=s=>new DOMParser().parseFromString(s,'text/html');
     const anchor=host=>'<a href="https://'+host+'/test/read.cgi/news/1234567890/l50?foo=bar">引用元</a>';
@@ -2480,7 +2684,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,125,'article quality check count');
+  assert.equal(completed.size,132,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

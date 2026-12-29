@@ -36,13 +36,17 @@ class ReplyOneIntegrityTests(unittest.TestCase):
     def test_missing_x_photos_are_reported(self):
         self.assertIn("media_type:'x-image'",self.prep)
         self.assertIn("required_reply:required",self.prep)
-        self.assertIn("completed:!required",self.prep)
+        missing = re.findall(r"media_type:'x-image',([^}]+)\}", self.prep)
+        self.assertGreaterEqual(len(missing), 3)
+        for fields in missing:
+            self.assertIn("required_reply:required", fields)
+            self.assertIn("completed:false", fields)
         self.assertIn("tweet.extended_entities?.media",self.prep)
         self.assertIn("tweet.entities?.media",self.prep)
 
     def test_first_reply_image_degradation_requests_repair(self):
         self.assertIn("required_reply:firstReplyMedia",self.prep)
-        self.assertIn("completed:!firstReplyMedia",self.prep)
+        self.assertRegex(self.prep, r"media_type:'image',failed_url:raw,required_reply:firstReplyMedia,[^}]+completed:false\}")
         self.assertIn("maybeRepairRequiredReplyMedia(article)",self.view)
         self.assertIn("w?.required_reply===true&&w?.completed===false",self.view)
         self.assertIn("6*60*60*1000",self.view)

@@ -17,23 +17,23 @@ PY
 echo '反映確認中（準備用ブラウザの起動を待ちます）'
 ok=0
 for i in $(seq 1 60); do
-  if curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/health" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("version")=="0.1.331" and d.get("build")==331 and d.get("publication_mode")=="ready-only" and d.get("new_buffer_ack")==2 and d.get("new_buffer_state") and d.get("hidden_manifest") and d.get("standby_release_worker") and d.get("standby_release_owner")=="viewer_server_only" else 1)' 2>/dev/null \
+  if curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/health" 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("version")=="0.1.332" and d.get("build")==332 and d.get("publication_mode")=="ready-only" and d.get("new_buffer_ack")==2 and d.get("new_buffer_state") and d.get("hidden_manifest") and d.get("standby_release_worker") and d.get("standby_release_owner")=="viewer_server_only" else 1)' 2>/dev/null \
     && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/index.html" 2>/dev/null | grep -Fq 'index.js?v=0320' \
-    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/index.html" 2>/dev/null | grep -Fq 'article_layout.js?v=0431' \
+    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/index.html" 2>/dev/null | grep -Fq 'article_layout.js?v=0432' \
     && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/index.html" 2>/dev/null | grep -Fq 'index.css?v=0317' \
-    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/reader.html" 2>/dev/null | grep -Fq 'reader.css?v=0431' \
-    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/reader.html" 2>/dev/null | grep -Fq 'article_layout.js?v=0431' \
-    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/prepare.html" 2>/dev/null | grep -Fq 'reader.css?v=0431' \
-    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/prepare.html" 2>/dev/null | grep -Fq 'article_layout.js?v=0431' \
-    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/legacy_reader.html" 2>/dev/null | grep -Fq 'reader.css?v=0431' \
-    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/legacy_reader.html" 2>/dev/null | grep -Fq 'article_layout.js?v=0431' \
-    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/reader.html" 2>/dev/null | grep -Fq 'ready_viewer.js?v=0431' \
-    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/prepare.html" 2>/dev/null | grep -Fq 'prepare_snapshot.js?v=0431' \
-    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/prepare.html" 2>/dev/null | grep -Fq 'reader.js?v=0431' \
+    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/reader.html" 2>/dev/null | grep -Fq 'reader.css?v=0432' \
+    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/reader.html" 2>/dev/null | grep -Fq 'article_layout.js?v=0432' \
+    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/prepare.html" 2>/dev/null | grep -Fq 'reader.css?v=0432' \
+    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/prepare.html" 2>/dev/null | grep -Fq 'article_layout.js?v=0432' \
+    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/legacy_reader.html" 2>/dev/null | grep -Fq 'reader.css?v=0432' \
+    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/legacy_reader.html" 2>/dev/null | grep -Fq 'article_layout.js?v=0432' \
+    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/reader.html" 2>/dev/null | grep -Fq 'ready_viewer.js?v=0432' \
+    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/prepare.html" 2>/dev/null | grep -Fq 'prepare_snapshot.js?v=0432' \
+    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/prepare.html" 2>/dev/null | grep -Fq 'reader.js?v=0432' \
     && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/reader.html" 2>/dev/null | grep -Fq 'article_parts.js?v=0306' \
     && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/prepare.html" 2>/dev/null | grep -Fq 'article_parts.js?v=0306' \
     && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/legacy_reader.html" 2>/dev/null | grep -Fq 'article_parts.js?v=0306' \
-    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/legacy_reader.html" 2>/dev/null | grep -Fq 'reader.js?v=0431' \
+    && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/legacy_reader.html" 2>/dev/null | grep -Fq 'reader.js?v=0432' \
     && sudo systemctl is-active --quiet rpi-matome.service \
     && sudo systemctl is-active --quiet rpi-matome-prepare.service \
     && curl -fsS --max-time 3 "http://127.0.0.1:${PORT}/api/preparation-status" 2>/dev/null | python3 -c 'import json,sys,time; w=json.load(sys.stdin).get("worker",{}); sys.exit(0 if w.get("state")=="running" and w.get("renderer_ready") and abs(time.time()*1000-w.get("heartbeat",0))<300000 else 1)' 2>/dev/null; then
@@ -47,7 +47,7 @@ if [ "$ok" -ne 1 ]; then
   sudo systemctl status rpi-matome.service rpi-matome-prepare.service --no-pager -l || true
   exit 1
 fi
-echo '反映確認: v0.1.331 OK'
+echo '反映確認: v0.1.332 OK'
 echo '準備サービス起動済み。完成した記事から一覧に表示します。'
 echo "更新完了: http://$(hostname -I | awk '{print $1}'):${PORT}/"
 
@@ -65,7 +65,7 @@ if [ -f "$YAHOO_SRC/install.sh" ]; then
   fi
 fi
 
-# v0.1.331: keep only the just-installed distribution archive/folder.
+# v0.1.332: keep only the just-installed distribution archive/folder.
 # Runtime files under /opt/rpi-matome and its cache/database are never touched here.
 BASE_DIR="$(cd .. && pwd)"
 KEEP_DIR="$(basename "$PWD")"

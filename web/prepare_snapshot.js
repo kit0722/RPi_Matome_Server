@@ -196,7 +196,7 @@ async function restoreXSourceImages(card,blocks,required,warnings) {
         card.append(img);
       }catch(error){
         warnings.push({media_type:'x-image',failed_url:key,required_reply:required,
-          reason:String(error?.message||error),completed:!required});
+          reason:String(error?.message||error),completed:false});
         const link=document.createElement('a');link.className='prepared-image-fallback';
         link.href=source||raw;link.target='_blank';link.rel='noopener noreferrer';
         link.textContent='X画像を開く';card.append(link);
@@ -206,9 +206,73 @@ async function restoreXSourceImages(card,blocks,required,warnings) {
   }
 }
 
+// Retain only the publisher's visible quotation, never its HTML or script.
+// The last direct permalink identifies this post. A citation in the text
+// can instead point at an unrelated post, including in a different reply.
+function retainPublishedQuote(card,source,id){
+  if(!source.matches('blockquote') || source.querySelector('blockquote,iframe,form,script,style,video'))return false;
+  const paragraph=source.querySelector(':scope > p'),stamp=source.lastElementChild;
+  if(!paragraph || !stamp?.matches('a[href]') || xStatusId(stamp.href)!==id ||
+     [...source.children].some(n=>n!==paragraph&&n!==stamp&&!n.matches('br,img')))return false;
+  const msg=card.querySelector(':scope > p');
+  if(!msg || !cleanText(paragraph.textContent))return false;
+  const fallback=card.classList.contains('x-static-fallback');
+  if(!fallback && card.dataset.xSource!=='oembed')return false;
+  // Preserve a longer, authoritative response. Only restore local markup
+  // over an oEmbed when all non-whitespace characters agree.
+  if(!fallback && msg.textContent.replace(/\s/g,'')!==paragraph.textContent.replace(/\s/g,''))return false;
+  const text=document.createDocumentFragment();
+  function copy(from,to,depth){
+    for(const node of from.childNodes){
+      if(node.nodeType===3){to.append(node.data);continue}
+      if(node.nodeType!==1||node.matches('script,style,template,noscript,svg,object,embed,iframe,button,[hidden],[inert],[aria-hidden="true" i]'))continue;
+      if(node.tagName==='BR'){to.append('\n');continue}
+      if(depth>20){to.append(node.textContent);continue}
+      let wrap=null;
+      if(node.matches('em,strong,b,i,s,del,code'))wrap=document.createElement(node.localName);
+      if(node.matches('a[href]')&&!/\bsponsored\b/i.test(node.rel)){
+        try{
+          const u=new URL(node.getAttribute('href'));
+          if(/^https?:$/.test(u.protocol)&&!u.username&&!u.password&&!u.port&&
+             !isAffiliateAdUrl(u.href,u.href)&&!/[?&](?:(?:af_id|affiliate_id)=|scid=af_)/i.test(u.search)){
+            wrap=document.createElement('a');wrap.href=u.href;
+            wrap.target='_blank';wrap.rel='noopener noreferrer';
+          }
+        }catch{}
+      }
+      copy(node,wrap||to,depth+1);
+      if(wrap&&wrap.textContent)to.append(wrap);
+    }
+  }
+  copy(paragraph,text,0);
+  if(!cleanText(text.textContent))return false;
+  const byline=cleanText([...source.childNodes].filter(n=>n.nodeType===3).map(n=>n.data).join(' '));
+  const date=cleanText(stamp.textContent);
+  msg.replaceChildren(text);msg.className='x-static-text';
+  if(fallback){
+    card.dataset.xSource='publisher';
+    const meta=document.createElement('span');meta.className='x-static-meta';
+    meta.textContent=[byline,date].filter(Boolean).join(' ');
+    if(meta.textContent)msg.append(meta);
+    const note=document.createElement('small');
+    note.textContent='Xの追加情報を取得できませんでした';
+    card.insertBefore(note,card.lastElementChild);
+  }else if(date){
+    const meta=card.querySelector(':scope > .x-static-meta');
+    if(meta)meta.append(' · '+date);
+    else{
+      const el=document.createElement('div');
+      el.className='x-static-meta';el.textContent=date;msg.before(el);
+    }
+  }
+  return true;
+}
+
 async function prepareXPosts(root, warnings=[]) {
+  joinDetachedReaderQuotes(root);
   const targets=new Map();
   const fallbackBudget={remaining:2};
+  let refusedStatus=0;
   for (const el of root.querySelectorAll('iframe[src],a[href],.x-static-card[data-x-static-url],[data-x-embed-preserve="1"]')) {
     const block=el.closest('.x-static-card,[data-x-embed-preserve="1"],.x-official-embed-wrap')||el;
     // A native quote includes its own links. Resolve the quote once by its
@@ -242,7 +306,7 @@ async function prepareXPosts(root, warnings=[]) {
         try { const img=document.createElement('img');img.src=await prepareAsset(media.media_url_https);if(required)img.dataset.requiredMedia='1';card.append(img); }
         catch (error) {
           warnings.push({media_type:'x-image',failed_url:media.media_url_https||card.dataset.xStaticUrl,
-            required_reply:required,reason:String(error?.message||error),completed:!required});
+            required_reply:required,reason:String(error?.message||error),completed:false});
           const miss=document.createElement('a');miss.className='prepared-image-fallback';
           miss.href=media.media_url_https||card.dataset.xStaticUrl;miss.target='_blank';miss.rel='noopener noreferrer';
           miss.textContent='X画像を取得できません（元投稿を開く）';card.append(miss);
@@ -263,7 +327,7 @@ async function prepareXPosts(root, warnings=[]) {
         try {const img=document.createElement('img');img.src=await prepareAsset(photo.url);if(required)img.dataset.requiredMedia='1';card.append(img);}
         catch(error) {
           warnings.push({media_type:'x-image',failed_url:photo.url||card.dataset.xStaticUrl,
-            required_reply:required,reason:String(error?.message||error),completed:!required});
+            required_reply:required,reason:String(error?.message||error),completed:false});
           const miss=document.createElement('a');miss.className='prepared-image-fallback';
           miss.href=photo.url||card.dataset.xStaticUrl;miss.target='_blank';miss.rel='noopener noreferrer';
           miss.textContent='X画像を取得できません（元投稿を開く）';card.append(miss);
@@ -286,7 +350,7 @@ async function prepareXPosts(root, warnings=[]) {
           card.append(img);break;
         }catch(error){
           warnings.push({media_type:'x-card-image',failed_url:preview,required_reply:required,
-            reason:String(error?.message||error),completed:!required});
+            reason:String(error?.message||error),completed:false});
         }
       }
     }
@@ -302,10 +366,12 @@ async function prepareXPosts(root, warnings=[]) {
     const required=!!target.required;
     let card=null;
     try {
+      if(refusedStatus)throw new Error('X投稿の取得を保留 ('+refusedStatus+')');
       const token=((Number(id)/1e15)*Math.PI).toString(36).replace(/(0+|\.)/g,'');
       const res=await fetch(`https://cdn.syndication.twimg.com/tweet-result?id=${id}&lang=ja&token=${token}`);
       if(!res.ok){
         const status=await xResponseStatus(res);
+        if([401,403,407,429,451].includes(status))refusedStatus=status;
         const canRead=required&&[404,410,500,502,503,504].includes(status);
         const post=canRead&&await fetchXPostOEmbed(target.url,fallbackBudget);
         if(!post)throw new Error('X投稿の取得失敗 ('+(status||'不明')+')');
@@ -323,9 +389,20 @@ async function prepareXPosts(root, warnings=[]) {
     } catch (e) {
       const articleText=cleanText(root.textContent||'').length;
       const otherMedia=root.querySelectorAll('img,video,iframe,blockquote,.x-static-card,.instagram-static-card').length;
-      if(required && articleText<60 && otherMedia<=1) throw new Error('レス1のX投稿を取得できません: '+id);
+      if(required && articleText<60 && otherMedia<=1){
+        // Preserve a short but real publisher quote for diagnosis/repair.
+        // A URL on its own is still insufficient. Keep the incomplete flag.
+        const quoted=[...blocks].some(el=>{
+          if(!el.matches('blockquote')||xStatusId(el.querySelector(':scope > a:last-child')?.href)!==id)return false;
+          const body=el.querySelector(':scope > p');
+          if(!body||body.closest('[hidden],[aria-hidden="true" i]'))return false;
+          const text=cleanText(body.textContent).replace(/(?:https?:\/\/|pic\.twitter\.com\/)\S+/ig,'');
+          return /[\p{L}\p{N}\p{Extended_Pictographic}]/u.test(text);
+        });
+        if(!quoted)throw new Error('レス1のX投稿を取得できません: '+id);
+      }
       warnings.push({media_type:'x',failed_url:`https://x.com/i/status/${id}`,required_reply:required,
-        reason:String(e?.message||e),completed:!required});
+        reason:String(e?.message||e),completed:false});
       // A temporarily unavailable X post must not block publication when useful body/other media remains.
       card=document.createElement('div');card.className='x-static-card x-static-fallback';card.dataset.xStaticUrl=`https://x.com/i/status/${id}`;
       const msg=document.createElement('p');
@@ -354,7 +431,7 @@ async function prepareXPosts(root, warnings=[]) {
       // Choose within this reply and leave the card at the quoted text.
       const primary=existing.find(n=>n.matches('blockquote')&&n.querySelector('p')?.textContent.trim())||
         existing.find(n=>n.matches('blockquote')&&n.textContent.trim())||existing[0];
-      if(card.classList.contains('x-static-fallback')){
+      if(!retainPublishedQuote(card,primary,id)&&card.classList.contains('x-static-fallback')){
         const source=primary.cloneNode(true);
         for(const line of source.querySelectorAll('br'))line.replaceWith('\n');
         for(const line of source.querySelectorAll('p'))line.after('\n');
@@ -531,6 +608,22 @@ async function verifiedMarkup(root,quality){
   return html;
 }
 
+async function prepareVideoPoster(media,base,warnings){
+  const raw=media.dataset.videoPoster||media.getAttribute('poster');
+  if(!raw)return '';
+  let source='';
+  try{
+    const url=new URL(raw,base);
+    if(/^https?:$/.test(url.protocol)&&!url.username&&!url.password)source=url.origin+url.pathname;
+    return await prepareAsset(url.href);
+  }catch{
+    // Keep the playable movie, but persist the failed thumbnail separately.
+    warnings.push({media_type:'video-poster',failed_url:source,completed:false,
+      reason:'動画のサムネイルを取得できませんでした'});
+    return '';
+  }
+}
+
 async function prepareSnapshot(info) {
   const root=contentEl;
   // Comment cards are never evidence that the article itself is readable.
@@ -541,7 +634,7 @@ async function prepareSnapshot(info) {
   let requiredResolved=0;
   const warnings=[...(info.quoteWarnings||[])];
   for(const el of root.querySelectorAll('[data-media-warning]')){
-    warnings.push({media_type:el.dataset.mediaWarning||'media',failed_url:el.dataset.failedUrl||'',reason:'本文整形前のメディア解決失敗',completed:true});
+    warnings.push({media_type:el.dataset.mediaWarning||'media',failed_url:el.dataset.failedUrl||'',reason:'本文整形前のメディア解決失敗',completed:false});
     el.removeAttribute('data-media-warning');el.removeAttribute('data-failed-url');
   }
   stripNonArticleChromeBeforePrepare(root,info.finalUrl||requestedUrl);
@@ -604,7 +697,7 @@ async function prepareSnapshot(info) {
       frame.replaceWith(card);
     }else {
       frame.remove();
-      warnings.push({media_type:'embed',failed_url:'',reason:'URL不明の埋め込みを除外しました',completed:true});
+      warnings.push({media_type:'embed',failed_url:'',reason:'URL不明の埋め込みを除外しました',completed:false});
     }
   }
   expandYouTubeLinks(root);
@@ -699,7 +792,7 @@ async function prepareSnapshot(info) {
         throw new Error('重要画像を取得できません'+(raw?': '+raw:''));
       }
       warnings.push({media_type:'image',failed_url:raw,required_reply:firstReplyMedia,
-        reason:String(lastError?.message||lastError||'取得失敗'),completed:!firstReplyMedia&&!required});
+        reason:String(lastError?.message||lastError||'取得失敗'),completed:false});
       // Keep the article publishable when one image fails and useful body/other media remains.
       // Semantic images in reply #1 / image-only replies are handled above and stay retryable.
       const fallback=document.createElement(raw?'a':'span');
@@ -726,9 +819,11 @@ async function prepareSnapshot(info) {
     const textLen=cleanText(root.textContent||'').length;
     const otherMedia=root.querySelectorAll('img,video,iframe,blockquote,.x-static-card,.instagram-static-card').length;
     if(textLen<60 && otherMedia===0) throw new Error('重要画像が本文整形中に失われました');
-    warnings.push({media_type:'image',failed_url:'',reason:`重要画像 ${requiredExpected-requiredResolved}件が本文整形中に失われました`,completed:true});
+    warnings.push({media_type:'image',failed_url:'',reason:`重要画像 ${requiredExpected-requiredResolved}件が本文整形中に失われました`,completed:false});
   }
-  for (const media of [...root.querySelectorAll('video,audio')]) {
+  const film=[...root.querySelectorAll('video,audio')];
+  const ids=film.length?[...new Set([...root.querySelectorAll('a[href]')].map(a=>xStatusId(a.href)).filter(Boolean))]:[];
+  for (const media of film) {
     const sources=videoSourceUrls(media);
     const url=sources[0] || '';
     // The Imgur share URL can return HTML instead of redirecting to the MP4.
@@ -738,11 +833,8 @@ async function prepareSnapshot(info) {
     }
     const requiredVideo=media.dataset.requiredMedia==='1' || !!media.closest('[data-required-reply="1"]');
     const key=preparedVideoKey(url) || (media.dataset.tweetId?('tweet:'+media.dataset.tweetId+':'+(media.dataset.mediaId||'video')):'unknown:'+preparedVideos.length);
-    let poster='';
-    const originalPoster=media.dataset.videoPoster || media.getAttribute('poster') || '';
-    if(originalPoster) { try {poster=await prepareAsset(new URL(originalPoster,info.finalUrl).href);} catch {} }
+    const poster=await prepareVideoPoster(media,info.finalUrl,warnings);
     const nearby=media.closest('.x-static-card')?.dataset.xStaticUrl || '';
-    const ids=[...new Set([...root.querySelectorAll('a[href]')].map(a=>xStatusId(a.href)).filter(Boolean))];
     const tweetId=media.closest('.instagram-static-card')?'':media.dataset.tweetId || xStatusId(nearby) || (ids.length===1?ids[0]:'');
     // An X post link is a usable recovery path even when no direct MP4 variant
     // exists. Non-X required videos with no source still need retrying.
@@ -750,6 +842,9 @@ async function prepareSnapshot(info) {
     if(requiredVideo && !url && tweetId)
       warnings.push({media_type:'x-video',failed_url:'https://x.com/i/status/'+tweetId,
         required_reply:true,reason:'X動画のMP4リンクを取得できませんでした',completed:false});
+    if(!requiredVideo && !url)
+      warnings.push({media_type:tweetId?'x-video':'video',failed_url:tweetId?'https://x.com/i/status/'+tweetId:'',
+        required_reply:false,reason:'再生用のメディアURLを取得できませんでした',completed:false});
     const record={key,url,urls:sources,poster,source_page:info.finalUrl,
       tweet_id:tweetId,tweet_token:tweetId?((Number(tweetId)/1e15)*Math.PI).toString(36).replace(/(0+|\.)/g,''):'',
       media_id:media.dataset.mediaId || '',kind:media.tagName.toLowerCase()};
@@ -788,6 +883,8 @@ async function prepareSnapshot(info) {
   }
   stripArticleFooterJunk(root);
   cleanupXEmbedDuplicates(root);
+  joinDetachedReaderQuotes(root,true);
+  stripRestoredOffers(root);
   // The same bytes may have several source URLs. Compare the resolved files
   // after preparation, with GIFs keyed by their animation and not the poster.
   retainReaderPhotos(root,canonicalMediaKey,readerMediaKeys());

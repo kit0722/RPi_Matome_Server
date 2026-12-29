@@ -1207,6 +1207,42 @@ function removeLegacyForumCopies(root,article){
 // A legacy named target has no destination. URL(null,base) used to
 // turn it into a live link to a fictitious /archives/null story.
 // Retain the named target, its text, and any images on broken links.
+// The first-reply repair and the X expander can insert fresh links after
+// the first cleanup. Discard verified sales destinations, not the message,
+// ordinary source links or the reader's pictures.
+function stripRestoredOffers(root){
+  const candidates='a[href*="amazon" i],a[href*="amzn." i],a[href*="rakuten.co.jp" i]';
+  for(const a of root.querySelectorAll(candidates)){
+    const owner=a.closest('[data-reader-post],.t_b,.x-static-text,.site-feedback-body,[data-required-reply="1"],.resBody,.res_body');
+    if(!owner||a.querySelector('img,video,iframe,audio,svg,picture,.prepared-video,[data-reader-post]'))continue;
+    let u;
+    try{u=new URL(a.href)}catch{continue}
+    const h=u.hostname.replace(/^www\./,'');
+    const tagged=/^amazon\.(?:co\.jp|com)$/.test(h)&&
+      ([...u.searchParams.keys()].some(k=>/^(?:tag|ascsubtag|linkCode)$/i.test(k))||
+        /^\/(?:o|exec\/obidos)\/ASIN\/[\da-z]{10}\/[\w-]+-\d\d(?:\/|$)/i.test(u.pathname));
+    if(!tagged&&!/^(?:link\.amazon|amzn\.to|amzn\.asia|(?:hb\.afl|affiliate)\.rakuten\.co\.jp)$/.test(h))continue;
+    const label=a.textContent.trim();
+    const raw=/^https?:\/\/(?:www\.)?(?:link\.amazon|amzn\.to|amzn\.asia|amazon\.(?:co\.jp|com)|(?:hb\.afl|affiliate)\.rakuten\.co\.jp|t\.co)\/\S+$/i.test(label);
+    if(!label||raw&&!owner.closest('.site-feedback-card')&&owner.textContent.trim()!==label)a.remove();
+    else a.replaceWith(...a.childNodes);
+  }
+}
+
+function isReaderStoreCitation(a){
+  if(!a.closest('[data-reader-post],.site-feedback-body')||a.children.length||
+     a.closest('[rel~="sponsored" i],.ads,.affiliate,[data-ad]'))return false;
+  try{
+    const u=new URL(a.href);
+    if(u.protocol!=='https:'||u.port||u.username||u.password||u.hash)return false;
+    if(u.hostname==='search.rakuten.co.jp'&&a.textContent.trim()===a.href)
+      return /^\/search\/(?:event|mall)\/[^/]+\/?$/.test(u.pathname)&&(!u.search||/^\?ev=\d{1,6}$/.test(u.search));
+    return /^(?:www\.)?amazon\.co\.jp$/.test(u.hostname)&&!u.search&&
+      /^\/dp\/[0-9A-Z]{10}\/?$/.test(u.pathname)&&!!a.textContent.trim()&&
+      !/(?:割引|購入|注文|セール|クーポン|こちら|今すぐ|最安|予約|特価|還元|買う|ポイント)/.test(a.textContent);
+  }catch{return false}
+}
+
 function cleanStoredArticleLinks(root,base){
   for(const a of root.querySelectorAll('a[href]')){
     const raw=a.getAttribute('href').trim();
@@ -1282,10 +1318,49 @@ function xStatusId(url) {
   }catch{return '';}
 }
 
+// Blockquotes automatically close a paragraph. Some publishers end the
+// numbered paragraph with the same bare URL and put the embed just outside.
+// Require a direct continuation and the same post, never cross another reply.
+function joinDetachedReaderQuotes(root,storedOnly=false){
+  for(const quote of root.querySelectorAll('[data-reader-post] + :is(blockquote,.x-static-card)')){
+    const post=quote.previousElementSibling;
+    const scope=readerMediaOwner(quote);
+    if(storedOnly&&!quote.matches('.x-static-card'))continue;
+    if(!post.matches('div,section,article,p')||
+       (scope&&!(scope===root&&scope.matches('[data-required-reply="1"]:not([data-reader-post],.site-feedback-card)'))&&
+        !(scope===post.parentElement&&scope.matches('[data-raw-first-reply="1"]')))||
+       quote.closest('.site-feedback-section')||quote.querySelector('[data-reader-post],[data-reader-head]'))continue;
+    if(quote.matches('blockquote')&&!quote.matches('.twitter-tweet,[data-x-embed-preserve="1"]'))continue;
+    const id=xStatusId(quote.dataset.xStaticUrl||quote.querySelector(':scope > a:last-child')?.href);
+    const p=quote.querySelector(':scope > p');
+    if(!id||!p?.textContent.trim()||xStatusId(p.textContent.trim())===id)continue;
+    let n=quote.previousSibling;
+    while(n&&(n.nodeType===8||n.nodeType===3&&!n.data.trim()))n=n.previousSibling;
+    if(n!==post)continue;
+    const link=[...post.querySelectorAll('a[href]')].at(-1);
+    const old=link?.closest('.x-static-card');
+    if(!link||xStatusId(link.href)!==id||readerMediaOwner(link)!==post||
+       (old&&!old.matches('.x-static-fallback')))continue;
+    const anchor=old||link;
+    const label=old?.querySelector(':scope>p')?.textContent||link.textContent;
+    if(/\s/.test(label.trim())||xStatusId(label.trim())!==id||anchor.querySelector('img,video,iframe,.prepared-video,.prepared-image-fallback'))continue;
+    const trailing=document.createRange();trailing.selectNodeContents(post);trailing.setStartAfter(anchor);
+    const after=trailing.cloneContents();
+    if(after.textContent.trim()||after.querySelector('img,picture,video,iframe,blockquote,.prepared-video,hr'))continue;
+    // On a paragraph, readerMediaMarkup converts the container to a div
+    // once the native quotation has become a static block.
+    // Never place a block inside the original link's strong/span wrappers.
+    if(anchor.dataset.requiredMedia==='1')quote.dataset.requiredMedia='1';
+    anchor.remove();
+    post.append(quote);
+  }
+}
+
 // The last *own* permalink carries a native embed's publication date.
 // Other links in its paragraph can point to the same third-party status
 // from many distinct posts. Keep a single representation per reply.
 function dedupeReaderStatuses(root,scoped){
+  joinDetachedReaderQuotes(root,true);
   const seen=new Map();
   const selector='.x-static-card,[data-tweet-id],blockquote.twitter-tweet,[data-x-embed-preserve="1"]';
   for(const card of root.querySelectorAll(selector)){
@@ -1672,6 +1747,70 @@ function preserveReaderPause(video){
   video.addEventListener('seeked',remember);
 }
 
+// These two publishers put a square still with a play glyph immediately
+// after the MP4. A normal photo in the same reply is not a movie poster.
+function readerHasPlayGlyph(image){
+  if(image.naturalWidth<180||image.naturalWidth!==image.naturalHeight)return false;
+  try{
+    const canvas=image.ownerDocument.createElement('canvas');
+    canvas.width=canvas.height=100;
+    const ctx=canvas.getContext('2d');
+    ctx.drawImage(image,0,0,100,100);
+    const pixels=ctx.getImageData(36,36,28,28).data;
+    let light=0,triangle=0,dark=0,disc=0;
+    for(let r=0;r<28;r++)for(let c=0;c<28;c++){
+      const x=c-13.5,y=Math.abs(r-13.5),p=(r*28+c)*4;
+      if(x>=-3&&y<(8.5-x)/2-1){
+        triangle++;
+        if(Math.min(pixels[p],pixels[p+1],pixels[p+2],pixels[p+3])>218)light++;
+      }else if(x*x+y*y<=110.25&&(x<=-5||y>(10.5-x)/2+1)){
+        disc++;
+        if(pixels[p+3]>245&&Math.max(pixels[p],pixels[p+1],pixels[p+2])<163)dark++;
+      }
+    }
+    return light>=triangle*.95&&dark>=disc*.92;
+  }catch{return false;}
+}
+
+function pairReaderClip(card,record,article){
+  if(!record||record.kind==='audio'||record.poster||record.directOnly||
+     !card.querySelector(':scope > .prepared-video-play')||card.querySelector('img,video'))return;
+  let host;
+  try{host=new URL(article.url||article.original_url).hostname.replace(/^www\./,'');}catch{return;}
+  if(host!=='negisoku.com'&&host!=='inutomo11.com')return;
+  if(record.url&&!/^https:\/\/(?:video\.twimg\.com|i\.imgur\.com)\/[^?#]+\.mp4(?:[?#]|$)/i.test(record.url))return;
+  const owner=readerMediaOwner(card);
+  if(owner?.matches('.site-feedback-card'))return;
+  if(!owner){
+    // Some posts end just before the publisher's own movie link and still.
+    // Keep these siblings in place. Never move them into a guessed reply.
+    const link=card.previousElementSibling;
+    if(card.closest('blockquote,aside,nav,.site-feedback-section,[data-reader-post]')||
+       !link?.matches('a[data-direct-video-preserve="1"]')||
+       readerVideoTarget(link.href)?.key!==card.dataset.videoKey)return;
+  }
+  const after=()=>{
+    let node=card.nextSibling;
+    while(node?.nodeType===3&&!node.textContent.trim())node=node.nextSibling;
+    return node?.nodeType===1?node:null;
+  };
+  const photo=after();
+  const image=photo?.matches('img')?photo:
+    photo?.matches('a')&&!photo.textContent.trim()&&photo.children.length===1?photo.querySelector(':scope > img'):null;
+  if(!image||readerMediaOwner(image)!==owner||image.dataset.preparedGif||
+     !/^\/prepared\/assets\/[0-9a-f]{64}\.jpe?g$/i.test(readerPhotoSource(image)))return;
+  const pair=()=>{
+    if(after()!==photo||!card.querySelector('.prepared-video-play')||
+       !readerHasPlayGlyph(image))return;
+    const shell=card.ownerDocument.createElement('span');
+    shell.className='reader-clip-preview';
+    card.before(shell);
+    shell.append(card,photo);
+  };
+  if(image.complete)pair();
+  else image.addEventListener('load',pair,{once:true});
+}
+
 function bindReaderVideos(root,article){
   restoreParagraphClips(root);
   const bindings=new WeakMap(),byKey=new Map(),clips=new Map(),players=new Map();
@@ -1730,6 +1869,9 @@ function bindReaderVideos(root,article){
          readerVideoTarget(record.url)?.href===media.href){
       a.hidden=true;a.classList.add('reader-repeated-video-url');
     }
+  }
+  for(const card of root.querySelectorAll('.prepared-video[data-video-key]')){
+    pairReaderClip(card,bindings.get(card),article);
   }
   return bindings;
 }

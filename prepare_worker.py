@@ -1110,6 +1110,20 @@ def _prepare_claimed_job(browser, job):
     return True
 
 
+def _publisher_issues(discovery):
+    issues = []
+    total = int(discovery.get('feedTotal') or 0)
+    for item in (discovery.get('publisherIssues') or [])[:total+2]:
+        if not isinstance(item, dict):
+            continue
+        source, channel, reason = (item.get(k) for k in ('source','channel','reason'))
+        if (type(source) is int and 1 <= source <= total and channel in ('rss','listing')
+                and isinstance(reason, str) and re.fullmatch(
+                    r'(?:fetch|timeout|tls|redirect|parked|empty|stale|no_articles|(?:http|upstream)_[45][0-9]{2})', reason)):
+            issues.append(dict(source=source, channel=channel, reason=reason))
+    return issues
+
+
 def run():
     def _graceful_stop(signum, frame):
         _selenium_log('SELENIUM_END',article='worker-shutdown',operation='signal',signal=int(signum),active=SELENIUM_ACTIVE_COUNT)
@@ -1159,6 +1173,8 @@ def run():
                         'core_ok':core_ok,'core_total':core_total,'feed_ok':feed_ok,'feed_total':feed_total,
                         'core_stale':int(discovery.get('coreStale') or 0),
                         'feed_excluded':int(discovery.get('feedExcluded') or 0),
+                        'feed_parsed':int(discovery.get('feedParsed',feed_ok) or 0),
+                        'publisher_issues':_publisher_issues(discovery),
                         'listing_total':int(discovery.get('listingTotal') or 0),
                         'listing_ok':int(discovery.get('listingOk') or 0),
                         'listing_stale':int(discovery.get('listingStale') or 0),

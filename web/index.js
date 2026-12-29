@@ -447,7 +447,22 @@ async function fetchDecoded(url, opts={}) {
       redirect: "follow",
       signal: controller.signal
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if(!res.ok){
+      const error=new Error('HTTP '+res.status);
+      if(opts.discovery){
+        error.discoveryCode='http_'+res.status;
+        if(res.status===502&&/^application\/json\b/i.test(res.headers.get('content-type')||'')){
+          try{
+            const detail=String((await res.json()).error||'').slice(0,512);
+            const upstream=detail.match(/^upstream HTTP ([45]\d\d)$/);
+            if(upstream)error.discoveryCode='upstream_'+upstream[1];
+            else if(/\b(?:timed out|timeout)\b/i.test(detail))error.discoveryCode='timeout';
+            else if(/\b(?:ssl|tls)\b|certificate_verify_failed/i.test(detail))error.discoveryCode='tls';
+          }catch{}
+        }
+      }
+      throw error;
+    }
     const buffer = await res.arrayBuffer();
     return {
       text: decodeBuffer(buffer, res.headers.get("content-type") || ""),
@@ -2004,9 +2019,37 @@ function parsePublisherListing(html,cfg,finalUrl,now=Date.now()) {
   }
   return items;
 }
+// Keep just the registered position and a reason code. Never store proxy
+// messages, redirected URLs or page bodies in the discovery health record.
+function publisherRoute(cfg,response){
+  const expected=publisherHome(cfg);
+  let end;
+  try{end=new URL(response.finalUrl||cfg.url);}catch{return 'redirect';}
+  const host=u=>u.hostname.toLowerCase().replace(/^www\./,'');
+  if(!/^https?:$/.test(end.protocol)||end.username||end.password||end.port||
+     !(host(end)===host(expected)||(host(expected)==='kasegeru.blog.jp'&&host(end)==='kasemato.net'))||
+     !end.pathname.startsWith(expected.pathname))return 'redirect';
+  const lead=response.text.slice(0,8192);
+  if(/(?:router\.parklogic\.com|parkingcrew\.net)\//i.test(lead)&&
+     /<title[^>]*>\s*(?:Redirecting\b|Domain (?:Parking|For Sale))/i.test(lead))return 'parked';
+  return '';
+}
+
+function discoveryIssue(result){
+  if(result?.status==='fulfilled'){
+    if(result.value.issue)return result.value.issue;
+    if(!result.value.items.length)return 'empty';
+    return result.value.stale?'stale':'';
+  }
+  const e=result?.reason;
+  return e?.name==='AbortError'?'timeout':e?.discoveryCode||'fetch';
+}
+
 async function fetchPublisherListing(cfg) {
   const url=publisherHome(cfg).href;
-  const x=await fetchDecoded(url,{timeout:8000,cache:'no-cache'});
+  const x=await fetchDecoded(url,{timeout:8000,cache:'no-cache',discovery:true});
+  const issue=publisherRoute(cfg,x);
+  if(issue)return {items:[],issue};
   const items=parsePublisherListing(x.text,cfg,x.finalUrl||url);
   return {items,stale:x.stale};
 }
@@ -2015,9 +2058,10 @@ async function fetchHighUpdateFeeds(cursor=null) {
   // Raspberry Pi版では数十RSSを一斉にTLS接続すると失敗しやすい。
   // 既存のpoolを使い、一覧と合計で最大4本ずつ取得する。
   const tasks = HIGH_UPDATE_FEEDS.map(cfg => async () => {
-    const x = await fetchDecoded(cfg.url, {timeout: 45000, cache: "no-cache"});
+    const x = await fetchDecoded(cfg.url, {timeout:45000, cache:'no-cache', discovery:true});
+    const issue=publisherRoute(cfg,x);
+    if(issue)return {items:[],issue};
     const items = parseFeed(x.text, cfg, x.finalUrl || cfg.url);
-    if (!items.length) throw new Error(`empty feed: ${cfg.name}`);
     return {items,stale:x.stale};
   });
   const feedCount=tasks.length;
@@ -2029,7 +2073,13 @@ async function fetchHighUpdateFeeds(cursor=null) {
   }
   const responses=await runPool(tasks,FEED_CONCURRENCY);
   const feeds=discoveryResult(responses.slice(0,feedCount));
-  return {...feeds,listing:discoveryResult(responses.slice(feedCount))};
+  const issues=[];
+  responses.forEach((result,n)=>{
+    const reason=discoveryIssue(result);
+    if(reason)issues.push({source:n<feedCount?n+1:(cursor+n-feedCount)%feedCount+1,
+      channel:n<feedCount?'rss':'listing',reason});
+  });
+  return {...feeds,issues,listing:discoveryResult(responses.slice(feedCount))};
 }
 
 // A feed is a discovery hint, not an arbitrary URL queue. In particular,
@@ -2056,6 +2106,13 @@ async function fetchFullFastSet(cursor=null) {
   // v0.1.46まではコメントに反して直列awaitだったため、遅い側の待ち時間が加算されていた。
   const [core,direct] = await Promise.all([fetchFastCore(),fetchHighUpdateFeeds(cursor)]);
   const fresh=eligibleFeedArticles(direct.items);
+  // An expired or unrelated feed must not authorize removing articles.
+  const usable=new Set(fresh.map(row=>row.source));
+  const issues=direct.issues.slice();
+  const failed=new Set(issues.filter(x=>x.channel==='rss').map(x=>x.source));
+  HIGH_UPDATE_FEEDS.forEach((cfg,i)=>{
+    if(!failed.has(i+1)&&!usable.has(cfg.name))issues.push({source:i+1,channel:'rss',reason:'no_articles'});
+  });
   return {
     feedExcluded:direct.items.length-fresh.length,
     items: keepAllowedMatomeItems(mergeItems([core.items, fresh, direct.listing.items])),
@@ -2066,7 +2123,9 @@ async function fetchFullFastSet(cursor=null) {
     coreStale: core.stale,
     feedStale: direct.stale,
     coreTotal: core.total,
-    feedOk: direct.ok,
+    feedParsed:direct.ok,
+    feedOk:direct.total-issues.filter(x=>x.channel==='rss').length,
+    publisherIssues:issues,
     feedTotal: direct.total
   };
 }

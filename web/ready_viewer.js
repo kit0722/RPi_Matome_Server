@@ -1910,6 +1910,7 @@ function stripItsokuLeadMetaDisplay(root){
 }
 
 function stripDisplayChrome(root,base=requestedUrl){
+  stripRestoredOffers(root);
   const clean=s=>String(s||'').replace(/\s+/g,' ').trim();
   const mediaSel='img,video,audio,iframe,.youtube-inline-card,.prepared-video,.x-static-card,.instagram-static-card,[data-instagram-post-url]';
   const protectedContentSel=articleParts.protectedSelector;
@@ -1930,7 +1931,7 @@ function stripDisplayChrome(root,base=requestedUrl){
     }
   }
   for(const a of [...root.querySelectorAll('a[href]')]){
-    if(affiliate.test(a.href||''))articleParts.remove(root,a);
+    if(affiliate.test(a.href||'')&&!isReaderStoreCitation(a))articleParts.remove(root,a);
   }
   // Remove standalone promotional image cards that survive without a plain sponsor label.
   for (const img of [...root.querySelectorAll('img')]) {
@@ -2536,6 +2537,15 @@ async function loadPreparedArticle() {
       video.className='prepared-video-player';
       video.controls=true;video.muted=true;video.defaultMuted=true;video.preload='metadata';video.setAttribute('playsinline','');video.playsInline=true;
       if(record?.poster)video.poster=record.poster;
+      const pair=card.parentElement;
+      if(pair?.classList.contains('reader-clip-preview')){
+        const still=pair.querySelector('img');
+        if(still){
+          // Use exactly this frame once. The source and retry stay with the player.
+          video.poster=still.currentSrc||still.src;
+          pair.replaceWith(card);
+        }
+      }
       const proxy='/api/video-stream?article='+encodeURIComponent(requestedUrl)+'&key='+encodeURIComponent(card.dataset.videoKey)+'&retry='+Date.now();
       const direct=httpVideoCandidates(record);
       const isXVideo=!!record?.tweet_id || /^twimg:/.test(record?.key||'') || direct.some(u=>{try{return new URL(u).hostname==='video.twimg.com';}catch{return false;}});

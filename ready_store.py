@@ -14,7 +14,7 @@ import time
 import unicodedata
 import uuid
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from html.parser import HTMLParser
 
@@ -191,6 +191,14 @@ def _story_hash(value):
     return hashlib.sha256(value.encode()).hexdigest()[:24]
 
 
+def _lost_media(warning):
+    # A known photo or movie in a later reply is still article content.
+    # Optional link previews and poster errors remain separate diagnostics.
+    return (isinstance(warning, dict) and warning.get('completed') is False and
+            (warning.get('required_reply') or
+             warning.get('media_type') in ('image', 'gif', 'x-image', 'x-video', 'video')))
+
+
 class _StoryText(HTMLParser):
     """One pass over inert, prepared markup. A video poster is not a second photo."""
     HIDDEN = re.compile(r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b', re.I)
@@ -209,6 +217,12 @@ class _StoryText(HTMLParser):
         self.legacy_units = 0
 
     def handle_starttag(self, tag, attrs):
+        if not attrs and tag in ('br', 'div', 'span', 'p', 'b', 'strong'):
+            if not self.suppressed and tag in self.BLOCK:
+                self.parts.append('\n')
+            if tag != 'br':
+                self.stack.append((tag, False, None, False))
+            return {}, frozenset(), False
         a = dict(attrs)
         cls = set((a.get('class') or '').split())
         style = a.get('style')
@@ -218,7 +232,7 @@ class _StoryText(HTMLParser):
         if 'site-feedback-card' in cls:
             self.comments += 1
         if not self.suppressed and not invisible:
-            if tag in ('video','audio','svg','canvas') or cls & {'prepared-video','youtube-inline-card'}:
+            if tag in ('video','audio','svg','canvas') or 'prepared-video' in cls or 'youtube-inline-card' in cls:
                 self.visual = True
             if tag == 'img':
                 path = a.get('data-prepared-gif') or a.get('src')
@@ -239,7 +253,7 @@ class _StoryText(HTMLParser):
             if tag in self.BLOCK:
                 self.parts.append('\n')
         if tag not in self.VOID:
-            skip = bool(invisible or cls & self.IGNORE or 'data-reader-head' in a)
+            skip = bool(invisible or not self.IGNORE.isdisjoint(cls) or 'data-reader-head' in a)
             # Capture short replies separately. Counting text lines alone
             # favors long quotations and misses terse discussions.
             start = len(self.parts) if not skip and not self.suppressed and (
@@ -252,18 +266,21 @@ class _StoryText(HTMLParser):
     def handle_endtag(self, tag):
         if tag in self.VOID:
             return
-        for index in range(len(self.stack) - 1, -1, -1):
-            if tag == self.stack[index][0]:
-                for _ in range(len(self.stack) - index):
-                    _, skipped, start, _ = self.stack.pop()
-                    self.suppressed -= skipped
-                    if start is not None:
-                        text = unicodedata.normalize('NFKC', ''.join(self.parts[start:])).casefold()
-                        text = re.sub(r'https?://[^\s<>]+|>>\s*\d{1,6}', '', text)
-                        text = re.sub(r'[\W_]+', '', text)
-                        if len(text)>=5 and len(set(text))>=4:
-                            self.post_bodies.add(_story_hash(text))
-                break
+        # Well-formed articles usually close the top element. Retain
+        # HTML recovery semantics for an unmatched or misnested tag.
+        index = len(self.stack) - 1
+        while index >= 0 and self.stack[index][0] != tag:
+            index -= 1
+        if index >= 0:
+            while len(self.stack) > index:
+                _, skipped, start, _ = self.stack.pop()
+                self.suppressed -= skipped
+                if start is not None:
+                    text = unicodedata.normalize('NFKC', ''.join(self.parts[start:])).casefold()
+                    text = re.sub(r'https?://[^\s<>]+|>>\s*\d{1,6}', '', text)
+                    text = re.sub(r'[\W_]+', '', text)
+                    if len(text)>=5 and len(set(text))>=4:
+                        self.post_bodies.add(_story_hash(text))
         if not self.suppressed and tag in self.BLOCK:
             self.parts.append('\n')
 
@@ -336,8 +353,7 @@ class _StoryText(HTMLParser):
         if (host == 'alfalfalfa.com' and quality and
                 re.fullmatch(r'alfalfalfa\.com/articles/\d+\.html', endpoint)):
             address = endpoint
-        required_failed = any(isinstance(w,dict) and w.get('completed') is False and w.get('required_reply')
-                              for w in snapshot.get('warnings') or ())
+        required_failed = any(_lost_media(w) for w in snapshot.get('warnings') or ())
         return dict(address=_story_hash(address), host=host, ambiguous=ambiguous, thread=thread,
                     posted=sorted(self.post_bodies)[:48], times=sorted(self.stamps)[:48], required_failed=required_failed,
                     title=title, exact=exact, words=words,
@@ -2182,8 +2198,8 @@ class ReadyStore:
                 depth = len(self.stack)
                 if invisible and not self.hidden and tag not in self.VOID:
                     self.hidden = depth
-                if tag in ('script','iframe','object','embed','base','link','meta') or any(
-                        k.startswith('on') or k in ('srcdoc','ping','background') for k in attrs):
+                if tag in ('script','iframe','object','embed','base','link','meta') or (attrs and any(
+                        k.startswith('on') or k in ('srcdoc','ping','background') for k in attrs)):
                     raise ValueError('active/unprepared element: '+tag)
                 if not attrs and tag not in ('video','audio','svg','canvas'):
                     return
@@ -2266,7 +2282,7 @@ class ReadyStore:
             if evidence['missing']:
                 raise ValueError('記事品質: 本文の画像を取得できません')
             for warning in snapshot.get('warnings') or ():
-                if isinstance(warning,dict) and warning.get('completed') is False and warning.get('required_reply'):
+                if _lost_media(warning):
                     raise ValueError('記事品質: 必須メディア未完了 ('+str(warning.get('media_type','image'))[:40]+')')
         stats = snapshot.get('comment_stats') or {}
         if stats.get('kind')=='structured' and not (stats.get('verified',stats.get('expected')) ==
@@ -2898,9 +2914,19 @@ class ReadyStore:
             raise ValueError('inconsistent asset size')
         return info.st_size
 
-    def app_cache_info(self, url):
+    def app_article(self, url):
+        """One request-scoped connection, two independent reads.
+
+        Do not hold a transaction over file I/O. If a writer publishes a
+        different revision between reads the HTTP handler must still see it.
+        """
+        with self.connect() as reader:
+            body = self.article(url, _reader=reader)
+            return body, self.app_cache_info(url, _reader=reader) if body else None
+
+    def app_cache_info(self, url, *, _reader=None):
         """Return exact prepared asset inventory for one completed article."""
-        with self.connect() as c:
+        with (self.connect() if _reader is None else nullcontext(_reader)) as c:
             row=c.execute("""SELECT url,ready_time,body_file,assets,revision,thumb,state FROM articles WHERE url=?
               AND schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
               AND (state='ready' OR state IN ('retry','preparing') OR (state='retired' AND (view_until>? OR url IN (SELECT url FROM article_owners))))""",(url,VIEW_SCHEMA_MIN,time.time())).fetchone()
@@ -2946,10 +2972,10 @@ class ReadyStore:
             'videos_cached':False,
         }
 
-    def article(self, url, *, _recheck=True):
+    def article(self, url, *, _recheck=True, _reader=None):
         # Fast path: reading an already-prepared article must never wait for a DB write.
         # The viewer renews the lease asynchronously after first paint.
-        with self.connect() as c:
+        with (self.connect() if _reader is None else nullcontext(_reader)) as c:
             row=c.execute("""SELECT body_file,revision,state FROM articles WHERE url=?
               AND body_file IS NOT NULL AND ready_time IS NOT NULL
               AND (state='ready' OR state IN ('retry','preparing') OR (state='retired' AND (view_until>? OR url IN (SELECT url FROM article_owners))))
@@ -2983,7 +3009,7 @@ class ReadyStore:
             if _recheck and value.get('revision') and value['revision']!=row['revision']:
                 # Retry a concurrent change once; the existing HTTP conflict
                 # and reconciliation path still handles a stale index.
-                return self.article(url, _recheck=False)
+                return self.article(url, _recheck=False, _reader=_reader)
             value['html']=restore_image_fallbacks(value['html'])
             with self._article_cache_lock:
                 # Reuse is bounded to two filenames per URL. Drop stale entries for this slot.
@@ -2999,7 +3025,7 @@ class ReadyStore:
                                     observed=(row['body_file'],row['revision']))
                     if fault is not None:
                         return None
-                return self.article(url, _recheck=False)
+                return self.article(url, _recheck=False, _reader=_reader)
             return None
 
     def lease(self,url):

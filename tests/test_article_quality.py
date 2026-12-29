@@ -706,6 +706,18 @@ class ArticleQuality(unittest.TestCase):
         self.publish(self.a,markup,quality=dict(reader_comments=1),comment_stats=dict(stats,verified=1))
         self.assertEqual(self.db.completed_count(),1)
 
+    def test_later_media_are_required_but_a_poster_cannot_replace_the_movie(self):
+        self.queue(self.a)
+        self.db.next_job()
+        for kind in ('image','gif','x-image','x-video','video'):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError,'メディア未完了'):
+                self.publish(self.a, warnings=[dict(completed=False, required_reply=False, media_type=kind)],
+                             quality=dict(reader_comments=0))
+            self.assertEqual(self.db.completed_count(),0)
+        self.publish(self.a, warnings=[dict(completed=False, required_reply=False, media_type='video-poster')],
+                     quality=dict(reader_comments=0))
+        self.assertEqual(self.db.completed_count(),1)
+
     def test_fallback_and_unresolved_required_media_are_retryable(self):
         self.queue(self.a)
         self.db.next_job()
@@ -1262,6 +1274,16 @@ class ArticleMediaQuality(unittest.TestCase):
         self.assertIs(raised.exception.__cause__,raised.exception.original)
         self.server.get_cached_or_fetch.assert_called_once_with('https://example.test/article',force=True,timeout=25)
         self.server.invalidate_cache.assert_not_called()
+
+    def test_discovery_diagnostics_are_bounded_and_exclude_raw_urls(self):
+        health = self.worker['_publisher_issues']
+        issue = dict(source=23, channel='rss', reason='upstream_404')
+        items = [{**issue,'url':'https://example.test'}, None, {**issue,'source':0},
+                 {**issue,'source':True},{**issue,'source':68}, {**issue,'channel':'unknown'},
+                 {**issue,'reason':'upstream_403 https://example.test'}]
+        self.assertEqual(health(dict(feedTotal=67, publisherIssues=items)), [issue])
+        self.assertEqual(health({}), [])
+        self.assertEqual(len(health(dict(feedTotal=67, publisherIssues=[issue]*80))), 69)
 
     def test_listing_rotation_is_scoped_to_worker_discovery(self):
         from unittest.mock import Mock
