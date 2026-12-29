@@ -423,6 +423,13 @@ html.mobile-ui .content > * {
   content-visibility: auto;
   contain-intrinsic-size: auto 96px;
 }
+/* The first viewport must be laid out in the commit that reveals the
+   story. Otherwise even a short post can paint as empty 96px boxes
+   for a frame and its video button jumps when the text becomes visible.
+   Keep the later posts on the existing off-screen fast path. */
+html.mobile-ui .content > :nth-child(-n+12) {
+  content-visibility: visible;
+}
 /* Let WebKit lay out intrinsic media before scrolling or computing the
    GIF viewport ratio. Keep lazy loading and the long text fast path. */
 html.mobile-ui .content img,

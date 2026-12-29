@@ -1258,12 +1258,21 @@ function sourceHeadline(doc,title,url,source){
     return readerHeadline(heading,source,url,site);
   return current;
 }
+function readerDigestTitle(value,url){
+  let page;
+  try{page=new URL(url);}catch{return '';}
+  if(!/^(?:www\.)?alfalfalfa\.com$/.test(page.hostname))return '';
+  const title=readerHeadline(value,'アルファルファモザイク',url);
+  return title.match(/^(.+?)\s*【(?:summary|HotEntry|BestTag|BestEntry|HotComment)】$/i)?.[1]?.trim()||'';
+}
 function readerDisplayHeadline(hint,prepared,source,url){
   const title=readerHeadline(prepared,source,url);
   const list=readerHeadline(hint,source,url);
   if(!list||readerTitleKey(list)===readerTitleKey(source))return title||list||'記事';
   if(title){
     const key=readerTitleKey(list),full=readerTitleKey(title);
+    const linked=readerDigestTitle(list,url);
+    if(linked&&readerTitleKey(linked)===full)return title;
     const prefix=key.replace(/(?:\.{3}|…)+$/,'');
     if(prefix!==key&&prefix.length>=8&&full.startsWith(prefix))return title;
   }

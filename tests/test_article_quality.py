@@ -998,6 +998,52 @@ class ArticleMediaQuality(unittest.TestCase):
             else:
                 check(b.getvalue(),'image/png',external=True)
 
+    def test_reader_supplement_refresh_is_same_article_and_limited_to_known_routes(self):
+        policy=self.worker['_feedback_dependency']
+        main='https://alfalfalfa.com/articles/25.html'
+        api='https://alfalfalfa.com/archives/25/comment.json?p='
+        for n in (1,2,10,11):
+            self.assertTrue(policy(api+str(n),main))
+        self.assertTrue(policy('https://alfalfalfa.com/articles/41.html',main))
+        self.assertTrue(policy('http://onecall2ch.com/archives/5/comment.json?p=2','http://onecall2ch.com/archives/5.html'))
+        self.assertTrue(policy('https://crx7601.com/comments/12/','https://crx7601.com/archives/12/'))
+        self.assertTrue(policy('https://waranote.livedoor.biz/lite/archives/34/comments/1408642/?p=12',
+                               'https://waranote.livedoor.biz/archives/34.html'))
+        for address in (api+'0',api+'12',api+'1&n=2',api+'1#foo',api.replace('/25/','/22/')+'1',
+                        api.replace('https:','http:')+'1',api.replace('.com/','.com:443/')+'1',
+                        api.replace('://','://user@')+'1',api.replace('alfalfalfa','example')+'1',
+                        'https://alfalfalfa.com/articles/41.html?test=1',main,'https://[bad'):
+            self.assertFalse(policy(address,main))
+        self.assertFalse(policy('https://example.test/archives/7/comment.json?p=1','https://example.test/archives/7.html'))
+
+    def test_worker_reader_proxy_shares_a_concurrent_fetch_without_reclassifying_stale(self):
+        import urllib.parse
+        from unittest.mock import Mock
+        api='https://toushichannel.net/archives/23/comment.json?p=1'
+        self.server.get_meta.return_value=None
+        self.server.FEED_HINT_RE.search.return_value=None
+        for ref,expected,state,response in [('23',True,'HIT','FRESH'),('30',False,'HIT','HIT'),
+                                            ('23',True,'STALE','STALE'),('23',True,'MISS','MISS')]:
+            h=Mock()
+            h.wfile=io.BytesIO()
+            self.server.get_cached_or_fetch.return_value=(b'{}',{'content_type':'application/json'},state)
+            query=urllib.parse.urlencode(dict(force='1',url=api,referer='https://toushichannel.net/archives/'+ref+'.html'))
+            self.worker['PreparationHandler'].api_proxy(h,urllib.parse.urlsplit('/api/proxy?'+query))
+            self.assertEqual(self.server.get_cached_or_fetch.call_args.kwargs['force'],expected)
+            h.send_header.assert_any_call('X-RPi-Cache',response)
+            self.assertEqual(h.wfile.getvalue(),b'{}')
+            h._json.assert_not_called()
+        self.assertEqual(self.server.get_cached_or_fetch.call_count,4)
+
+    def test_only_reprepared_articles_request_fresh_reader_dependencies(self):
+        from unittest.mock import Mock
+        browser=Mock()
+        article=dict(link='https://ayacnews2nd.com/archives/10.html',source='例')
+        for retry in (False,True):
+            self.worker['Browser'].prepare(browser,dict(article,_force_article_refresh=retry))
+            self.assertEqual('&refreshFeedback=1' in browser.run.call_args.args[0],retry)
+        self.assertEqual(browser.run.call_count,2)
+
     def test_refresh_outage_leaves_last_good_raw_in_place(self):
         self.server.get_cached_or_fetch.side_effect=TimeoutError('origin')
         with self.assertRaises(self.worker['PreparationStageError']) as raised:

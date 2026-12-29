@@ -1748,6 +1748,16 @@ async function main(){
     const recovered={...article,html:'<div data-reader-head="1" data-reader-number="1">1: 山</div>'+
         '<div data-reader-post="1">本文の最初<br>'+link+'<br>'+link+'<br>本文の最後</div>',videos:[]};
     await stub(screen,recovered,log);
+    if(!stale)await screen.addInitScript(()=>{
+      const observer=new MutationObserver(()=>{
+        const area=document.querySelector('#content');
+        if(!area?.querySelector('.prepared-video-play'))return;
+        observer.disconnect();
+        const text=area.innerText;
+        window.__clipFirstLayout=text.includes('本文の最初')&&text.includes('本文の最後');
+      });
+      observer.observe(document,{childList:true,subtree:true});
+    });
     if(stale)await screen.route('**/article_layout.js*',r=>r.fulfill({contentType:'text/javascript',
       body:fs.readFileSync(path.join(web,'article_layout.js'),'utf8')+'\nwindow.bindReaderVideos=undefined;\nwindow.readerVideoTarget=undefined;'}));
     await screen.goto(server+'/reader.html?url='+encodeURIComponent(source)+'&rev=qa');
@@ -1764,6 +1774,8 @@ async function main(){
         v?v.preload==='none'&&v.muted:!el.querySelector('video')];
     });
     assert.deepEqual(result,[1,src,true,true]);
+    if(!stale)assert.equal(await screen.evaluate(()=>window.__clipFirstLayout),true,
+      'the first committed video frame must include the preceding and following text');
     await screen.close();
   };
   await savedClip(false);
@@ -1771,8 +1783,116 @@ async function main(){
   await savedClip(true);
   passed('PASS cached layout still binds one muted no-preload fallback in the Pi viewer');
   assert.deepEqual(log.errors,[]);assert.equal(log.external,0);
-  assert.equal(completed.size,86,'article quality check count');
-  console.log('PASS ARTICLE_QUALITY 86');
+  await start();
+  const publicLoop=await p.evaluate(async()=>{
+    const section=n=>'<li class="comment-set" id="comment-'+n+'"><ul class="comment-info">'+
+      '<li class="comment-author">'+n+'. 投稿者</li><li class="comment-date">2026年12月28日 07:12</li>'+
+      '<li class="comment-body">同じ文</li></ul></li>';
+    const entry=(no,body='同じ文')=>({id:String(700+no),no:String(no),num:String(no),author:'読者',
+      datetime:'2026年12月28日 07:12',body_exclude_reply_no:body});
+    const data=async(mode='ok')=>{
+      const host=mode==='foreign'?'other.test':'alfalfalfa.com';
+      const root='https://'+host+'/articles/123.html',calls=[];
+      const h='<script>var ld_blog_vars = { provider_name : "livedoor", url : "https://'+host+'/", articles : [ { id : "'+
+        (mode==='wrong'?'333':'123')+'" } ] };</script>'+
+        '<ol id="ld_blog_article_comment_entries">'+section(4)+section(3)+'</ol>'+
+        '<div id="ld_blog_article_comment_pager">'+(mode==='ok'?
+        '<div id="ld_blog_article_comment_pager_link"><script>document.write(\'<a href="#" onclick="comment_loader.next()">もっと読む</a>\')</script></div>':
+        '<a id="ld_blog_article_comment_pager_link" onclick="comment_loader.next()">もっと読む</a>')+'</div>'+
+        '<script type="text/x-template" id="ld_blog_article_comment_entries_tmpl"><%== entry.body_exclude_reply_no %></script>'+
+        '<script>var comment_loader = new LDBlogCommentLoop('+(mode==='over'?200:5)+', 2, 0, 0, 704, 1);</script>';
+      const doc=new DOMParser().parseFromString(h,'text/html');
+      try{
+        const rows=await collectPublishedFeedback(doc,root,async u=>{
+          calls.push(u);
+          if(u==='https://alfalfalfa.com/archives/123/comment.json?p=2'){
+            const mid=entry(5,'<a href="#comment-1">&gt;&gt;1</a><br>途中<br>続き<script>bad()</script>');
+            if(mode==='blank')mid.body_exclude_reply_no='<br>';
+            if(mode==='conflict')mid.no='4';
+            if(mode==='photo')mid.body_exclude_reply_no='<img src="//parts.blog.livedoor.jp/img/face/2.gif">文字';
+            const list=mode==='missing'?[mid]:[mid,entry(2)];
+            return {text:JSON.stringify({count:mode==='drift'?'6':'5',entries_per_page:2,comments:list}),finalUrl:mode==='redirect'?root:u};
+          }
+          if(u!=='https://alfalfalfa.com/archives/123/comment.json?p=1')throw new Error('wrong archive');
+          return {text:mode==='broken'?'<html>':JSON.stringify({count:'5',entries_per_page:2,comments:[entry(mode==='dup'?5:1)]}),finalUrl:u};
+        });
+        const out=doc.createElement('div'),stats=appendReaderFeedback(out,[rows,rows]);
+        return [calls.length,rows.map(x=>x.number).join(','),rows[1]?.meta,rows[1]?.body,stats.verified,out.querySelectorAll('img.reader-glyph').length];
+      }catch(e){return ['failed',calls.length,e.message]}
+    };
+    const names=['ok','missing','drift','conflict','blank','broken','redirect','dup','wrong','over','foreign','photo'];
+    const out={};for(const mode of names)out[mode]=await data(mode);return out;
+  });
+  assert.deepEqual(publicLoop.ok,[2,'1,5,2,4,3','5. 読者 2026年12月28日 07:12','>>1\n途中\n続き',5,0]);
+  assert.equal(publicLoop.photo[5],1);
+  passed('PASS public comment pages retain tree order, metadata, glyphs, repeated messages and reply anchors');
+  for(const name of ['missing','drift','conflict','blank','broken','redirect','dup','wrong','over']){
+    assert.equal(publicLoop[name][0],'failed',name);
+    assert.match(publicLoop[name][2],/読者コメント/,name);
+  }
+  assert.equal(publicLoop.wrong[1],0);assert.equal(publicLoop.over[1],0);
+  assert.deepEqual(publicLoop.foreign.slice(0,2),[0,'4,3']);
+  passed('PASS incomplete, redirected, repeated or foreign comment pages never become a verified article');
+  await start();
+  const digest=await p.evaluate(()=>{
+    const address='https://alfalfalfa.com/articles/100.html';
+    const heading='図書館の古い窓を季節ごとに撮影した記録';
+    const a=(id,t=heading)=>'<a href="/articles/'+id+'.html?ref=lp">'+t+'</a>';
+    const pick=(suffix,links=a(7),aside='',sibling='')=>{
+      const t=heading+'【'+suffix+'】 : アルファルファモザイク';
+      const doc=new DOMParser().parseFromString('<article class="main_article"><div class="article_body">'+sibling+
+        '<div class="weekly-access-ranking">'+links+a(9,heading+'その後')+'</div></div></article>'+aside,'text/html');
+      return findPickupTarget(doc,address,t);
+    };
+    return [['HotEntry','BestTag','BestEntry','HotComment','summary'].map(s=>pick(s)),
+      pick('summary',a(7)+a(8)),pick('記録'),pick('BestTag','',a(2)),
+      pick('BestTag',a(2),'','<div class="res_block"><div class="res_info">1</div>発言</div>'),
+      pick('BestEntry',a(7),'','<p>単独の読み物を消さない</p>'),
+      pick('HotEntry','<a href="https://other.test/articles/77.html">'+heading+'</a>'),
+      readerDisplayHeadline(heading+'【BestEntry】',heading,'アルファルファモザイク',address),
+      readerDisplayHeadline(heading+'【HotEntry】',heading+'続き','アルファルファモザイク',address)];
+  });
+  assert.deepEqual(digest,[Array(5).fill('https://alfalfalfa.com/articles/7.html'),'','','','','','',
+    '図書館の古い窓を季節ごとに撮影した記録','図書館の古い窓を季節ごとに撮影した記録【HotEntry】']);
+  passed('PASS follow a unique digest headline only inside a ranking wrapper with no independent article or reader discussion');
+  await start();
+  const dependencies=await p.evaluate(async()=>{
+    const orig=window.fetch,forced=[];
+    const src='https://alfalfalfa.com/articles/113.html';
+    const addr='https://alfalfalfa.com/archives/113/comment.json?p=1';
+    let cached=0,status='MISS';
+    const ordinary=async url=>{cached++;return {text:'old',cacheState:'PI-HIT',finalUrl:url}};
+    const state=[];
+    try{
+      window.fetch=async path=>{
+        const u=new URL(path,location.href);
+        forced.push(u.pathname==='/api/proxy'&&u.searchParams.get('url')===addr&&u.searchParams.get('referer')===src&&
+          u.searchParams.get('force')==='1');
+        return new Response('recent',{headers:{'X-Upstream-URL':addr,'X-RPi-Cache':status,'Content-Type':'application/json; charset=utf-8'}});
+      };
+      state.push((await readCommentSource(ordinary,addr,src)).text);
+      params.set('refreshFeedback','1');
+      for(const key of ['MISS','STALE','STALE-HIT','HIT']){
+        status=key;
+        try{state.push((await readCommentSource(ordinary,addr,src)).text)}
+        catch(e){state.push(e.message.includes('読者コメント')?'rejected':e.name)}
+      }
+      params.delete('refreshFeedback');
+      let declined=false;
+      const partial='<ol id="ld_blog_article_comment_entries"><li class="comment-set" id="comment-1">'+
+        '<b class="comment-author">1. 読者</b><p class="comment-body">残った投稿</p></li></ol>'+
+        '<script>var comment_loader = new LDBlogCommentLoop(2, 100, 0, 0, 1234567, 1);</script>';
+      try{await collectPublishedFeedback(new DOMParser().parseFromString(partial,'text/html'),src,ordinary);}
+      catch(e){declined=e.message.includes('読者コメント')}
+      return {state,cached,forced,declined};
+    }finally{window.fetch=orig;params.delete('refreshFeedback')}
+  });
+  assert.deepEqual(dependencies,{state:['old','recent','rejected','rejected','rejected'],cached:1,
+    forced:[true,true,true,true],declined:true});
+  passed('PASS only an explicit article retry refreshes the associated reader source and a partial single page stays incomplete');
+  assert.deepEqual(log.errors,[]);assert.equal(log.external,0);
+  assert.equal(completed.size,90,'article quality check count');
+  console.log('PASS ARTICLE_QUALITY 90');
  }finally{await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

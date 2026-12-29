@@ -300,6 +300,46 @@ def cache_media(url, kind, article=''):
             STORE.release_asset_capacity(token)
 
 
+_TREE_ORIGINS=frozenset({
+    'alfalfalfa.com','ayacnews2nd.com','burusoku-vip.com','chaos2ch.com',
+    'digital-thread.com','goldennews.blog.jp','honwaka2ch.livedoor.biz','ideal2ch.livedoor.biz',
+    'inazumanews2.com','kanasoku.info','kasemato.net','konoyubitomare.jp',
+    'lifehack2ch.livedoor.biz','matometanews.com','negisoku.com','onecall2ch.com',
+    'pokemon-goh.doorblog.jp','rabitsokuhou.2chblog.jp','taikankyohou.com','toushichannel.net',
+    'usi32.com','vippers.jp',
+})
+
+
+def _feedback_dependency(url, article):
+    """A retry may refresh only the publisher's own reader routes or a verified article alias."""
+    try:
+        source, dest = map(urllib.parse.urlsplit, (article,url))
+        if (not source.hostname or source.scheme not in ('http','https') or
+                source.username is not None or source.password is not None or source.port is not None or
+                dest.username is not None or dest.password is not None or dest.port is not None or
+                source.hostname!=dest.hostname or source.scheme!=dest.scheme or dest.fragment):
+            return False
+    except ValueError:
+        return False
+    host=source.hostname.removeprefix('www.')
+    if source.scheme=='https' and host=='crx7601.com':
+        m=re.fullmatch(r'/archives/([0-9]{1,12})/',source.path)
+        return bool(m and dest.path=='/comments/'+m[1]+'/' and not dest.query)
+    match=re.fullmatch(r'/(?:articles|archives)/([0-9]{1,12})\.html',source.path)
+    if not match:
+        return False
+    key=match[1]
+    if host=='waranote.livedoor.biz' and source.scheme=='https':
+        return (dest.path=='/lite/archives/'+key+'/comments/1408642/' and
+                (not dest.query or bool(re.fullmatch(r'p=(?:[2-9]|1[0-2])',dest.query))))
+    if host=='alfalfalfa.com' and source.scheme=='https' and not dest.query:
+        return bool(dest.path!=source.path and re.fullmatch(r'/articles/[0-9]{1,12}\.html',dest.path))
+    # Only the known publisher list is eligible. Neither this worker flag
+    # nor the public site can force an arbitrary resource to be downloaded.
+    return bool(host in _TREE_ORIGINS and dest.path=='/archives/'+key+'/comment.json' and
+                re.fullmatch(r'p=(?:[1-9]|1[01])',dest.query))
+
+
 class PreparationHandler(server.Handler):
     def log_message(self,*args):
         pass
@@ -326,7 +366,7 @@ class PreparationHandler(server.Handler):
         esuteru_comment=bool(re.search(r'(?:^|\.)esuteru\.com$',host,re.I) and '/comments/' in parsed.path)
         # v0.1.135: preparation Chromium must honor the same Esuteru comment
         # force/referer path as the normal server.  v0.1.133 accidentally ignored both.
-        force=bool(force and esuteru_comment)
+        force=bool(force and (esuteru_comment or _feedback_dependency(url,referer)))
         cancel_event=server.register_cancel_event(rid)
         try:
             try:
@@ -335,6 +375,10 @@ class PreparationHandler(server.Handler):
                 body,meta,state=server.get_cached_or_fetch(
                     url,force=(force or bool(server.FEED_HINT_RE.search(url)) or stale),
                     timeout=25,referer=referer,cancel_event=cancel_event)
+                # Under a forced read HIT is possible only when a concurrent
+                # fetch for this key finished after this request began.
+                if force and not esuteru_comment and state=='HIT':
+                    state='FRESH'
             except Exception as first_err:
                 # Only an ordinary transport failure may use the alternate
                 # client. Never bypass TLS verification or retry an auth error.
@@ -773,6 +817,8 @@ class Browser:
 
     def prepare(self,item):
         path='/prepare.html?worker=1&url='+urllib.parse.quote(item['link'],safe='')+'&site='+urllib.parse.quote(item.get('source',''),safe='')
+        if item.get('_force_article_refresh'):
+            path+='&refreshFeedback=1'
         return self.run(path,'return await extractArticle();',str(item.get('link') or 'article'))
 
     def should_recycle(self):
