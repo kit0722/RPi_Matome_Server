@@ -516,7 +516,7 @@ function trimAllJungleHeader(root){
 // Seal the exact serialization that was verified above, before it leaves
 // the loopback worker. Archived snapshots and non-worker WebViews stay v1.
 async function verifiedMarkup(root,quality){
-  const html=root.innerHTML;
+  const html=readerMediaMarkup(root.innerHTML);
   if(location.hostname==='127.0.0.1'&&new URLSearchParams(location.search).get('worker')==='1'){
     const bytes=new TextEncoder().encode(html);
     const digest=await crypto.subtle.digest('SHA-256',bytes);

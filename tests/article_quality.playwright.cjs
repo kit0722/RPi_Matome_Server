@@ -1611,6 +1611,97 @@ async function main(){
   });
   assert.deepEqual(jumps,[[4,'↑ 目次へ戻る',true,true,true],[5,'↑ 目次へ戻る',true,true,true]]);
   passed('PASS remove only repeated publisher jumps to the missing local chapter menu and keep replies and sources');
+  {
+    const relay=await p.evaluate(async()=>{
+      const doc=document.implementation.createHTMLDocument('');
+      const root=doc.body;
+      root.innerHTML='<p><span data-reader-head="1">1</span><span data-reader-post="1"><strong>先頭<br>続きです</strong></span>'+
+        '<span data-reader-head="2">2</span><span data-reader-post="2">別のレス</span></p>'+
+        '<p data-reader-post="3">先頭から視聴後の説明</p><p title="例 > 1">普通の段落</p>';
+      const card=doc.createElement('div');card.className='x-static-card x-static-fallback';
+      card.innerHTML='<p class="x-static-text">引用の本文</p>';
+      root.querySelector('br').after(card);
+      const video=doc.createElement('div');video.className='youtube-inline-card';
+      const end=root.querySelector('p[data-reader-post]').firstChild.splitText(4);
+      end.before(video);
+      const archived=root.innerHTML;
+      const canonical=await verifiedMarkup(root,{});
+      function read(input){
+        const view=doc.createElement('template');view.innerHTML=input;
+        const a=view.content;
+        return [a.querySelector('[data-reader-post="1"]')?.textContent,
+          !!a.querySelector('[data-reader-post="1"] > strong > .x-static-card'),
+          a.querySelector('[data-reader-post="2"]')?.textContent,
+          a.querySelector('[data-reader-post="3"]')?.textContent,
+          !!a.querySelector('[data-reader-post="3"] > .youtube-inline-card'),
+          !!a.querySelector('p[title]'),a.querySelectorAll('[data-reader-head]').length];
+      }
+      const saved=read(canonical);
+      const repaired=typeof readerMediaMarkup==='function'?readerMediaMarkup(archived):archived;
+      return [saved,read(repaired),canonical===repaired,root.innerHTML===archived];
+    });
+    const continued=['先頭引用の本文続きです',true,'別のレス','先頭から視聴後の説明',true,true,2];
+    assert.deepEqual(relay[0],continued);
+    passed('PASS serialize a paragraph with a nested quote and video without splitting reply boundaries');
+    assert.deepEqual(relay.slice(1),[continued,true,true]);
+    const unchanged=await p.evaluate(()=>{
+      const tests=[
+        '<p title="> 内側 <div class=&quot;x-static-card&quot;>">本文</p>',
+        '<p>文字列 &lt;div class="x-static-card"&gt;</p><!--<p><div class="prepared-video"></div></p>-->',
+        '<pre><code>&lt;p&gt;youtube-inline-card&lt;/p&gt;</code></pre><p>本文</p>',
+        '<p><div class="other">x-static-card</div></p>',
+        '<p><div class="prepared-video"></div>',
+        '<p><textarea><div class="prepared-video"></div></textarea></p>',
+        '<p>段落のまま</p><div class="youtube-inline-card"></div>'
+      ];
+      return tests.every(text=>readerMediaMarkup(text)===text);
+    });
+    assert.equal(unchanged,true);
+    passed('PASS restore old cached media boundaries in memory only and preserve unrelated tags and literal markup');
+    const tables=await p.evaluate(()=>{
+      const host=document.createElement('section'),old=document.getElementById('content');
+      if(old)old.id='saved-content';
+      const theme=document.documentElement.getAttribute('class');
+      try{
+        host.id='content';host.className='content';host.style.cssText='width:330px;font-size:18px;position:fixed;left:0;top:0;';
+        document.body.append(host);
+        const labels=['項目','利用条件','大人の料金','営業時間','確認先'];
+        const head='<tr>'+labels.map(t=>'<td><strong><mark>'+t+'</mark></strong></td>').join('')+'</tr>';
+        const row='<tr><td>記念公園</td><td>予約不要</td><td>入場無料</td><td>早朝から日没まで</td>'+
+          '<td>案内は<a href="/route">こちら</a>を参照</td></tr>';
+        const chart=s=>'<figure><table><tbody>'+s+'</tbody></table></figure>';
+        host.innerHTML=chart(head+row)+chart(row)+chart(head+row.replace('<td>','<td colspan="2">'))+
+          chart(head+row.replace('記念公園','<img alt="公園">'))+chart(row+row);
+        const text=host.textContent;
+        const inspect=()=>{
+          formatPreparedReplies(host);
+          const t=host.querySelector('table'),cell=t.rows[1].cells[4],link=cell.querySelector('a');
+          const cs=getComputedStyle(cell),m=getComputedStyle(t.querySelector('mark'));
+          const key=getComputedStyle(cell,'::before').content;
+          return [t.getBoundingClientRect().width,cell.getBoundingClientRect().width,cs.display,key,
+            link.getBoundingClientRect().right<=host.getBoundingClientRect().right+1,
+            cell.textContent,host.textContent===text,host.querySelectorAll('.reader-table').length,
+            m.backgroundColor,t.scrollWidth<=host.clientWidth+1];
+        };
+        document.documentElement.classList.add('setting-light-mode');
+        const phone=inspect();document.documentElement.classList.remove('setting-light-mode');
+        document.documentElement.classList.add('setting-dark-mode');
+        const dark=inspect();host.style.width='810px';const pad=inspect();
+        return [phone,dark,pad];
+      }finally{
+        host.remove();if(old)old.id='content';
+        if(theme===null)document.documentElement.removeAttribute('class');else document.documentElement.setAttribute('class',theme);
+      }
+    });
+    for(const [w,column,display,key,link,description,text,n,bg,contained] of tables.slice(0,2)){
+      assert.ok(w>=326&&column>=310&&w<=331);
+      assert.deepEqual([display,key,link,description,text,n,bg,contained],['grid','"確認先"',true,'案内はこちらを参照',true,1,'rgba(0, 0, 0, 0)',true]);
+    }
+    passed('PASS retain labelled text and links in wide editorial tables on a narrow light or dark reader');
+    assert.ok(tables[2][0]>=800&&tables[2][1]>=140);
+    assert.deepEqual(tables[2].slice(2),['table-cell','none',true,'案内はこちらを参照',true,1,'rgba(0, 0, 0, 0)',true]);
+    passed('PASS reuse native columns on tablet and preserve media tables, spans, prose and single-row layouts');
+  }
   const firstMedia=await p.evaluate(()=>{
     const sample=document.implementation.createHTMLDocument('').body;
     const path='video.twimg.com/ext_tw_video/1111938474/pu/vid/avc1/640x320/EN-57.mp4';
@@ -2358,7 +2449,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,119,'article quality check count');
+  assert.equal(completed.size,123,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

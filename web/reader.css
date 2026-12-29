@@ -1265,3 +1265,81 @@ html #content [data-reader-post] .reader-quote-byline {
   -webkit-text-fill-color: currentColor !important;
   overflow-wrap: anywhere;
 }
+
+/* A publisher's narrow figure margins otherwise leave as little as one
+   character per heading. Keep the original cells and links for selection. */
+html #content .reader-table-frame {
+  display:block !important;
+  width:100% !important;
+  margin:.75em 0 !important;
+  padding:0 !important;
+  container: reader-table / inline-size;
+}
+html #content table.reader-table {
+  width:100% !important;
+  display:table;
+  table-layout:fixed;
+  border-collapse:collapse;
+  line-height:1.5;
+  text-align:start;
+}
+html #content table.reader-table :is(th,td) {
+  padding:.42em .38em !important;
+  border:1px solid var(--reader-rule);
+  background:transparent !important;
+  vertical-align:top;
+  white-space:normal !important;
+  word-break:normal;
+  overflow-wrap:anywhere;
+  color:inherit !important;
+  -webkit-text-fill-color:currentColor !important;
+}
+html #content .reader-table .reader-table-head > * {
+  font-weight:600 !important;
+  background:var(--reader-quote-bg) !important;
+}
+html #content .reader-table .reader-table-head mark {
+  background:transparent !important;
+  color:inherit !important;
+  -webkit-text-fill-color:currentColor !important;
+}
+@container reader-table (max-width:38em) {
+  html #content table.reader-wide-table,
+  html #content table.reader-wide-table > :is(tbody,thead) { display:block; }
+  html #content table.reader-wide-table tr.reader-table-head {
+    position:absolute;
+    width:1px;
+    height:1px;
+    overflow:hidden;
+    clip-path:inset(50%);
+    white-space:nowrap;
+  }
+  html #content table.reader-wide-table tr:not(.reader-table-head) {
+    display:block;
+    margin:0 0 .75em !important;
+    border-bottom:1px solid var(--reader-rule);
+  }
+  html #content table.reader-wide-table [data-reader-label] {
+    display:grid;
+    grid-template-columns:minmax(0,32%) minmax(0,1fr);
+    column-gap:.6em;
+    align-items:baseline;
+    border:0;
+    border-top:1px solid var(--reader-rule);
+    text-align:start;
+  }
+  html #content table.reader-wide-table [data-reader-label]::before {
+    content:attr(data-reader-label);
+    grid-column:1;
+    grid-row:1;
+    color:var(--reader-secondary);
+    -webkit-text-fill-color:currentColor;
+    font-size:.9em;
+    font-weight:500;
+  }
+  html #content table.reader-wide-table [data-reader-label]:first-child {
+    background:var(--reader-quote-bg) !important;
+    font-weight:600 !important;
+  }
+}
+html #content .reader-table-value { min-width:0; overflow-wrap:anywhere; }

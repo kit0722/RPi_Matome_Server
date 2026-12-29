@@ -6,6 +6,7 @@ function formatPreparedReplies(root){
   splitReaderHeaderPhotos(root);
   normalizeReplyWeight(root);
   markEmbeddedBylines(root);
+  labelReaderTables(root);
   const forum=new Map(),comments=new Map();
   const index=(map,key,el)=>{
     if(/^\d{1,6}$/.test(key||''))map.set(key,map.has(key)?null:el);
@@ -1763,4 +1764,84 @@ function articlePhotoEvidence(img,key,base,prepared=false){
       return key.replace(/amazon|amzn|rakuten|楽天|アマゾン/ig,'');
   }catch{}
   return key;
+}
+
+// Generated cards are block elements. A paragraph enclosing one can exist
+// in a live DOM but closes before the card on the next innerHTML assignment.
+// Repair only the balanced, browser-serialized wrappers. This runs before
+// sealing new snapshots and in memory when opening an old, verified cache.
+function readerMediaMarkup(html){
+  if(typeof html!=='string'||!html.includes('<p')||
+     !/(?:x-static-card|x-fallback-card|youtube-inline-card|prepared-video)/.test(html))return html;
+  // Accept only normalized tag syntax. Ignore quoted attribute contents and
+  // comments. Never substitute inside raw text, templates or foreign markup.
+  const tag=/<(\/?)([a-z][\w.:-]*)(?:\s+[^\s"'<>\/=]+="[^"]*")*\s*>/y;
+  const paragraphs=[],change=[];
+  let pos=0;
+  while((pos=html.indexOf('<',pos))!==-1){
+    if(html.startsWith('<!--',pos)){
+      const end=html.indexOf('-->',pos+4);
+      if(end<0)return html;
+      pos=end+3;continue;
+    }
+    tag.lastIndex=pos;
+    const match=tag.exec(html);
+    if(!match||/^(?:script|style|template|textarea|title|noscript|xmp|plaintext|iframe|noembed|noframes|svg|math)$/.test(match[2]))return html;
+    if(match[2]==='p'){
+      if(!match[1])paragraphs.push({start:pos+1,block:false});
+      else{
+        const open=paragraphs.pop();
+        if(!open)return html;
+        if(open.block){
+          change.push(open.start,pos+2);
+          if(paragraphs.length)paragraphs[paragraphs.length-1].block=true;
+        }
+      }
+    }else if(paragraphs.length&&!match[1]&&match[2]==='div'&&
+       /\sclass="(?:x-static-card|x-fallback-card|youtube-inline-card|prepared-video)(?:\s|")/.test(match[0])){
+      paragraphs[paragraphs.length-1].block=true;
+    }
+    pos=tag.lastIndex;
+  }
+  if(paragraphs.length||!change.length)return html;
+  let start=0;const parts=[];
+  for(const index of change.sort((a,b)=>a-b)){
+    parts.push(html.slice(start,index),'div');start=index+1;
+  }
+  parts.push(html.slice(start));
+  return parts.join('');
+}
+
+// Restrict responsive labels to simple editorial comparison tables. One-row
+// publisher layout tables and multi-level, illustrated or interactive tables
+// keep their original reading order and scrolling.
+function labelReaderTables(root){
+  for(const table of root.querySelectorAll('figure > table')){
+    if(table.closest('pre,blockquote,td,th,.site-feedback-card')||
+       table.querySelector('img,video,iframe,audio,table,button,select,input,pre,caption,tfoot,[colspan],[rowspan]'))continue;
+    const rows=table.rows;
+    if(rows.length<2||rows.length>100)continue;
+    const cells=Array.from(rows[0].cells);
+    if(cells.length<2||cells.length>8||cells.some(c=>c.querySelector('a')||
+       !(c.tagName==='TH'||c.querySelector('strong,b,mark'))))continue;
+    const labels=cells.map(c=>c.textContent.trim().replace(/\s+/g,' '));
+    if(labels.some(s=>!s||s.length>32)||new Set(labels).size!==labels.length||
+       !Array.from(rows).every(r=>r.cells.length===labels.length))continue;
+    table.parentElement.classList.add('reader-table-frame');
+    table.classList.add('reader-table');
+    table.classList.toggle('reader-wide-table',cells.length>=4);
+    rows[0].classList.add('reader-table-head');
+    for(let i=1;i<rows.length;i++)
+      for(let j=0;j<cells.length;j++){
+        const cell=rows[i].cells[j];
+        cell.dataset.readerLabel=labels[j];
+        // Keep mixed text, emphasis and links together as one grid item.
+        if(!cell.querySelector(':scope > .reader-table-value')){
+          const value=cell.ownerDocument.createElement('span');
+          value.className='reader-table-value';
+          value.append(...cell.childNodes);
+          cell.append(value);
+        }
+      }
+  }
 }
