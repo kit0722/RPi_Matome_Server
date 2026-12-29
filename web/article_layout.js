@@ -121,22 +121,82 @@ function balanceReaderInk(root){
   }
 }
 
-function archivedOriginalSources(root){
-  // Existing standalone files serialize the untouched snapshot separately
-  // from the thumbnail substitutions. Read only JSON, never execute it.
-  const records=[...root.querySelectorAll('img')];
-  if(!records.length)return;
-  let raw='';
+// The worker checked the exact UTF-8 body. A correct URL and revision alone
+// cannot rule out a cut-off or reordered comment in a cached response.
+async function readerCheckedPayload(data,url,revision,cached=false){
+  const article=data?.article;
+  if(data?.ok===false||!article||article.complete===false||
+     typeof article.html!=='string'||!article.html.trim())return false;
+  if(article.url&&article.url!==url)return false;
+  if(cached&&revision&&article.revision&&article.revision!==revision)return false;
+  const quality=article.quality;
+  if(quality?.version===2){
+    const expected=quality.markup_sha256;
+    if(typeof expected!=='string'||!/^[a-f0-9]{64}$/.test(expected))return false;
+    if(globalThis.crypto?.subtle){
+      try{
+        const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(article.html));
+        if(Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('')!==expected)return false;
+      }catch{return false}
+    }else if(cached){
+      // An HTTP LAN reader without WebCrypto can use the store's rechecked
+      // response, but must not trust a stale prefetch entry.
+      return false;
+    }
+  }
+  const t=document.createElement('template');
+  t.innerHTML=article.html;
+  const body=t.content;
+  body.querySelectorAll('script,style,noscript').forEach(n=>n.remove());
+  if(quality?.version===2){
+    const cards=body.querySelectorAll('.site-feedback-card').length;
+    if(cards!==quality.reader_comments)return false;
+    const forum=quality.forum;
+    if(forum?.ordered){
+      const empty=forum.sourceEmpty??[];
+      if(!Array.isArray(empty))return false;
+      const blank=new Set(empty);
+      if(blank.size!==empty.length)return false;
+      const units=body.querySelectorAll('[data-reader-head],[data-reader-post]');
+      let n=0,page=0,position=0;
+      for(let i=0;i<units.length;i++){
+        const key=units[i].dataset.readerHead;
+        const match=/^(?:p([1-9]\d{0,3})_)?([1-9]\d{0,6})$/.exec(key||'');
+        if(!match||units[i].hasAttribute('data-reader-post'))return false;
+        const part=Number(match[1]||1),current=Number(match[2]);
+        if(part<page||(part===page&&current<=position))return false;
+        page=part;position=current;
+        if(blank.delete(key))continue;
+        const post=units[++i];
+        if(!post||post.dataset.readerPost!==key||post.hasAttribute('data-reader-head'))return false;
+        n++;
+      }
+      if(blank.size||n!==forum.source)return false;
+    }
+  }
+  return !!(body.textContent.trim()||body.querySelector('img[src],video,audio,iframe[src],.prepared-video,.youtube-inline-card'));
+}
+
+function archivedReaderPayload(){
+  // The original URL, title and unsubstituted HTML are also present in
+  // existing standalone files. Read their JSON once, never execute it.
   for(const script of document.scripts){
     if(script.src)continue;
     const json=script.textContent.match(/\bconst article = (\{[^\n]*\});\s*const requestedUrl = /);
     if(!json)continue;
     try{
       const payload=JSON.parse(json[1]);
-      if(typeof payload.html==='string')raw=payload.html;
+      if(typeof payload.html==='string')return payload;
     }catch{}
     break;
   }
+  return null;
+}
+
+function archivedOriginalSources(root,payload){
+  const records=[...root.querySelectorAll('img')];
+  if(!records.length)return;
+  const raw=payload?.html||'';
   const template=document.createElement('template');
   if(raw)template.innerHTML=raw;
   const related=template.content.querySelectorAll('img');
@@ -177,10 +237,19 @@ function archivedOriginalSources(root){
 
 function formatArchivedArticle(){
   const heading=document.getElementById('offlineArticleTitle')||document.getElementById('betaOfflineArticleTitle')||document.getElementById('title');
+  const args=new URLSearchParams(location.search);
+  const requested=args.get('url'),hint=args.get('title');
+  const payload=(document.querySelector('img')||/[【\[]\s*Pickup/i.test(hint||''))?archivedReaderPayload():null;
   if(heading&&!heading.querySelector('img,video')){
-    const args=new URLSearchParams(location.search);
-    const shown=readerDisplayHeadline(args.get('title'),heading.textContent,args.get('site'),args.get('url'));
+    // Do not use a destination from a different cached page. Older pages
+    // may only have a fallback heading populated with the feed title.
+    const saved=payload?.url===requested?payload:null;
+    const destination=typeof saved?.original_url==='string'?saved.original_url:'';
+    const text=readerPickupRoute(hint,requested,destination)&&typeof saved?.title==='string'&&saved.title.trim()
+      ?saved.title:heading.textContent;
+    const shown=readerDisplayHeadline(hint,text,args.get('site'),requested,destination);
     if(shown&&shown!==heading.textContent)heading.textContent=shown;
+    if(shown&&shown!==document.title)document.title=shown;
   }
   let root=document.getElementById('content');
   if(!root){
@@ -199,8 +268,8 @@ function formatArchivedArticle(){
     title.after(root);
   }
   root.classList.add('content');
-  archivedOriginalSources(root);
-  removePublisherNavigation(root,new URLSearchParams(location.search).get('url'));
+  archivedOriginalSources(root,payload);
+  removePublisherNavigation(root,requested);
   formatPreparedReplies(root);
   balanceReaderInk(root);
 }
@@ -921,6 +990,18 @@ function removePublisherNavigation(root,base){
           !links.some(a=>href(a).searchParams.has('tag')))continue;
       let prev=card.previousSibling;
       while(prev&&(prev.nodeType===3&&!prev.nodeValue.trim()||prev.nodeName==='BR'))prev=prev.previousSibling;
+      // Some cards put a second tagged campaign link above the products.
+      // Match that link alone. A quotation or reply beside it can be genuine.
+      if(host==='blog.esuteru.com'&&prev?.matches?.('span,font,b,strong')&&
+          !prev.querySelector('img,video,iframe,blockquote,code,pre,svg')&&
+          !prev.closest(safeParts+','+posts)&&prev.querySelectorAll('a').length===1){
+        const label=prev.querySelector('a[href]'),target=label&&href(label);
+        const announcement=label?.textContent.normalize('NFKC').replace(/\s+/g,'');
+        if(target&&/^(?:www\.)?amazon\.co\.jp$/.test(target.hostname)&&target.searchParams.has('tag')&&
+            announcement===prev.textContent.normalize('NFKC').replace(/\s+/g,'')&&
+            /^Kindleストア[-:・]?(?:.{0,28}セール|.{0,28}割引)(?:&キャンペーン)?はこちら$/.test(announcement))
+          prev.remove();
+      }
       if(host==='blog.esuteru.com'&&prev?.matches?.('span,font,b,strong')&&
           !prev.querySelector('img,video,a,iframe,blockquote,code')&&
           prev.textContent.length<120&&/(?:Kindle|セール|割引|クーポン|今すぐ購入|予約受付|[0-9０-９][円％%])/.test(prev.textContent))

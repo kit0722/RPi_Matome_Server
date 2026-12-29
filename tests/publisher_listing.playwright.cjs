@@ -17,10 +17,26 @@ const assert=require('node:assert/strict'),path=require('node:path');
   });
   await page.goto('http://localhost/index.html?worker=1');
   assert.equal(await page.evaluate(()=>typeof readerDisplayHeadline),'function');
+  for(const host of ['itaishinja.com','ayacnews2nd.com','konoyubitomare.jp','honwaka2ch.livedoor.biz','lifehack2ch.livedoor.biz']){
+    const capture=await page.evaluate(host=>{
+      const cfg=HIGH_UPDATE_FEEDS.find(s=>new URL(s.url).hostname===host);
+      const timestamp=Date.now(),links=['/archives/198765.html','/archives/cat_711.html','/comments/198765/','/feed','/page/2'];
+      const rows=links.map(path=>({link:'http://'+host+path,source:cfg.name,timestamp}));
+      return [cfg.url,publisherHome(cfg).protocol,eligibleFeedArticles(rows,timestamp).map(r=>new URL(r.link).pathname)];
+    },host);
+    assert.deepEqual(capture,['https://'+host+'/index.rdf','https:',['/archives/198765.html']]);
+  }
+  assert.deepEqual(await page.evaluate(()=>{
+    const cfg=HIGH_UPDATE_FEEDS.find(s=>s.url==='https://2logch.com/feed'),timestamp=Date.now();
+    const rows=['【写真】図書館の春','新刊%2Findex','タグ%5C続き','分類%ZZ','記事%252F別'].map(slug=>({
+      link:new URL('/articles/'+slug+'.html',cfg.url).href,source:cfg.name,timestamp
+    }));
+    return eligibleFeedArticles(rows,timestamp).map(r=>decodeURIComponent(new URL(r.link).pathname));
+  }),['/articles/【写真】図書館の春.html']);
   const controls=await page.evaluate(()=>{
    const root='https://itainews.com/';
    const lookup=url=>HIGH_UPDATE_FEEDS.find(c=>c.url.startsWith(url));
-   const cfg=lookup(root),cfg2=lookup('http://lifehack2ch.livedoor.biz/');
+   const cfg=lookup(root),cfg2=lookup('https://lifehack2ch.livedoor.biz/');
    const now=Date.parse('2026-12-29T12:00:00+09:00');
    const title='駅前図書館の利用者から届いた感想';
    const item=(n,date,clock,label=title,url)=>'<div class="hentry"><div class="datebody">'+

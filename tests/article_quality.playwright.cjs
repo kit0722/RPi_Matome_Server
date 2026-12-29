@@ -1042,9 +1042,14 @@ async function main(){
     const printed=['https://example.org/status/123','https://example.org/?u=https://x.com/me/status/32',
        'https://x.com@other.example/status/123','https://x.com/me/status/123wrong','ftp://x.com/me/status/123',
        'https://mobile.twitter.com/me/status/123?s=1','https://x.com/i/web/status/234/photo/1'].map(u=>xStatusId(u));
-    const layout=parse('<div class="amz-card"><a>広告枠</a></div><blockquote><p>著者の記録</p>'+movie+'</blockquote>'+
+    const promo='<b><span><a href="https://www.amazon.co.jp/b?node=123&amp;tag=demo-22">Kindleストア - 写真集 セール＆キャンペーンはこちら</a></span></b>';
+    const catalog='<div class="amz-card"><a href="https://www.amazon.co.jp/dp/sample?tag=demo-22">広告商品</a></div>';
+    const layout=parse('<blockquote id="offer"><p>独立した記事中の引用</p>'+promo+'<br>\n'+catalog+'</blockquote>'+
+      '<blockquote id="unrelated">'+promo.replace('www.amazon.co.jp','example.org')+catalog+'</blockquote>'+
+      '<blockquote id="author">'+promo.replace('はこちら','にも参加した')+catalog+'</blockquote>'+
+      '<div class="amz-card"><a>広告枠</a></div><blockquote><p>著者の記録</p>'+movie+'</blockquote>'+
       '<div class="t_b">参考資料<a href="https://moudamepo.com/news/">元の記録を確認する</a></div>'+
-      '<div class="comment-body">読者の感想</div>');
+      '<div class="comment-body">読者の感想'+promo+'</div>');
     removePublisherNavigation(layout,'https://blog.esuteru.com/archives/100.html');
     return {
       lead:lead.querySelectorAll('iframe').length,mid:mid.textContent.includes('結びの文章')&&!!mid.querySelector('iframe'),
@@ -1054,11 +1059,15 @@ async function main(){
       bodies:[...doc.querySelectorAll('.t_b')].map(n=>n.textContent),
       inline:hasInlineComments(inline)&&row?.number==='35'&&row.meta.includes('旅人')&&row.meta.includes('2026/12/26')&&!row.meta.includes('投票'),
       gap:!!findNextPageUrl(page,source,new Set()),pages:['pageno','pagenum'].map(key=>inferPageNumber(source+'?'+key+'=3')),
+      offer:['#offer','#unrelated','#author','.comment-body'].map(s=>layout.querySelector(s).textContent.trim()),
       ads:layout.querySelectorAll('.amz-card').length,cites:layout.querySelectorAll('iframe,.comment-body,.t_b a').length
     };
   },source);
   assert.deepEqual(preserved,{lead:1,mid:true,menus:0,marked:['twitter-tweet'],own:'22',parent:'',quoted:false,
-    printed:['','','','','','123','234'],headers:2,bodies:['地図','写真'],inline:true,gap:false,pages:[3,3],ads:0,cites:3});
+    printed:['','','','','','123','234'],headers:2,bodies:['地図','写真'],inline:true,gap:false,pages:[3,3],
+    offer:['独立した記事中の引用','Kindleストア - 写真集 セール＆キャンペーンはこちら',
+      'Kindleストア - 写真集 セール＆キャンペーンにも参加した','読者の感想Kindleストア - 写真集 セール＆キャンペーンはこちら'],
+    ads:0,cites:3});
   passed('PASS nested references, video after navigation, numbered replies, inline comments and page gaps');
   const recovery=await p.evaluate(async()=>{
     const answer=[];
@@ -2003,8 +2012,52 @@ async function main(){
     assert.equal(mock.external,0);assert.deepEqual(mock.errors,[]);
   }finally{await worker.close()}
   passed('PASS compare the exact verified worker HTML including non-ASCII text and comments at the persistence boundary');
-  assert.equal(completed.size,95,'article quality check count');
-  console.log('PASS ARTICLE_QUALITY 95');
+  const sealed=await browser.newPage({viewport:{width:390,height:844},isMobile:true,serviceWorkers:'block'});
+  const atReader=loopback+'/reader.html?url='+encodeURIComponent(source)+'&rev=qa';
+  const marker='<div data-reader-head="1">1 名前</div><div data-reader-post="1">本文の先頭です🙂</div>';
+  const response='<div data-reader-head="2">2 名前</div><div data-reader-post="2">末尾のレスです</div>';
+  const remark=n=>'<div class="site-feedback-card"><div class="site-feedback-body">掲載された感想'+n+'</div></div>';
+  const validHTML=marker+response+'<section class="site-feedback-section" data-reader-feedback="1">'+remark(1)+remark(2)+'</section>';
+  const verified={title,url:source,revision:'qa',complete:true,html:validHTML,
+    quality:{version:2,markup_sha256:hash(validHTML),reader_comments:2,forum:{ordered:true,source:2,sourceEmpty:[]}},
+    comment_stats:{kind:'structured',expected:2,verified:2,appended:2,final:2}};
+  const broken=validHTML.replace(remark(2),'');
+  const swapped=validHTML.replace(remark(1)+remark(2),remark(2)+remark(1));
+  const trace={errors:[],external:0,attempts:[]};
+  try{
+    await stub(sealed,verified,trace,loopback);
+    let fetches=0;
+    await sealed.route('**/api/ready-article?*',r=>{
+      const html=++fetches===1?swapped:validHTML;
+      return r.fulfill({json:{ok:true,article:{...verified,html}}});
+    });
+    await sealed.goto(atReader);
+    const inspect=async()=>{
+      await sealed.waitForFunction(()=>document.querySelector('#content [data-reader-post]')?.innerText.includes('先頭'));
+      return sealed.locator('#content [data-reader-post],#content .site-feedback-body').allTextContents();
+    };
+    const expected=['本文の先頭です🙂','末尾のレスです','掲載された感想1','掲載された感想2'];
+    assert.deepEqual(await inspect(),expected);
+    assert.equal(fetches,2);
+    passed('PASS reject reordered reader comments in a successful HTTP response and read the recovered article in source order');
+    const cache=article=>sealed.evaluate(a=>sessionStorage.setItem(mobilePreparedCacheKey(requestedUrl,requestedRevision),JSON.stringify({ok:true,article:a})),article);
+    for(const html of [broken,swapped,validHTML.replace(response,''),validHTML.replace('🙂','字')]){
+      const prior=fetches;
+      await cache({...verified,html});
+      await sealed.reload();
+      assert.deepEqual(await inspect(),expected);
+      assert.equal(fetches,prior+1);
+    }
+    await cache(verified);
+    const prior=fetches;
+    await sealed.reload();
+    assert.deepEqual(await inspect(),expected);
+    assert.equal(fetches,prior,'verified cache must stay usable without another download');
+    assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
+    passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
+  }finally{await sealed.close()}
+  assert.equal(completed.size,97,'article quality check count');
+  console.log('PASS ARTICLE_QUALITY 97');
  }finally{await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

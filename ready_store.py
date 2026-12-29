@@ -2098,7 +2098,13 @@ class ReadyStore:
                 raise ValueError('記事品質: 照合済みの本文と保存前の内容が不一致')
         structured = (snapshot.get('comment_stats') or {}).get('kind') == 'structured'
         ordered = (quality.get('forum') or {}).get('ordered')
-        snapshot=dict(snapshot,html=restore_image_fallbacks(snapshot['html']))
+        markup=restore_image_fallbacks(snapshot['html'])
+        if quality.get('version')==2 and markup!=snapshot['html']:
+            # The incoming bytes were verified above. Only the deterministic
+            # loopback URL repair may change the bytes sent to the reader.
+            quality=dict(quality,markup_sha256=hashlib.sha256(markup.encode('utf-8')).hexdigest())
+            snapshot=dict(snapshot,quality=quality)
+        snapshot=dict(snapshot,html=markup)
         assets = set(snapshot.get('assets') or [])
         if snapshot.get('thumb') not in assets:
             raise ValueError('thumbnail not prepared')

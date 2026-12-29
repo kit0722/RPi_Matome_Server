@@ -68,7 +68,7 @@ const EXTRA_FEEDS = [
   { name: "ガジェット2ch", url: "https://www.gadget2ch.com/index.rdf" },
   { name: "ガジェットライフ速報", url: "http://gadgetlife2ch.blomaga.jp/index.rdf" },
   { name: "GOSSIP速報", url: "http://gossip1.net/index.rdf" },
-  { name: "いたしん！", url: "http://itaishinja.com/index.rdf" },
+  { name: "いたしん！", url: "https://itaishinja.com/index.rdf" },
   { name: "気になるまとめ", url: "https://reiwa.2chblog.jp/index.rdf" },
   { name: "理想ちゃんねる", url: "https://ideal2ch.livedoor.biz/index.rdf" },
   { name: "稼げるまとめ速報", url: "https://kasemato.net/index.rdf" },
@@ -82,12 +82,12 @@ const EXTRA_FEEDS = [
   { name: "常識的に考えた", url: "http://blog.livedoor.jp/jyoushiki43/index.rdf" },
   { name: "watch＠２ちゃんねる", url: "https://www.watch2chan.com/index.rdf" },
   { name: "情報屋さん。", url: "https://jyouhouya3.net/feed" },
-  { name: "ぁゃιぃ(*ﾟーﾟ)NEWS 2nd", url: "http://ayacnews2nd.com/index.rdf" },
-  { name: "コノユビニュース", url: "http://konoyubitomare.jp/index.rdf" },
+  { name: "ぁゃιぃ(*ﾟーﾟ)NEWS 2nd", url: "https://ayacnews2nd.com/index.rdf" },
+  { name: "コノユビニュース", url: "https://konoyubitomare.jp/index.rdf" },
   { name: "2chコピペ保存道場", url: "http://2chcopipe.com/index.rdf" },
   { name: "デジタルニューススレッド", url: "http://digital-thread.com/index.rdf" },
-  { name: "ほんわかMkⅡ", url: "http://honwaka2ch.livedoor.biz/index.rdf" },
-  { name: "ライフハックちゃんねる弐式", url: "http://lifehack2ch.livedoor.biz/index.rdf" },
+  { name: "ほんわかMkⅡ", url: "https://honwaka2ch.livedoor.biz/index.rdf" },
+  { name: "ライフハックちゃんねる弐式", url: "https://lifehack2ch.livedoor.biz/index.rdf" },
   { name: "footballnet【サッカーまとめ】", url: "https://footballnet.2chblog.jp/index.rdf" }
 ];
 
@@ -1922,7 +1922,11 @@ function publisherLink(raw,site,base) {
     if(!matches||!/^https?:$/.test(u.protocol)||u.port||u.username||u.password)return '';
     if(site.pathname!=='/'&&!u.pathname.startsWith(site.pathname))return '';
     const localPath=u.pathname.slice(site.pathname.length);
-    if(!/^(?:archives?\/(?:post-)?[\da-z_-]+(?:\.html?)?|articles?\/[\da-z_-]+(?:\.html?)?|blog-entry-\d+\.html?|[\w-]+-\d{4,}|\d{5,}|20\d\d\/\d{2}\/[\w\/-]+(?:\.html?)?)\/?$/i.test(localPath) &&
+    // 2logch also publishes Japanese titles as one encoded slug. Decode
+    // that segment once and reject nested separators and invalid escapes.
+    const titlePath=host(site)==='2logch.com'&&localPath.startsWith('articles/')&&
+      /^articles\/[\w\u3000-\u9fff\uff01-\uffef-]{1,180}\.html$/i.test(decodeURIComponent(localPath));
+    if(!titlePath&&!/^(?:archives?\/(?:post-)?[\da-z_-]+(?:\.html?)?|articles?\/[\da-z_-]+(?:\.html?)?|blog-entry-\d+\.html?|[\w-]+-\d{4,}|\d{5,}|20\d\d\/\d{2}\/[\w\/-]+(?:\.html?)?)\/?$/i.test(localPath) &&
        !(localPath===''&&/^\?p=\d+$/.test(u.search)))return '';
     if(/(?:^|\/)(?:cat(?:egory)?[_-]|tag[_-]|archives\/20\d{2}(?:-|\d{2}\.html))|\b(?:comment|page)\/?/i.test(localPath))return '';
     return canonicalUrl(u.href);
@@ -2040,12 +2044,9 @@ function eligibleFeedArticles(items,now=Date.now()){
     try{
       const link=new URL(row.link);
       if(!/^https?:$/.test(link.protocol)||link.username||link.password||link.port||host(feed)!==host(link))return false;
-      // Only the article route of this registered blog is valid for a
-      // plain HTTP feed. Reject indexes, comments and cross-blog links.
-      if(feed.protocol==='http:')return !!publisherLink(link.href,publisherHome({url:feed.href}),feed.href);
-      const prefix=feed.pathname.replace(/(?:index\.rdf|feed\/?)$/i,'');
-      if(!link.pathname.startsWith(prefix)||link.pathname===feed.pathname)return false;
-      return link.pathname!==prefix||/^\?p=\d+$/.test(link.search);
+      // Apply the same article route constraints after a feed switches to
+      // HTTPS. A category, a comment-only URL or another blog isn't a story.
+      return !!publisherLink(link.href,publisherHome({url:feed.href}),feed.href);
     }catch{return false}
   });
 }

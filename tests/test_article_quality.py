@@ -1,5 +1,6 @@
 """Fixed, synthetic articles only. No sockets, user stores or automatic release."""
 from contextlib import redirect_stdout
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -535,7 +536,6 @@ class ArticleQuality(unittest.TestCase):
         self.assertEqual(self.db.completed_count(),1)
 
     def test_worker_proof_rejects_same_count_replacement_and_reordered_comments(self):
-        import hashlib
         self.queue(self.a)
         def comment(n, text):
             return ('<div class="site-feedback-card" data-comment-number="'+n+'">'
@@ -559,6 +559,19 @@ class ArticleQuality(unittest.TestCase):
         self.publish(self.a,good,quality=quality,comment_stats=stats)
         self.assertEqual(self.db.completed_count(),1)
         self.assertIn('末尾の返信🙂',self.db.article(self.a)['html'])
+
+    def test_worker_html_proof_still_matches_after_local_proxy_repair(self):
+        self.queue(self.a)
+        worker = story() + ('<footer hidden><a class="prepared-image-fallback" '
+            'href="http://127.0.0.1:61002/api/proxy?url=https%3A%2F%2Fexample.test%2Fp">出典</a></footer>')
+        proof = dict(version=2, reader_comments=0,
+                     markup_sha256=hashlib.sha256(worker.encode('utf-8')).hexdigest())
+        self.publish(self.a, worker, quality=proof)
+        saved = self.db.article(self.a)
+        self.assertNotIn('127.0.0.1', saved['html'])
+        self.assertIn('https://example.test/p', saved['html'])
+        self.assertEqual(saved['quality']['markup_sha256'],hashlib.sha256(saved['html'].encode()).hexdigest())
+        self.assertEqual(proof['markup_sha256'],hashlib.sha256(worker.encode()).hexdigest())
 
     def test_structured_cards_need_one_nonempty_visible_body_per_comment(self):
         self.queue(self.a)

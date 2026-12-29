@@ -2165,7 +2165,7 @@ async function fetchPreparedArticleWithRetry(api) {
     }
     try{
       const data=await fetchLiveJSON(api,{},7000);
-      if(data?.article)return data;
+      if(await readerCheckedPayload(data,requestedUrl,requestedRevision))return data;
       lastError=new Error('この記事の本文を取得できません');
     }catch(e){lastError=e;}
   }
@@ -2174,7 +2174,7 @@ async function fetchPreparedArticleWithRetry(api) {
 
 async function loadPreparedArticle() {
   let data=consumePreparedPayload();
-  if (!data?.article) {
+  if (!(await readerCheckedPayload(data,requestedUrl,requestedRevision,true))) {
     const api='/api/ready-article?url='+encodeURIComponent(requestedUrl)+(requestedRevision?'&rev='+encodeURIComponent(requestedRevision):'');
     data=await fetchPreparedArticleWithRetry(api);
   }
