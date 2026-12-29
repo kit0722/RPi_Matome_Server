@@ -1432,6 +1432,66 @@ async function main(){
     breaks:1,lines:['本文一行','二行目 '],emphasis:'大事',safe:true,words:true,errors:2,incomplete:1,refused:true,
     calls:['cdn.syndication.twimg.com']});
   passed('PASS keep publisher post lines, citation labels, safe links and attribution at each reply after X refusal');
+  const restoredQuoteMedia=await p.evaluate(async()=>{
+    const asset=prepareAsset;
+    const key=k=>'/prepared/assets/'+k.repeat(64)+'.jpg';
+    const check=async(native,parts,fail=false)=>{
+      const holder=document.createElement('div'),card=document.createElement('div'),warnings=[];
+      card.className='x-static-card';
+      if(native)card.innerHTML='<img src="'+key('a')+'">';
+      const source=parts.map(k=>'<img data-required-media="1" data-src="https://cdn.example.test/'+k+'.jpg">').join('');
+      holder.innerHTML=source+'<img width="18" height="18" alt="avatar" data-src="https://cdn.example.test/avatar.jpg">';
+      const before=[...holder.querySelectorAll('[data-required-media]')],pending=new Set(before);
+      let calls=0;
+      prepareAsset=async url=>{
+        calls++;
+        if(fail)throw Error('test source unavailable');
+        const k=new URL(url).pathname[1];return key(k==='d'?'a':k);
+      };
+      await restoreXSourceImages(card,[holder],true,warnings,pending);
+      const shown=[...card.querySelectorAll('img')];
+      const accounted=shown.filter(img=>pending.delete(img)).length;
+      return [shown.map(img=>img.getAttribute('src').split('/').pop()[0]).join(''),accounted,
+        pending.size,calls,warnings.filter(w=>w.media_type==='x-image'&&!w.completed&&w.required_reply).length,
+        card.querySelectorAll('a.prepared-image-fallback').length];
+    };
+    try{
+      return [await check(false,['a','a','b']),await check(true,['a','b','d']),
+        await check(false,['a'],true),await check(false,['a','b','c','d','e'])];
+    }finally{prepareAsset=asset}
+  });
+  assert.deepEqual(restoredQuoteMedia[0],['ab',2,0,2,0,0]);
+  passed('PASS carry required quoted pictures through a card replacement and preserve source order');
+  assert.deepEqual(restoredQuoteMedia[1],['ab',2,0,3,0,0]);
+  passed('PASS retain extra publisher photos on a media card and collapse only identical saved bytes');
+  assert.deepEqual(restoredQuoteMedia[2],['',0,1,1,1,1]);
+  passed('PASS a failed quoted picture keeps its retry evidence and is never counted as transferred');
+  assert.deepEqual(restoredQuoteMedia[3],['abc',3,1,4,0,0]);
+  passed('PASS keep the bounded media budget without clearing an unprocessed required photo');
+  const cardTransfer=await p.evaluate(async()=>{
+    const normal=window.fetch,asset=prepareAsset,holder=document.createElement('div');
+    document.body.append(holder);
+    try{
+      const url='https://x.com/letters/status/123456789012';
+      const post=n=>'<div data-reader-post="'+n+'" data-required-reply="1">'+
+        '<blockquote class="twitter-tweet"><p>保存する引用の本文と返信 '+n+
+        '<img data-required-media="1" data-src="https://cdn.example.test/shared.jpg"></p>'+
+        '— 元記事の投稿者 <a href="'+url+'">日付</a></blockquote></div>';
+      holder.innerHTML=post(1)+post(2);
+      protectXEmbeds(holder,location.href);
+      window.fetch=async()=>new Response('',{status:429});
+      prepareAsset=async()=>'/prepared/assets/'+'e'.repeat(64)+'.png';
+      const pending=new Set(holder.querySelectorAll('img[data-required-media="1"]')),before=pending.size;
+      const warnings=[];
+      await prepareXPosts(holder,warnings,pending);
+      cleanupXEmbedDuplicates(holder);
+      const owners=[...holder.querySelectorAll('.x-static-card img')].filter(img=>pending.delete(img))
+        .map(img=>img.closest('[data-reader-post]')?.dataset.readerPost);
+      return [before,owners,pending.size,warnings.filter(w=>w.media_type==='x'&&!w.completed).length];
+    }finally{holder.remove();window.fetch=normal;prepareAsset=asset}
+  });
+  assert.deepEqual(cardTransfer,[2,['1','2'],0,1]);
+  passed('PASS preserve a shared picture at both quoted replies while keeping the X refusal separate');
   const fallbackProof=await p.evaluate(async()=>{
     const original=window.fetch,box=document.createElement('div'),warnings=[];
     document.body.append(box);
@@ -2843,7 +2903,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,143,'article quality check count');
+  assert.equal(completed.size,148,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

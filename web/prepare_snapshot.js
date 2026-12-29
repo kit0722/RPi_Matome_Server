@@ -172,16 +172,25 @@ function xCardPreviewCandidates(tweet) {
   return found;
 }
 
-async function restoreXSourceImages(card,blocks,required,warnings) {
-  // X syndication sometimes returns tweet text but no mediaDetails. The original
-  // extracted embed may still contain the picture. Don't discard that evidence.
-  if(card.querySelector('img,video,.prepared-video'))return;
-  const seen=new Set();
+async function restoreXSourceImages(card,blocks,required,warnings,pendingPictures) {
+  // Count a required photo only if its replacement in this reply reaches
+  // the normal decoding loop. A different image cannot satisfy this check.
+  const hasMedia=!!card.querySelector('img,video,.prepared-video');
+  const files=new Map([...card.querySelectorAll(':scope > img')].map(img=>[img.getAttribute('src'),img]));
+  const seen=new Map();
+  const transfer=(original,replacement)=>{
+    if(replacement&&pendingPictures?.delete(original)){
+      replacement.dataset.requiredMedia='1';
+      pendingPictures.add(replacement);
+    }
+  };
   for(const block of blocks){
     if(!block?.querySelectorAll)continue;
     for(const original of block.querySelectorAll('img')){
+      if(hasMedia&&!pendingPictures?.has(original))continue;
       const raw=original.getAttribute('data-original')||original.getAttribute('data-src')||
         original.getAttribute('data-lazy-src')||original.getAttribute('src')||'';
+      if(!raw)continue;
       let source='';
       try{source=new URL(raw,location.href).href;}catch{}
       if(!/^https?:\/\//i.test(source)&&!/^\/prepared\/assets\//.test(raw))continue;
@@ -189,19 +198,29 @@ async function restoreXSourceImages(card,blocks,required,warnings) {
       if(/(?:avatar|profile.image|profile.images|emoji|icon|logo)/i.test(label))continue;
       const w=Number(original.getAttribute('width')||0),h=Number(original.getAttribute('height')||0);
       if(w&&h&&w<=72&&h<=72)continue;
-      const key=source||raw;if(seen.has(key))continue;seen.add(key);
+      const key=readerFailedPhotoURL(raw)||source||raw;
+      if(seen.has(key)){transfer(original,seen.get(key));continue;}
+      if(seen.size>=4)continue;
+      seen.set(key,null);
       try{
-        const img=document.createElement('img');img.src=await prepareAsset(raw);
-        img.alt=original.alt||'X投稿画像';if(required)img.dataset.requiredMedia='1';
-        card.append(img);
+        const file=await prepareAsset(raw);
+        let img=files.get(file);
+        if(!img){
+          img=document.createElement('img');img.src=file;
+          img.alt=original.alt||'X投稿画像';if(required)img.dataset.requiredMedia='1';
+          const tail=card.querySelector(':scope > .x-static-card,:scope > .x-static-link');
+          card.insertBefore(img,tail);
+          files.set(file,img);
+        }
+        seen.set(key,img);
+        transfer(original,img);
       }catch(error){
         warnings.push({media_type:'x-image',failed_url:key,required_reply:required,
           reason:String(error?.message||error),completed:false});
         const link=document.createElement('a');link.className='prepared-image-fallback';
-        link.href=source||raw;link.target='_blank';link.rel='noopener noreferrer';
+        link.href=key;link.target='_blank';link.rel='noopener noreferrer';
         link.textContent='X画像を開く';card.append(link);
       }
-      if(seen.size>=4)return;
     }
   }
 }
@@ -268,7 +287,7 @@ function retainPublishedQuote(card,source,id){
   return true;
 }
 
-async function prepareXPosts(root, warnings=[]) {
+async function prepareXPosts(root, warnings=[],pendingPictures) {
   joinDetachedReaderQuotes(root);
   const targets=new Map();
   const fallbackBudget={remaining:2};
@@ -444,7 +463,7 @@ async function prepareXPosts(root, warnings=[]) {
           info.textContent='Xの追加情報を取得できませんでした';msg.after(info);
         }
       }
-      await restoreXSourceImages(card,existing,required,warnings);
+      await restoreXSourceImages(card,existing,required,warnings,pendingPictures);
       primary.replaceWith(card);
       for(const extra of existing)if(extra!==primary)extra.remove();
     }
@@ -700,7 +719,7 @@ async function prepareSnapshot(info) {
   stripArticleFooterJunk(root);
   removeFloatingDuplicates(root);
   await prepareInstagramPosts(root,warnings);
-  await prepareXPosts(root,warnings);
+  await prepareXPosts(root,warnings,pendingPictures);
   if(warnings.some(w=>w.media_type==='x'&&w.reason==='X投稿の参照先が一致しません')){
     const context=info.newsPostIds?.length?'NEWS4VIPの複数X投稿':info.jinPostIds?.length?'JINの複数X投稿':'X投稿';
     throw new Error('記事品質: '+context+'の参照先が一致しません');

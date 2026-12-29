@@ -19,8 +19,17 @@ class XCardPreviewTests(unittest.TestCase):
     def test_retains_picture_from_original_x_embed(self):
         source=(ROOT/'web/prepare_snapshot.js').read_text(encoding='utf-8')
         self.assertIn('async function restoreXSourceImages',source)
-        self.assertIn('await restoreXSourceImages(card,existing,required,warnings)',source)
-        self.assertIn('img.src=await prepareAsset(raw)',source)
+        self.assertIn('await prepareXPosts(root,warnings,pendingPictures)',source)
+        self.assertIn('await restoreXSourceImages(card,existing,required,warnings,pendingPictures)',source)
+        helper=source.split('async function restoreXSourceImages',1)[1].split('\n}',1)[0]
+        self.assertIn('const file=await prepareAsset(raw)',helper)
+        self.assertIn('img.src=file',helper)
+        self.assertIn('card.insertBefore(img,tail)',helper)
+        self.assertIn('pendingPictures?.delete(original)',helper)
+        self.assertIn('pendingPictures.add(replacement)',helper)
+        self.assertLess(helper.index('img.src=file'),helper.index('transfer(original,img)'))
+        self.assertLess(helper.index('card.insertBefore(img,tail)'),helper.index('transfer(original,img)'))
+        self.assertNotIn('pendingPictures.clear()',source)
 
     def test_shortlink_is_clickable(self):
         source=(ROOT/'web/prepare_snapshot.js').read_text(encoding='utf-8')
