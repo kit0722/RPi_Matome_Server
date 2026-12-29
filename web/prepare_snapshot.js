@@ -965,6 +965,7 @@ async function prepareSnapshot(info) {
   cleanupXEmbedDuplicates(root);
   joinDetachedReaderQuotes(root,true);
   stripRestoredOffers(root);
+  removeRepeatedReaderLead(root,info.finalUrl||requestedUrl,info.title);
   // The same bytes may have several source URLs. Compare the resolved files
   // after preparation, with GIFs keyed by their animation and not the poster.
   retainReaderPhotos(root,canonicalMediaKey,readerMediaKeys());

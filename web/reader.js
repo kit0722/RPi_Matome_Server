@@ -8819,11 +8819,14 @@ function offerOnlyPage(doc,base,title){
   const host=mediaHost(base);
   if(!/^\/archives\/\d+\.html$/.test(new URL(base).pathname))return false;
   if(host==='itsoku.org'||host==='jin115.com'){
-    if(!/(?:セール|割引|クーポン|\d[%％]|半額|特価|還元)/.test(title))return false;
+    const grabBag=host==='itsoku.org'&&/Amazon/i.test(title)&&title.includes('福袋');
+    if(!grabBag&&!/(?:セール|割引|クーポン|\d[%％]|半額|特価|還元)/.test(title))return false;
     const it=host==='itsoku.org';
     const sections=doc.querySelectorAll(it?'.article-body-inner':'.article_bodymore');
     if(sections.length!==1)return false;
     const body=sections[0];
+    if(grabBag&&(!body.textContent.includes('アフィリエイト広告')||
+       doc.querySelector('.comment-body,.comment-text,.comment-list li,[itemprop="comment"],.site-feedback-card,.comment-entry')))return false;
     const scope=doc.querySelectorAll(it?'.article-body-inner,.article-body-more':'.article_body,.article_bodymore');
     for(const el of scope){
       if(el.querySelector('.t_h,.t_b,.resBody,.res_head,.twitter-tweet,video,iframe[src*="youtube"],a[href*="/test/read.cgi/"]')||

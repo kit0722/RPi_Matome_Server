@@ -2195,6 +2195,7 @@ async function loadPreparedArticle() {
   const template=document.createElement('template');template.innerHTML=readerMediaMarkup(article.html);
   repairStoredImageNotices(template.content);
   restoreInnerProductText(template.content,article.original_url||requestedUrl,article.html);
+  removeRepeatedReaderLead(template.content,article.original_url||requestedUrl,article.title);
   removeStoredShareLabel(template.content,article.original_url||requestedUrl,article.title);
   removeLegacyForumCopies(template.content,article);
   if(typeof cleanStoredArticleLinks==='function')cleanStoredArticleLinks(template.content,article.original_url||requestedUrl);

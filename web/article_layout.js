@@ -1267,6 +1267,69 @@ function restoreInnerProductText(root,base,html){
 // Older articles lost the publisher's "hidden" class during sanitization.
 // Limit the display repair to the known two-span shape, origin, URL and
 // headline. Never strip an ordinary link or a reader's discussion of it.
+// These mastheads survive the publisher's mobile templates. Never search
+// through reply text, quoted material or the comment thread for a match.
+function removeRepeatedReaderLead(root,base,title){
+  let page;
+  try{page=new URL(base);}catch{return;}
+  const host=page.hostname.replace(/^www\./,'');
+  if(!['nwknews.jp','kanasoku.info','kyousoku.net'].includes(host))return;
+  const head=root.querySelector('[data-reader-head]');
+  if(!head)return;
+  const inside='a,blockquote,pre,code,.t_b,.site-feedback-section,.site-feedback-card,.comment-body,[data-reader-post],[data-reader-head]';
+  const extra=el=>[...el.childNodes].some(n=>n.nodeType===3&&n.textContent.trim());
+  if(host==='nwknews.jp'){
+    for(const list of root.querySelectorAll('ul')){
+      if(!(list.compareDocumentPosition(head)&Node.DOCUMENT_POSITION_FOLLOWING)||
+         list.contains(head)||list.closest(inside)||extra(list)||list.children.length!==2)continue;
+      const paths=new Set();
+      for(const [index,li] of [...list.children].entries()){
+        const link=li.firstElementChild;
+        if(!li.matches('li')||li.childElementCount!==1||extra(li)||
+           !link?.matches('a[href][title]')||link.childElementCount)break;
+        const label=link.title.trim(),text=link.textContent.trim();
+        if(!label||text!==(index?label+' >':'< '+label))break;
+        try{
+          const target=new URL(link.getAttribute('href'),base);
+          if(target.origin!==page.origin||target.search||target.hash||
+             target.pathname===page.pathname||!/^\/archives\/\d+\.html$/.test(target.pathname))break;
+          paths.add(target.pathname);
+        }catch{break;}
+      }
+      if(paths.size===2){list.remove();return;}
+    }
+    return;
+  }
+  const previous=node=>{
+    let n=node.previousSibling;
+    while(n?.nodeType===3&&!n.textContent.trim())n=n.previousSibling;
+    return n;
+  };
+  const prior=previous(head),headline=String(title||'').trim();
+  if(headline.length<12||!prior?.matches||prior.closest(inside))return;
+  if(host==='kanasoku.info'&&prior.matches('br')){
+    // Removing a template comment may have split the title into text nodes.
+    const lines=[];
+    for(let n=prior.previousSibling;n;n=n.previousSibling){
+      if(n.nodeType!==3)return;
+      lines.push(n);
+    }
+    if(lines.reverse().map(n=>n.textContent).join('').trim()===headline){
+      for(const n of lines)n.remove();
+      prior.remove();
+    }
+  }
+  if(host==='kyousoku.net'&&prior.matches('dd')&&!previous(prior)&&
+     prior.children.length===3&&!extra(prior)){
+    const [line,br,photo]=prior.children;
+    const key=s=>s.trim().replace(/[・…]+$/u,'').replace(/([！!？?])\1+/gu,'$1');
+    if(line.matches('span')&&!line.childElementCount&&br.matches('br')&&photo.matches('img')&&
+       key(headline).length>=12&&key(line.textContent)===key(headline)){
+      line.remove();br.remove();
+    }
+  }
+}
+
 function removeStoredShareLabel(root,base,title){
   if(!base||!title)return;
   let host;

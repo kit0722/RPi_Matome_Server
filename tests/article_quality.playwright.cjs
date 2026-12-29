@@ -1470,6 +1470,44 @@ async function main(){
   passed('PASS preserve the isolated opening quote and the direct or contained reactions in page order');
   assert.deepEqual(quoteLayouts.slice(2),[[],[],[],[]]);
   passed('PASS reject hidden and ad reactions, ambiguous quote containers and duplicate permalinks');
+  const leadSafety=await p.evaluate(()=>{
+    const headline='表紙付きの特集記事をどう読むか考えた';
+    function clean(host,lead,title=headline,within=''){
+      const root=document.createElement('div');
+      root.innerHTML=lead+'<div data-reader-head="1">1</div><div data-reader-post="1">本文'+within+'</div>';
+      for(const marker of root.querySelectorAll('i[data-template]'))marker.remove();
+      removeRepeatedReaderLead(root,'https://'+host+'/archives/100.html',title);
+      return [root.textContent,root.querySelectorAll('img').length,root.querySelectorAll('a').length];
+    }
+    const cover='<dd><span>'+headline+'…</span><br><img alt="表紙"></dd>';
+    const pane='<ul><li><a title="前の記事の見出し" href="https://nwknews.jp/archives/90.html">&lt; 前の記事の見出し</a></li>'+
+      '<li><a title="次の記事の見出し" href="https://nwknews.jp/archives/101.html">次の記事の見出し &gt;</a></li></ul>';
+    const intro=headline+'<br>';
+    const market='<div class="article-body-inner"><p>本記事はアフィリエイト広告を含みます。</p>'+
+      Array.from({length:12},(_,i)=>'<div class="amazon Default"><div class="itemTitle"><a href="https://www.amazon.co.jp/dp/B00TEST0'+(i+10)+'?tag=demo-22">商品</a></div></div>').join('')+'</div>';
+    const shop=(html,title='Amazonの年末福袋')=>offerOnlyPage(new DOMParser().parseFromString(html,'text/html'),'https://itsoku.org/archives/100.html',title);
+    return {nav:clean('nwknews.jp',pane,headline,pane),normal:clean('nwknews.jp',pane.replace('次の記事の見出し &gt;','出典')),
+      wrong:clean('nwknews.jp',pane.replace('/90.html','/100.html')),other:clean('example.org',pane),
+      split:clean('kanasoku.info',intro.replace('特集','特<i data-template></i>集')),
+      opener:clean('kanasoku.info',intro),notSame:clean('kanasoku.info',intro,headline+'第2部'),
+      cover:clean('kyousoku.net',cover,headline+'・・・・・・'),quote:clean('kyousoku.net','',headline,cover),
+      source:clean('kanasoku.info','<a href="/info">'+headline+'</a><br>'),
+      offers:[shop(market),shop(market.replace('アフィリエイト広告','写真')),shop(market.replace('<p>','<div class="t_b">返信</div><p>')),
+              shop(market+'<li class="comment-body">読者の意見</li>'),shop(market,'福袋の中身について語る')]};
+  });
+  assert.equal(leadSafety.nav[2],2);
+  assert.deepEqual([leadSafety.normal[2],leadSafety.wrong[2],leadSafety.other[2]],[2,2,2]);
+  passed('PASS remove the paired publisher pager ahead of the first reply only, preserving genuine links and in-post lists');
+  assert.deepEqual(leadSafety.opener,['1本文',0,0]);
+  assert.deepEqual(leadSafety.split,leadSafety.opener);
+  assert(leadSafety.notSame[0].startsWith('表紙付き'));
+  assert.equal(leadSafety.source[2],1);
+  passed('PASS remove an exact standalone Kana headline at the opener without removing linked or different text');
+  assert.deepEqual(leadSafety.cover,['1本文',1,0]);
+  assert(leadSafety.quote[0].includes('表紙付き')&&leadSafety.quote[1]===1);
+  passed('PASS remove repeated Kyousoku headline text before the cover while retaining the picture and quoted text');
+  assert.deepEqual(leadSafety.offers,[true,false,false,false,false]);
+  passed('PASS exclude a tagged grab bag catalogue only with an affiliate notice and without an actual discussion');
   const earlyArticle=await p.evaluate(()=>{
     const sponsor='<a rel="sponsored nofollow" href="https://www.amazon.co.jp/dp/1234567890?tag=demo-22"><img alt="表紙"><span>【PR】作品をAmazonで見る</span></a>';
     const base='https://nwknews.jp/archives/1234.html';
@@ -2986,7 +3024,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,156,'article quality check count');
+  assert.equal(completed.size,160,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }
