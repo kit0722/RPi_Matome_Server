@@ -1378,3 +1378,13 @@ html #content .reader-clip-preview .prepared-video-play span::after {
   clip-path:polygon(0 0,100% 50%,0 100%); background:white;
 }
 html #content .reader-clip-preview .prepared-video-source { pointer-events:auto; }
+
+/* A thumbnail error must not collapse the absolute play glyph onto its label. */
+html #content .youtube-inline-thumb .prepared-image-fallback {
+  display:block; box-sizing:border-box; margin:0; padding:76px 8px 12px;
+  min-height:110px; background:#202126; color:#ededf0; text-align:center;
+  font-size:0.875rem; line-height:1.45; border:0;
+}
+html #content .youtube-inline-thumb .prepared-image-fallback ~ .youtube-inline-play {
+  top:36px;
+}

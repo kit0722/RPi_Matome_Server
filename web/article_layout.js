@@ -17,6 +17,9 @@ function formatPreparedReplies(root){
     head.classList.add('reply-meta');
     head.classList.remove('matome-normal-flow');
     for(const key of ['line-height','padding-top','padding-bottom','margin-top','margin-bottom','height','max-height'])head.style.removeProperty(key);
+    // A picture between two pieces of metadata cannot be moved safely.
+    // Leave the mixed node intact rather than removing it with replaceChildren.
+    if(head.querySelector('img,video,iframe,.prepared-video,.prepared-image-fallback'))continue;
     const rest=head.textContent.trim().replace(/^(?:[>＞]{1,2}\s*)?\d{1,6}\s*[:：.]?\s*/, '').replace(/^名前\s*[:：]\s*/,'');
     const label=document.createElement('strong');
     label.textContent=number;
@@ -1279,22 +1282,27 @@ function isPublisherListing(raw){
 // photographs below the date in the header. Formatting a mixed node with
 // replaceChildren would otherwise destroy the picture and its zoom link.
 function splitReaderHeaderPhotos(root){
-  for(const h of root.querySelectorAll('[data-reader-head]:not([data-reader-number])')){
-    const text=h.textContent.trim(),num=/^(?:[>＞]{1,2}\s*)?(\d{1,6})\b/.exec(text)?.[1];
-    if(!num||text.length>260||h.querySelector('iframe,video,blockquote,.prepared-video,.x-static-card'))continue;
-    const imgs=[...h.querySelectorAll('img')];
-    if(!imgs.length)continue;
+  for(const h of root.querySelectorAll('[data-reader-head]')){
+    const imgs=[...h.querySelectorAll('img,.prepared-image-fallback')];
+    if(!imgs.length||h.querySelector('iframe,video,blockquote,.prepared-video,.x-static-card'))continue;
     const walker=document.createTreeWalker(h,NodeFilter.SHOW_TEXT);
-    let first=null,last=null;
+    let first=null,last=null,headline='';
     while(walker.nextNode()){
-      if(!walker.currentNode.textContent.trim())continue;
-      if(!first)first=walker.currentNode;
-      last=walker.currentNode;
+      const node=walker.currentNode;
+      // A visible retry message belongs to the picture, not to the name or ID.
+      if(node.parentElement.closest('.prepared-image-fallback'))continue;
+      headline+=node.textContent;
+      if(!node.textContent.trim())continue;
+      if(!first)first=node;
+      last=node;
     }
-    if(!first)continue;
+    const text=headline.trim(),num=/^(?:[>＞]{1,2}\s*)?(\d{1,6})\b/.exec(text)?.[1];
+    if(!first||!num||text.length>260||(h.dataset.readerNumber&&h.dataset.readerNumber!==num))continue;
     const leading=[],trailing=[];
     for(const img of imgs){
-      const anchor=img.closest('a'),unit=anchor&&h.contains(anchor)&&!anchor.textContent.trim()?anchor:img;
+      const anchor=img.closest('a');
+      const unit=anchor&&h.contains(anchor)&&(!anchor.textContent.trim()||
+        (img.matches('.prepared-image-fallback')&&anchor.textContent.trim()===img.textContent.trim()))?anchor:img;
       if((unit.compareDocumentPosition(first)&Node.DOCUMENT_POSITION_FOLLOWING))leading.push(unit);
       else if((last.compareDocumentPosition(unit)&Node.DOCUMENT_POSITION_FOLLOWING))trailing.push(unit);
     }
@@ -1994,7 +2002,35 @@ const removedReaderAsset='/prepared/assets/9b5936f4006146e4e1e9025b474c02863c0b5
 function removedReaderImage(value){
   return typeof value==='string' && value.startsWith(removedReaderAsset);
 }
+// The local asset proxy is scoped to one preparation session. A saved
+// failure link must remain usable after the reader changes devices or ports.
+function readerFailedPhotoURL(raw){
+  if(!raw)return '';
+  try{
+    let u=new URL(raw,location.href);
+    const local=v=>v.origin===location.origin||['127.0.0.1','localhost','[::1]'].includes(v.hostname);
+    if(local(u)&&u.pathname==='/api/proxy')u=new URL(u.searchParams.get('url')||'');
+    return !local(u)&&/^https?:$/.test(u.protocol)&&!u.username&&!u.password?u.href:'';
+  }catch{return '';}
+}
+function readerPosterUnavailable(button){
+  // Keep one keyboard/tap target. An image URL nested inside the play
+  // button can steal a tap and navigate away from the article.
+  button.setAttribute('aria-label','YouTube動画を再生（サムネイル取得不可）');
+  const note=button.ownerDocument.createElement('span');
+  note.className='prepared-image-fallback';
+  note.textContent='サムネイル取得不可';
+  return note;
+}
 function repairStoredImageNotices(root){
+  for(const note of root.querySelectorAll('.youtube-inline-thumb a.prepared-image-fallback')){
+    note.replaceWith(readerPosterUnavailable(note.closest('.youtube-inline-thumb')));
+  }
+  for(const a of root.querySelectorAll('a.prepared-image-fallback[href]')){
+    const url=readerFailedPhotoURL(a.getAttribute('href'));
+    if(url)a.setAttribute('href',url);
+    else a.removeAttribute('href');
+  }
   // Old caches are immutable. Keep both surrounding links and all text,
   // and prefer a usable animation if the missing item is only a poster.
   for(const img of root.querySelectorAll('img[src^="'+removedReaderAsset+'"],img[data-prepared-gif^="'+removedReaderAsset+'"]')){

@@ -624,14 +624,31 @@ async function prepareVideoPoster(media,base,warnings){
   }
 }
 
+// A proxied source and its decoded URL represent a single attempt. The
+// request map can retry on a later article without retrying every alias now.
+function snapshotPictureSources(candidates){
+  if(candidates.length<2)return candidates;
+  const seen=new Set();
+  return candidates.filter(raw=>{
+    const key=readerFailedPhotoURL(raw)||raw;
+    if(seen.has(key))return false;
+    seen.add(key);
+    return true;
+  });
+}
+function missingOriginalGif(raw){
+  const url=readerFailedPhotoURL(raw);
+  return url&&isGifUrl(url)&&!isReaderSpacer(url)?url:'';
+}
 async function prepareSnapshot(info) {
   const root=contentEl;
   // Comment cards are never evidence that the article itself is readable.
   if(info.feedbackPages?.some(rows=>rows.length)){
     for(const section of root.querySelectorAll('.site-feedback-section'))section.remove();
   }
-  const requiredExpected=root.querySelectorAll('img[data-required-media="1"]').length;
-  let requiredResolved=0;
+  // Count original nodes. A failed download has its own warning, and a
+  // newly inserted image cannot stand in for one lost during cleanup.
+  const pendingPictures=new Set(root.querySelectorAll('img[data-required-media="1"]'));
   const warnings=[...(info.quoteWarnings||[])];
   for(const el of root.querySelectorAll('[data-media-warning]')){
     warnings.push({media_type:el.dataset.mediaWarning||'media',failed_url:el.dataset.failedUrl||'',reason:'本文整形前のメディア解決失敗',completed:false});
@@ -718,6 +735,7 @@ async function prepareSnapshot(info) {
         /^https?:\/\/i\.imgur\.com\//i.test(next.dataset.src)) {
       prepareAsset(next.dataset.src).catch(()=>{});
     }
+    pendingPictures.delete(img);
     const candidates = typeof animationCandidates === 'function' ? animationCandidates(img) : [
       img.dataset.hoverGifSrc, linkedGifUrl(img), img.getAttribute('data-src'),
       img.getAttribute('data-original'), img.getAttribute('data-lazy-src'), img.getAttribute('src')
@@ -754,7 +772,7 @@ async function prepareSnapshot(info) {
       lastError = e;
       chosen = null;
     }
-    for (const raw of (chosen ? [] : candidates.slice(0, 10))) {
+    for (const raw of (chosen ? [] : snapshotPictureSources(candidates).slice(0, 10))) {
       try {
         const local=await prepareAsset(raw);
         const response=await fetch(local);
@@ -772,7 +790,10 @@ async function prepareSnapshot(info) {
           chosen={local,animatedImage:false};
         }
         break;
-      } catch (e) { lastError=e; }
+      } catch (e) {
+        lastError=e;
+        if(!requestedGif)requestedGif=missingOriginalGif(raw);
+      }
     }
     if(requestedGif && !chosen?.animatedImage){
       warnings.push({media_type:'gif',failed_url:requestedGif,required_reply:true,
@@ -783,7 +804,7 @@ async function prepareSnapshot(info) {
     }
     if (!chosen) {
       const required=img.dataset.requiredMedia==='1';
-      const raw=String(candidates[0]||img.getAttribute('src')||'').trim();
+      const raw=candidates.map(readerFailedPhotoURL).find(Boolean)||readerFailedPhotoURL(img.getAttribute('src'));
       const textLen=cleanText(root.textContent||'').length;
       const otherMedia=[...root.querySelectorAll('img,video,iframe,blockquote,.x-static-card,.instagram-static-card')].filter(x=>x!==img).length;
       const firstReplyMedia=required && !!img.closest?.('[data-required-reply="1"]');
@@ -793,17 +814,21 @@ async function prepareSnapshot(info) {
       }
       warnings.push({media_type:'image',failed_url:raw,required_reply:firstReplyMedia,
         reason:String(lastError?.message||lastError||'取得失敗'),completed:false});
-      // Keep the article publishable when one image fails and useful body/other media remains.
-      // Semantic images in reply #1 / image-only replies are handled above and stay retryable.
-      const fallback=document.createElement(raw?'a':'span');
+      const movieButton=img.closest('.youtube-inline-thumb');
+      if(movieButton){
+        img.replaceWith(readerPosterUnavailable(movieButton));
+        continue;
+      }
+      const linked=img.closest('a[href]');
+      const fallback=document.createElement(raw&&!linked?'a':'span');
       fallback.className='prepared-image-fallback';
-      if(raw){try{fallback.href=new URL(raw,info.finalUrl||requestedUrl).href;}catch{fallback.href=raw;}fallback.target='_blank';fallback.rel='noopener noreferrer';}
+      if(raw&&!linked){fallback.href=raw;fallback.target='_blank';fallback.rel='noopener noreferrer';}
       const alt=String(img.getAttribute('alt')||'').trim();
-      fallback.textContent=alt ? `画像を取得できません: ${alt}` : '画像を取得できません（元画像を開く）';
+      fallback.textContent=alt ? '画像を取得できません: '+alt :
+        (raw&&!linked?'画像を取得できません（元画像を開く）':'画像を取得できません');
       img.replaceWith(fallback);
       continue;
     }
-    if (img.dataset.requiredMedia==='1') requiredResolved++;
     if (chosen.animatedImage) {
       img.dataset.preparedGif=chosen.animated;img.dataset.preparedPoster=chosen.poster;
       img.src=chosen.poster;img.dataset.gifClickMode='1';
@@ -815,11 +840,11 @@ async function prepareSnapshot(info) {
     }
     img.removeAttribute('srcset');img.loading='lazy';img.decoding='async';
   }
-  if(requiredResolved < requiredExpected){
+  if(pendingPictures.size){
     const textLen=cleanText(root.textContent||'').length;
     const otherMedia=root.querySelectorAll('img,video,iframe,blockquote,.x-static-card,.instagram-static-card').length;
     if(textLen<60 && otherMedia===0) throw new Error('重要画像が本文整形中に失われました');
-    warnings.push({media_type:'image',failed_url:'',reason:`重要画像 ${requiredExpected-requiredResolved}件が本文整形中に失われました`,completed:false});
+    warnings.push({media_type:'image',failed_url:'',reason:`重要画像 ${pendingPictures.size}件が本文整形中に失われました`,completed:false});
   }
   const film=[...root.querySelectorAll('video,audio')];
   const ids=film.length?[...new Set([...root.querySelectorAll('a[href]')].map(a=>xStatusId(a.href)).filter(Boolean))]:[];

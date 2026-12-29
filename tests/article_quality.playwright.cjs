@@ -1002,6 +1002,69 @@ async function main(){
   });
   assert.deepEqual(continued,[['1','出典続き',1],['3','前半後半',1],['5','次のレス',0]]);
   passed('PASS empty bold opener, sibling citation and gallery stay inside their own reply');
+  const damagedHead=await p.evaluate(()=>{
+    const box=document.createElement('div');
+    const retry='<a class="prepared-image-fallback" href="https://example.test/recover.jpg">画像を取得できません</a>';
+    box.innerHTML='<div data-reader-head="1">'+retry+'<img src="/actual.jpg"><br>1: 記者 2026/12/29 ID:a</div>'+
+      '<div data-reader-post="1">先頭</div>'+
+      '<div data-reader-head="2">13：読者 12:34 ID:b<span class="prepared-image-fallback">配信元に画像がありません</span></div>'+
+      '<div data-reader-post="2">末尾</div>'+
+      '<div data-reader-head="3" data-reader-number="15"><img src="/last.jpg">15: 引用</div>'+
+      '<div data-reader-post="3">本文</div>';
+    formatPreparedReplies(box);const once=box.innerHTML;
+    formatPreparedReplies(box);
+    return [[...box.querySelectorAll('[data-reader-head]')].map(h=>[h.dataset.readerNumber,h.textContent]),
+      [...box.querySelectorAll('img,.prepared-image-fallback')].map(n=>[n.getAttribute('src')||n.getAttribute('href')||n.textContent,
+        n.closest('[data-reader-post]')?.dataset.readerPost||'']),
+      box.querySelector('[data-reader-post="2"]').textContent,once===box.innerHTML];
+  });
+  assert.deepEqual(damagedHead,[[['1','1　記者 2026/12/29 ID:a'],['13','13　読者 12:34 ID:b'],['15','15　引用']],
+    [['https://example.test/recover.jpg',''],['/actual.jpg',''],['配信元に画像がありません','2'],['/last.jpg','']],
+    '配信元に画像がありません末尾',true]);
+  passed('PASS isolate failed lead and trailing photos from reply headers without losing adjacent text');
+  const missingMovie=await p.evaluate(()=>{
+    const item=document.createElement('article');
+    item.innerHTML='<div class="youtube-inline-card" data-youtube-id="test0000001">'+
+      '<button type="button" class="youtube-inline-thumb"><a class="prepared-image-fallback" href="https://i.ytimg.com/vi/test0000001/hqdefault.jpg">取得失敗</a>'+
+      '<span class="youtube-inline-play">▶</span></button></div>';
+    document.body.append(item);
+    try{
+      repairStoredImageNotices(item);const once=item.innerHTML;repairStoredImageNotices(item);
+      const b=item.querySelector('button'),label=b.querySelector('.prepared-image-fallback'),play=b.querySelector('.youtube-inline-play');
+      let taps=0;b.addEventListener('click',()=>taps++);play.click();
+      return [item.querySelector('a')===null,b.ariaLabel.includes('再生'),label.textContent,
+        once===item.innerHTML,b.closest('[data-youtube-id]').dataset.youtubeId,taps];
+    }finally{item.remove();}
+  });
+  assert.deepEqual(missingMovie,[true,true,'サムネイル取得不可',true,'test0000001',1]);
+  passed('PASS missing external poster preserves the video and a single play target in older caches');
+  const attempted=await p.evaluate(()=>{
+    const gif='https://example.org/original.gif?ver=1',proxy=location.origin+'/api/proxy?url='+encodeURIComponent(gif);
+    const still='https://example.org/preview.jpg',local='/prepared/assets/offline.png',inline='data:image/png;base64,AA';
+    return [snapshotPictureSources([proxy,gif,still,local,inline,still]),
+      [proxy,still,local,inline,'https://example.org/blank.gif'].map(missingOriginalGif),proxy,gif];
+  });
+  assert.deepEqual(attempted.slice(0,2),[[attempted[2],'https://example.org/preview.jpg','/prepared/assets/offline.png','data:image/png;base64,AA'],
+    [attempted[3],'','','','']]);
+  passed('PASS distinguish a missing GIF from static fallbacks and avoid duplicate requests for the same URL');
+  const originalPhoto=await p.evaluate(()=>{
+    const direct='https://example.org/pic.jpg?fit=1200&ref=a%2Bb';
+    const wrap=url=>location.origin+'/api/proxy?url='+encodeURIComponent(url);
+    const root=document.createElement('div');
+    root.innerHTML='<a class="prepared-image-fallback" href="'+wrap(direct)+'">再表示</a>'+
+      '<a class="prepared-image-fallback" href="'+wrap('javascript:void(1)')+'">不明</a>'+
+      '<a href="'+wrap(direct)+'">本文の参照先</a>';
+    repairStoredImageNotices(root);const once=root.innerHTML;repairStoredImageNotices(root);
+    const links=[...root.querySelectorAll('a')].map(a=>a.getAttribute('href'));
+    return [links[0]===direct,links[1]===null,links[2]===wrap(direct),once===root.innerHTML,root.textContent,
+      [wrap(direct),'/api/proxy?url='+encodeURIComponent(direct),direct,'https://example.org/api/proxy?url=published',
+        'data:image/gif;base64,AA','file:///private','https://name@example.org/p.jpg',wrap('javascript:alert(1)'),wrap(wrap(direct)),
+        '/prepared/assets/image.jpg'].map(s=>readerFailedPhotoURL(s))];
+  });
+  const exactPhoto='https://example.org/pic.jpg?fit=1200&ref=a%2Bb';
+  assert.deepEqual(originalPhoto,[true,true,true,true,'再表示不明本文の参照先',
+    [exactPhoto,exactPhoto,exactPhoto,'https://example.org/api/proxy?url=published','','','','','','']]);
+  passed('PASS failed image links point to the publisher and preserve encoded queries while unsafe targets stay inert');
   const artwork=await p.evaluate(()=>{
     const root=document.createElement('div');
     root.innerHTML='<div data-reader-head="1"><a href="/zoom"><img src="/lead.jpg"></a><br>1：投稿者 12:34 ID:x</div>'+
@@ -2684,7 +2747,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,132,'article quality check count');
+  assert.equal(completed.size,136,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }
