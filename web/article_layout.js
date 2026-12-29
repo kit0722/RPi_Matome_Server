@@ -562,6 +562,7 @@ function trimPublisherControls(root,url,host,href,posts,safe){
     // <b> tags wrapping the following article. Remove only a leading run
     // before the first real post. Never discard the enclosing container.
     heading('.column-inner-2 > b,div > b',/^推薦記事[!！]$/);
+    heading('div,p,b',/^オススメ・最新記事[!！]{3}$/);
     const clause=el=>{
       const nodes=[],walk=(root.ownerDocument||document).createTreeWalker(el,NodeFilter.SHOW_TEXT);
       let row;
@@ -922,6 +923,17 @@ function removePublisherNavigation(root,base){
   }
   if(host==='nwknews.jp'){
     removeBoxes('.article-footer .article-author,.random-article-box');
+    // A long feature has one jump after each chapter. The site index
+    // isn't part of the reader. Retain user quotes and real cross-links.
+    for(const a of root.querySelectorAll('a[href$="#nwk-index"]')){
+      const target=href(a);
+      if(a.closest(protectedText)||a.children.length||!target||
+         target.hostname!==url.hostname||target.pathname!==url.pathname||
+         !/^↑\s*目次へ戻る$/.test(a.textContent.trim()))continue;
+      const box=a.parentElement;
+      a.remove();
+      if(box&&box!==root&&box.matches('div,p')&&!box.children.length&&!box.textContent.trim())box.remove();
+    }
     // This cross-promotion also occurs before the first post. Discard it
     // before requesting a thumbnail. Never delete a quoted example.
     for(const label of root.querySelectorAll('table b')){
@@ -1731,6 +1743,15 @@ function articlePhotoEvidence(img,key,base,prepared=false){
     if(new URL(base,location.href).hostname.toLowerCase().replace(/^www\./,'')!=='iphone-mania.jp')return key;
     const raw=img.getAttribute('data-src')||img.getAttribute('src');
     let origin=new URL(raw,location.href);
+    // Before cleanup the mobile viewer has already switched to a
+    // thumbnail. Require the local route and its single source to agree
+    // with the stored full-size path. Never accept an arbitrary redirect.
+    if(prepared && origin.origin===location.origin && origin.pathname==='/api/mobile-image'){
+      const paths=origin.searchParams.getAll('src');
+      if(paths.length!==1||paths[0]!==img.dataset.originalSrc||
+         !/^\/prepared\/assets\/[0-9a-f]{64}\.(?:jpe?g|png|webp|avif)$/i.test(paths[0]))return key;
+      origin=new URL(paths[0],location.href);
+    }
     // A saved photo has a content-addressed path, not the original URL.
     // Restrict this exception to a captioned figure in the final viewer.
     if(prepared && origin.origin===location.origin && /^\/prepared\/assets\/[0-9a-f]{64}\.(?:jpe?g|png|webp|avif)$/i.test(origin.pathname) &&

@@ -8605,6 +8605,7 @@ function sanitizeRequiredFirstReply(raw, baseUrl) {
     const header=clone.querySelector('.ent_res>[data-reader-head][data-reader-number="1"]');
     if(header)header.parentElement.dataset.gossipReplyUnit='1';
   }
+  cleanStoredArticleLinks(clone,baseUrl);
   captureArticleMedia(clone,baseUrl);
   clone.dataset.rawFirstReply='1';
   clone.dataset.requiredReply='1';
@@ -8644,8 +8645,8 @@ function sanitizeRequiredFirstReply(raw, baseUrl) {
       const n=attr.name.toLowerCase();
       if(n.startsWith('on') || n==='style' || n==='class' || n==='id' || n==='width' || n==='height' || n==='srcset' || n==='sizes') el.removeAttribute(attr.name);
     }
-    if(el.tagName==='A') {
-      const href=absUrl(el.getAttribute('href')||'',baseUrl);
+    if(el.tagName==='A'&&el.hasAttribute('href')) {
+      const href=absUrl(el.getAttribute('href'),baseUrl);
       if(href) el.setAttribute('href',href);
       el.setAttribute('target','_self'); el.setAttribute('rel','noopener');
     } else if(el.tagName==='IMG') {

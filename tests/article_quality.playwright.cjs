@@ -1593,6 +1593,41 @@ async function main(){
   passed('PASS a dated opening message excludes the cover and a counter cannot introduce a bogus reply');
   assert.deepEqual(leads.slice(4),[2,2]);
   passed('PASS already saved duplicate covers do not hide photos intentionally quoted by two different replies');
+  const jumps=await p.evaluate(()=>{
+    const root=document.createElement('div');
+    const link='<div><a href="#nwk-index">↑ 目次へ戻る</a></div>';
+    const words='<div><a href="#nwk-index">見出しの資料</a></div>';
+    const story='<div data-reader-post="1">'+link+'</div>';
+    const comment='<div class="site-feedback-card">'+link+'</div>';
+    const earlier='<div><a href="/other#nwk-index">↑ 目次へ戻る</a></div>';
+    const check=host=>{
+      root.innerHTML=link+words+story+comment+earlier;
+      removePublisherNavigation(root,'https://'+host+'/archives/101.html');
+      return [root.querySelectorAll('a').length,root.querySelector('[data-reader-post] a')?.textContent,
+        !!root.querySelector('.site-feedback-card a'),root.innerText.includes('見出しの資料'),
+        !!root.querySelector('a[href^="/other"]')];
+    };
+    return [check('nwknews.jp'),check('example.test')];
+  });
+  assert.deepEqual(jumps,[[4,'↑ 目次へ戻る',true,true,true],[5,'↑ 目次へ戻る',true,true,true]]);
+  passed('PASS remove only repeated publisher jumps to the missing local chapter menu and keep replies and sources');
+  const firstMedia=await p.evaluate(()=>{
+    const sample=document.implementation.createHTMLDocument('').body;
+    const path='video.twimg.com/ext_tw_video/1111938474/pu/vid/avc1/640x320/EN-57.mp4';
+    const broken='htttps://'+path;
+    sample.innerHTML='<div class="ent_res"><p><a name="target"></a><a href="'+broken+'">'+broken+
+      '</a><a href="htttps://example.test/offer.mp4">解説</a></p></div>';
+    const clean=sanitizeRequiredFirstReply(sample,'https://gossip1.net/article/10001.html');
+    const link='https://'+path;
+    const first=Array.from(clean.querySelectorAll('a[href]'),a=>[a.getAttribute('href')===link,a.textContent===link]);
+    const header='オススメ・最新記事！！！';
+    sample.innerHTML='<div><div>'+header+'</div></div><div data-reader-post="2">'+header+'</div>'+
+      '<p>通常の文</p><div class="site-feedback-card">'+header+'</div>';
+    removePublisherNavigation(sample,'https://inazumanews2.com/archives/202.html');
+    return [first,clean.textContent.includes('解説'),sample.textContent];
+  });
+  assert.deepEqual(firstMedia,[[[true,true]],true,'オススメ・最新記事！！！通常の文オススメ・最新記事！！！']);
+  passed('PASS protected first reply repairs one literal clip URL without enabling unrelated schemes or losing a quoted phrase');
   const sourceAndReactions=await p.evaluate(()=>{
     const base='https://lifehack2ch.livedoor.biz/archives/123.html';
     const link='https://www.athome.co.jp/story/1/';
@@ -1837,6 +1872,33 @@ async function main(){
     });
     assert.deepEqual(preparedRetail,[['楽天市場の利用制限画面','Amazonの設定例'],[]]);
     passed('PASS final reader keeps local tutorial figures but rejects ads, purchase links and unrelated hosts',mode);
+    const savedStudy=await page.evaluate(()=>{
+      const el=document.createElement('div'),base='https://iphone-mania.jp/news-12345/';
+      const image='/prepared/assets/'+'7'.repeat(64)+'.jpg';
+      for(const [label,valid] of [['楽天市場の制限画面',true],['楽天市場',false],['楽天市場 PR',true]]){
+        const box=document.createElement('figure');
+        box.innerHTML='<img><figcaption>アカウントの制限を確認したところ</figcaption>';
+        const pic=box.querySelector('img');
+        pic.alt=label;pic.setAttribute('src',image);
+        if(typeof preparePreview==='function')preparePreview(pic);
+        else{
+          pic.dataset.originalSrc=image;
+          pic.setAttribute('src','/api/mobile-image?src='+encodeURIComponent(image)+'&w=768&q=80');
+        }
+        if(!valid)pic.dataset.originalSrc=image.replace('777','888');
+        el.append(box);
+      }
+      document.body.append(el);
+      try{
+        // Use the image URL actually assigned before display cleanup.
+        const before=Array.from(el.querySelectorAll('img'),i=>new URL(i.src).pathname);
+        stripDisplayChrome(el,base);
+        return [before,Array.from(el.querySelectorAll('img'),i=>[i.alt,i.dataset.originalSrc===image,
+          new URL(i.src).searchParams.get('src')===image])];
+      }finally{el.remove()}
+    });
+    assert.deepEqual(savedStudy,[Array(3).fill('/api/mobile-image'),[['楽天市場の制限画面',true,true]]]);
+    passed('PASS tutorial photo after real mobile preview assignment with matching original and no PR or stale source',mode);
     const paused=await page.evaluate(async()=>{
       const scenarios=['offscreen','rewind','ended','error','replaced','playing','different','unplayed','detached'];
       const group=scenarios.map(kind=>{
@@ -2296,7 +2358,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,115,'article quality check count');
+  assert.equal(completed.size,119,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

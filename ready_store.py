@@ -507,6 +507,11 @@ def _story_match(a, b):
             return 'gallery'
     if words < 110 or media_conflict:
         return ''
+    # Longer quotations alone overstate similarity when editors pick
+    # different short replies. Without enough corroborating dates, require
+    # the same post coverage as for a timestamped conversation.
+    if message_count >= 7 and coverage < .68 and (stamps < 8 or synchronized < .72):
+        return ''
     snippets = set(a['samples']).intersection(b['samples'])
     shorter = min(len(a['samples']), len(b['samples']))
     posts = len(set(a['lines']).intersection(b['lines']))

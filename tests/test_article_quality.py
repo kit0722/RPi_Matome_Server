@@ -404,6 +404,25 @@ class ArticleQuality(unittest.TestCase):
             self.publish(u,story()+self.replies(24 if u==self.a else 25,posts))
         self.assertEqual(self.db.completed_count(),2)
 
+    def test_shared_headline_and_long_quotes_leave_distinct_short_replies(self):
+        # Seven common posts, but separate authors selected five and fourteen
+        # other replies respectively. Only one side retained their dates.
+        common=PROSE[:5]+['印象に残った写真だ','次回も訪ねたいね']
+        edited=common+[PROSE[5]]+[t[:10] for t in PROSE[6:]]
+        longer=common+[t[::-1] for t in PROSE]+[t[-11:] for t in PROSE[5:9]]
+        def read(url,items,dated):
+            text=self.replies(25,items)
+            if not dated:
+                text=text.replace('2026/12/25 ','')
+            return store._StoryText.read(url,{'title':TITLE,'html':text})
+        left=read(self.a,edited,False)
+        right=read(self.b,longer,True)
+        self.assertEqual([len(p['posted']) for p in (left,right)],[12,21])
+        self.assertFalse(store._story_match(left,right))
+        self.assertFalse(store._story_match(right,left))
+        # A genuinely expanded edition still supersedes the shorter article.
+        self.assertTrue(store._story_match(left,read(self.b,edited+longer[-5:],True)))
+
     def test_two_photo_issues_need_independent_conversation_proof(self):
         same='https://a.example/archives/101.html'
         self.queue(self.a,same,self.c)
