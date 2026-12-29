@@ -983,15 +983,31 @@ async function prepareSnapshot(info) {
     for(const img of glyphs){
       const url=img.dataset.commentSource;
       img.removeAttribute('data-comment-source');
+      // Only the publisher's explicit 1..5 rating has a lossless text
+      // equivalent. Faces, pictograms and article media still require bytes.
+      const rating=/^https:\/\/parts\.blog\.livedoor\.jp\/img\/star\/([1-5])\.gif$/.exec(url);
+      const value=rating&&img.matches('.reader-rating')&&img.alt==='★'+rating[1]?img.alt:'';
       if(!resolved.has(url)){
         if(resolved.size>=64)throw new Error('読者コメントの画像取得上限を超えました');
-        const file=await prepareAsset(url);
-        const probe=new Image();probe.src=file;await probe.decode();
-        if(!probe.naturalWidth||probe.naturalWidth>256||probe.naturalHeight>256)
-          throw new Error('読者コメント用の画像を確認できません');
-        resolved.set(url,file);
+        const previous=value?new Set(preparedAssets):null;
+        let file;
+        try{
+          file=await prepareAsset(url);
+          const probe=new Image();probe.src=file;await probe.decode();
+          if(!probe.naturalWidth||probe.naturalWidth>256||probe.naturalHeight>256)
+            throw new Error('読者コメント用の画像を確認できません');
+          resolved.set(url,file);
+        }catch(e){
+          if(!value)throw e;
+          if(file&&!previous.has(file))preparedAssets.delete(file);
+          warnings.push({media_type:'reader-rating',failed_url:url,reason:String(e.message||e),completed:false});
+          resolved.set(url,null);
+        }
       }
-      img.setAttribute('src',resolved.get(url));
+      const path=resolved.get(url);
+      if(path)img.setAttribute('src',path);
+      else if(value)img.replaceWith(img.ownerDocument.createTextNode(value+' '));
+      else throw new Error('読者コメント用の評価値を確認できません');
     }
   }
   const siteFeedback=(root.dataset?.esuteruCommentAppended!=null)?[...root.querySelectorAll('.site-feedback-card')].map(card=>({

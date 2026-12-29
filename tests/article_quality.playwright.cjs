@@ -1673,6 +1673,35 @@ async function main(){
   assert.deepEqual(vipProbe,[3,3,[['4','感想本文4',true],['1','感想本文1',true]],'今週の人気記事今週の人気記事',0]);
   assert.equal(log.attempts.filter(u=>u==='https://parts.blog.livedoor.jp/img/star/3.gif').length,1);
   passed('PASS reconstructed forum, distinct reader section, shared rating and adjacent popular widget');
+  const failedRating=async raw=>{
+    await p.goto(server+'/prepare.html?worker=1&url='+encodeURIComponent(vip));
+    return p.evaluate(async({raw,vip})=>{
+      fetchDecoded=async u=>{if(u!==vip)throw Error('unavailable');return {text:raw,finalUrl:vip};};
+      fetchVipperOreCommentPage=async()=>{throw Error('no lite page')};
+      let tries=0;
+      const normal=prepareAsset;
+      prepareAsset=async (url,...args)=>{
+        if(String(url).startsWith('https://parts.blog.livedoor.jp/img/')){
+          tries++;throw new Error('unavailable glyph');
+        }
+        return normal(url,...args);
+      };
+      let x;
+      try{x=await extractArticle()}catch(e){return {error:e.message,tries}}
+      const t=document.createElement('template');t.innerHTML=x.html;
+      return {tries,rows:[...t.content.querySelectorAll('.site-feedback-body')].map(c=>c.textContent.trim()),
+        warnings:x.warnings.filter(w=>w.media_type==='reader-rating').map(w=>[w.completed,w.failed_url.endsWith('/star/3.gif'),w.reason.includes('unavailable glyph')]),
+        remote:t.content.querySelectorAll('img.reader-rating,[data-comment-source]').length,
+        expected:x.comment_stats.expected,retained:x.comment_stats.final,posts:x.quality.forum.retained};
+    },{raw,vip});
+  };
+  const failedRaw=pageOf(older(1)+older(12)+older(9),rated(4)+rated(1));
+  assert.deepEqual(await failedRating(failedRaw),{tries:1,rows:['★3 感想本文4','★3 感想本文1'],
+    warnings:[[false,true,true]],remote:0,expected:2,retained:2,posts:3});
+  passed('PASS missing shared rating retains both ordered comments with explicit text value and a single warning');
+  assert.deepEqual(await failedRating(failedRaw.replaceAll('/star/3.gif','/face/3.gif')),
+    {tries:1,error:'unavailable glyph'});
+  passed('PASS missing non-rating pictogram cannot be silently replaced by an unrelated numeric label');
   await start();
   const streams=await p.evaluate(async()=>{
     const parse=t=>new DOMParser().parseFromString(t,'text/html');
@@ -2814,7 +2843,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,141,'article quality check count');
+  assert.equal(completed.size,143,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }
