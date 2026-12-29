@@ -982,6 +982,13 @@ function readerVideoTarget(raw){
 // Use the normal tap/retry UI even for a link without a Pi media record.
 // Only collapse the bare URL label when the same post has a recovery link.
 // An authored caption, quoted URL in another reply or another embed stays.
+function readerVideoBlocked(root,link){
+  // prepare.html and the live reader both populate a hidden outer article
+  // before committing it. Only the publisher's part of the tree can veto a
+  // link. Keep deliberate hidden, advertising and already bound regions.
+  const box=link.closest('.prepared-video,.youtube-inline-card,nav,aside,footer,.ads,.ad,.sponsored,.site-feedback-card,[hidden],[aria-hidden="true"]');
+  return !!box&&root.contains(box);
+}
 function bindReaderVideos(root,article){
   const bindings=new WeakMap(),byKey=new Map(),clips=new Map(),players=new Map();
   const group='.x-static-card,.instagram-static-card';
@@ -1012,7 +1019,7 @@ function bindReaderVideos(root,article){
     bind(card,record);
   }
   for(const a of root.querySelectorAll('a[href]')){
-    if(a.closest('.prepared-video,.youtube-inline-card,nav,aside,footer,.ads,.ad,.sponsored,.site-feedback-card,[hidden],[aria-hidden="true"]'))continue;
+    if(readerVideoBlocked(root,a))continue;
     const media=readerVideoTarget(a.href);
     if(!media||a.nextElementSibling?.matches('video.direct-video-preview'))continue;
     let record=clips.get(media.key)||byKey.get(media.key);

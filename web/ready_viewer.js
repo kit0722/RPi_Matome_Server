@@ -234,6 +234,15 @@ function visibleRatioInViewport(el) {
 // uses the intrinsic ratio. Older snapshots still use normal sizing.
 function reserveReaderPhoto(img) {
   if(img.matches('.reader-glyph,.emoji,.icon')||img.closest('.prepared-video,.youtube-inline-card'))return;
+  // Avoid a relational CSS match for every mutation in a very large
+  // comment list. Mark only the top-level media container while detached.
+  let block=img;
+  while(block.parentElement&&!block.parentElement.matches('#content,.content')){
+    if(block.classList.contains('site-feedback-section'))break;
+    block=block.parentElement;
+  }
+  if(block!==img&&!block.classList.contains('site-feedback-section'))
+    block.classList.add('reader-photo-block');
   const dims=/^([1-9]\d{0,4})x([1-9]\d{0,4})$/.exec(img.dataset.preparedSize||'');
   if(!dims||Number(dims[1])>32768||Number(dims[2])>32768)return;
   img.style.setProperty('aspect-ratio','auto '+dims[1]+' / '+dims[2],'important');

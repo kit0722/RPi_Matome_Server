@@ -453,6 +453,29 @@ async function main(){
   });
   assert.deepEqual(sizes,[null,'209x353',null]);
   passed('PASS reserve the intrinsic size only from verified local media for a GIF with a different poster');
+  const hiddenAssembly=await p.evaluate(()=>{
+    const frame=document.createElement('article');
+    frame.hidden=true;
+    const root=document.createElement('div');
+    frame.append(root);
+    document.body.append(frame);
+    const anchor=path=>'<a href="https://example.test/'+path+'">動画</a>';
+    const markup='<div data-reader-post="9">'+anchor('v1.mp4')+'<span hidden>'+anchor('v2.mp4')+'</span></div>'+
+      '<div aria-hidden="true">'+anchor('v3.webm')+'</div><div class="ads">'+anchor('v4.mp4')+'</div>'+
+      '<div data-reader-post="19">'+anchor('v5.webm')+'</div>';
+    root.innerHTML=markup;
+    const wanted=repairPreparedVideoLinks(root);
+    const where=selector=>[...root.querySelectorAll(selector)].map(el=>el.closest('[data-reader-post]')?.dataset.readerPost);
+    const before=where('video');
+    root.innerHTML=markup;
+    bindReaderVideos(root,{videos:[]});
+    frame.hidden=false;
+    const shown=where('.prepared-video');
+    frame.remove();
+    return [wanted.size,before,shown];
+  });
+  assert.deepEqual(hiddenAssembly,[2,['9','19'],['9','19']]);
+  passed('PASS hidden reader shell does not block the article MP4 and WebM while embedded ads stay excluded');
   const postCases=await p.evaluate(()=>{
     function render(host,middle){
       const root=new DOMParser().parseFromString('<article>'+middle+
@@ -1476,6 +1499,32 @@ async function main(){
   }
   // Load through the viewer, not just the link parser. No video body or
   // third-party page may be contacted while reading the posts.
+  const longList=await browser.newPage({...devices['iPhone 13'],serviceWorkers:'block'});
+  const count=15000;
+  const rows=Array.from({length:count},(_,i)=>'<div class="site-feedback-card" data-comment-number="'+(i+1)+'">'+
+     '<div class="site-feedback-meta">'+(i+1)+' 番　読者　2026/12/29(火) 18:24</div>'+
+     '<div class="site-feedback-body">図書館の本棚 '+(i+1)+' 番の記録です。</div></div>');
+  await stub(longList,{...article,html:'<p>写真つきの本文です。</p><img loading="lazy" src="/prepared/assets/'+hash('picture')+'.png">'+
+    '<section class="site-feedback-section" data-extracted-comments="'+count+'" data-reader-feedback="1">'+
+    '<div class="site-feedback-heading">コメント</div>'+rows.join('')+'</section>',videos:[]},log);
+  await longList.goto(server+'/reader.html?url='+encodeURIComponent(source)+'&rev=qa',{waitUntil:'domcontentloaded'});
+  await longList.waitForFunction(()=>!document.querySelector('#article').hidden,null,{polling:'raf',timeout:4500});
+  const census=await longList.evaluate(async()=>{
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    const painted=performance.now();
+    const cards=[...document.querySelectorAll('#content .site-feedback-card')];
+    const correct=cards.every((c,i)=>c.dataset.commentNumber===String(i+1)&&
+       c.querySelector('.site-feedback-meta')?.textContent===(i+1)+' 番　読者　2026/12/29(火) 18:24'&&
+       c.querySelector('.site-feedback-body')?.textContent==='図書館の本棚 '+(i+1)+' 番の記録です。');
+    cards.at(-1)?.scrollIntoView({block:'end',behavior:'instant'});
+    await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+    const box=cards.at(-1)?.getBoundingClientRect();
+    return [cards.length,correct,painted,box?.height>0&&box.top>=0&&box.bottom<=innerHeight+1];
+  });
+  assert.deepEqual([census[0],census[1],census[3]],[count,true,true]);
+  assert.ok(census[2]>0&&census[2]<4500,'first paint with 15000 comments exceeded display deadline');
+  await longList.close();
+  passed('PASS timely opening and end of 15000 ordered comments with all names and bodies intact');
   const savedClip=async stale=>{
     const screen=await browser.newPage({...devices['iPhone 13'],serviceWorkers:'block'});
     const src='https://example.test/inside.webm',link='<a href="'+src+'">'+src+'</a>';
@@ -1505,8 +1554,8 @@ async function main(){
   await savedClip(true);
   passed('PASS cached layout still binds one muted no-preload fallback in the Pi viewer');
   assert.deepEqual(log.errors,[]);assert.equal(log.external,0);
-  assert.equal(completed.size,70,'article quality check count');
-  console.log('PASS ARTICLE_QUALITY 70');
+  assert.equal(completed.size,72,'article quality check count');
+  console.log('PASS ARTICLE_QUALITY 72');
  }finally{await browser.close()}
 }
 main().catch(e=>{console.error(e);process.exitCode=1});

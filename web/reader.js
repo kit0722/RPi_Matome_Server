@@ -1348,7 +1348,7 @@ function expandDirectVideoLinks(root=document) {
   for (const a of root.querySelectorAll('a[href]')) {
     const href = a.href || a.getAttribute('href') || '';
     if (!isDirectVideoUrl(href, location.href) || a.dataset.videoExpanded === '1' ||
-        a.closest('nav,aside,footer,.ads,.ad,.sponsored,.prepared-video,.youtube-inline-card,.site-feedback-card,[hidden],[aria-hidden="true"]') ||
+        readerVideoBlocked(root,a) ||
         isNonRequiredMediaUrl(href)||isAffiliateAdUrl(href,location.href)) continue;
     a.dataset.videoExpanded = '1';
     const key = normalizedMediaUrl(href);

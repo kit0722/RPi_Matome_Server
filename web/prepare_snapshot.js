@@ -856,7 +856,7 @@ async function prepareSnapshot(info) {
 function repairPreparedVideoLinks(root) {
   const wanted=new Set();
   for(const link of root.querySelectorAll('a[href]')){
-    if(link.closest('nav,aside,footer,.ads,.ad,.sponsored,.prepared-video,.youtube-inline-card,.site-feedback-card,[hidden],[aria-hidden="true"]'))continue;
+    if(readerVideoBlocked(root,link))continue;
     const href=link.href||link.getAttribute('href');
     if(!/\.(?:mp4|webm|m4v)(?:[?#]|$)/i.test(href)||!isDirectVideoUrl(href,location.href)||
        isNonRequiredMediaUrl(href)||isAffiliateAdUrl(href,location.href))continue;

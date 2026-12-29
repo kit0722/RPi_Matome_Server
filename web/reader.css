@@ -426,7 +426,7 @@ html.mobile-ui .content > * {
 /* Let WebKit lay out intrinsic media before scrolling or computing the
    GIF viewport ratio. Keep lazy loading and the long text fast path. */
 html.mobile-ui .content img,
-html.mobile-ui .content > :has(img,video,.prepared-video,.youtube-inline-card) {
+html.mobile-ui .content > .reader-photo-block {
   content-visibility: visible;
 }
 
