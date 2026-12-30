@@ -1334,6 +1334,24 @@ class ArticleMediaQuality(unittest.TestCase):
         self.assertEqual(health({}), [])
         self.assertEqual(len(health(dict(feedTotal=67, publisherIssues=[issue]*80))), 69)
 
+    def test_broken_feeds_use_bounded_publisher_probes_then_resume(self):
+        probe=self.worker['_listing_probe']
+        for source in (23,45,60):
+            for reason in ('tls','timeout','upstream_404','empty','no_articles'):
+                failed=dict(feedTotal=67,publisherIssues=[dict(source=source,channel='rss',reason=reason)])
+                self.assertEqual([x for i in range(3) if (x:=probe(failed,i*2))],[source])
+        for reason in ('upstream_403','upstream_429','listing_probe','stale','redirect','parked'):
+            self.assertFalse(any(probe(dict(feedTotal=67,publisherIssues=[dict(source=23,channel='rss',reason=reason)]),i*2) for i in range(3)))
+        blocked=dict(feedTotal=67,publisherIssues=[dict(source=23,channel='rss',reason='timeout'),
+                                                  dict(source=23,channel='listing',reason='parked')])
+        self.assertFalse(probe(blocked,0))
+        from unittest.mock import Mock
+        browser=Mock()
+        self.worker['Browser'].discover(browser,0,23)
+        browser.run.assert_called_once_with('/index.html?worker=1','return await fetchFullFastSet(0,23);','discovery')
+        self.assertFalse(probe(None,0))
+        self.assertFalse(probe(dict(feedTotal=67,publisherIssues=[]),0))
+
     def test_listing_rotation_is_scoped_to_worker_discovery(self):
         from unittest.mock import Mock
         browser=Mock()

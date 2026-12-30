@@ -24,6 +24,38 @@ const assert=require('node:assert/strict'),path=require('node:path');
   });
   await page.goto('http://localhost/index.html?worker=1');
   assert.equal(await page.evaluate(()=>typeof readerDisplayHeadline),'function');
+  await page.evaluate(async()=>{
+   const real=fetchDecoded;
+   try{
+    const verify=(v,t)=>{if(!v)throw Error('recovery: '+t)};
+    for(const id of [23,45,60]){
+     const cfg=HIGH_UPDATE_FEEDS[id-1],home=publisherHome(cfg),seen=[];
+     let state='current';
+     fetchDecoded=async url=>{
+      seen.push(url);
+      if(url!==home.href)return {text:'',finalUrl:url};
+      const html=link=>'<article><h2><a href="'+link+'">今日の街で見かけた出来事をまとめました</a></h2><time datetime="'+new Date().toISOString()+'"></time></article>';
+      return {text:html('archives/123456.html')+html('https://blog.livedoor.jp/other/archives/999999.html'),
+       finalUrl:state==='redirect'?'https://unknown.example/':state==='downgrade'?url.replace('https:','http:'):url,stale:state==='stale'};
+     };
+     for(state of ['current','redirect','stale',...(id===45?[]:['downgrade'])]){
+      seen.length=0;
+      const f=await fetchHighUpdateFeeds(0,id);
+      verify(seen.length===69&&seen.includes(home.href)&&!seen.includes(cfg.url),'budget '+id);
+      verify(f.total===67&&f.ok===0&&f.issues.some(i=>i.source===id&&i.channel==='rss'&&i.reason==='listing_probe'),'feed health');
+      verify(f.listing.items.length===(state==='current'?1:0),'foreign or stale listing '+id);
+      if(state==='current')verify(f.listing.items[0].source===cfg.name&&f.listing.items[0].listing,'attribution');
+     }
+     state='current';
+     const recovered=await fetchFullFastSet(0,id);
+     verify(recovered.items.some(x=>x.source===cfg.name&&x.listing)&&recovered.feedOk===0,'publication candidates '+id);
+     seen.length=0;await fetchHighUpdateFeeds(id-1,id);
+     verify(seen.filter(x=>x===home.href).length===1&&seen.includes(cfg.url),'one request per route');
+     seen.length=0;await fetchHighUpdateFeeds(0);
+     verify(seen.includes(cfg.url)&&!seen.includes(home.href),'automatic RSS return');
+    }
+   }finally{fetchDecoded=real}
+  });
   await page.evaluate(()=>HIGH_UPDATE_FEEDS.splice(1));
   const results={};
   for(mode of ['STALE','STALE-HIT','MISS','HIT','EMPTY','ERROR']){
@@ -62,5 +94,6 @@ const assert=require('node:assert/strict'),path=require('node:path');
   }),[1,0,'no_articles','','redirect','redirect']);
   assert.equal(requests,27);
   console.log('PASS separate RSS and listing failures, foreign redirects, parked domains and expired feeds');
+  console.log('PASS registered feed recovery preserves publisher boundaries and request budget');
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1});

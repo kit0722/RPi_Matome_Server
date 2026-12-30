@@ -858,8 +858,10 @@ class Browser:
             return {'ok':False,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'error':last}
         return self._operation(info['id'],'instagram',work,float(server.CFG.get('selenium_instagram_hard_timeout_seconds',30) or 30))
 
-    def discover(self, listing_cursor=None):
+    def discover(self, listing_cursor=None, probe=None):
         cursor = 'null' if listing_cursor is None else str(int(listing_cursor))
+        if probe in (23,45,60):
+            cursor+=','+str(int(probe))
         return self.run('/index.html?worker=1',f'return await fetchFullFastSet({cursor});','discovery')
 
     def prepare(self,item):
@@ -1110,16 +1112,33 @@ def _prepare_claimed_job(browser, job):
     return True
 
 
+def _listing_probe(last, cursor):
+    # One alternate slot per round. Never retry a refusal, follow a parked
+    # domain, or discard a stale article set while waiting for a fresh feed.
+    if not last or last.get('feedTotal') != 67:
+        return None
+    source = (23, 45, 60)[(cursor // 2) % 3]
+    issues = _publisher_issues(last)
+    if any(row['source'] == source and row['channel'] == 'listing' for row in issues):
+        return None
+    for issue in issues:
+        if (issue['source'] == source and issue['channel'] == 'rss' and
+                issue['reason'] in ('tls','timeout','upstream_404','empty','no_articles')):
+            return source
+    return None
+
+
 def _publisher_issues(discovery):
     issues = []
     total = int(discovery.get('feedTotal') or 0)
-    for item in (discovery.get('publisherIssues') or [])[:total+2]:
+    limit = total + (3 if discovery.get('listingTotal') == 3 else 2)
+    for item in (discovery.get('publisherIssues') or [])[:limit]:
         if not isinstance(item, dict):
             continue
         source, channel, reason = (item.get(k) for k in ('source','channel','reason'))
         if (type(source) is int and 1 <= source <= total and channel in ('rss','listing')
                 and isinstance(reason, str) and re.fullmatch(
-                    r'(?:fetch|timeout|tls|redirect|parked|empty|stale|no_articles|(?:http|upstream)_[45][0-9]{2})', reason)):
+                    r'(?:fetch|timeout|tls|redirect|parked|empty|stale|no_articles|listing_probe|(?:http|upstream)_[45][0-9]{2})', reason)):
             issues.append(dict(source=source, channel=channel, reason=reason))
     return issues
 
@@ -1151,6 +1170,7 @@ def run():
     origin='http://127.0.0.1:'+str(httpd.server_port)
     browser=None;next_discovery=0;next_audit=0;done=0
     listing_cursor = 0
+    probe = None
     try:
         while True:
             STORE.set_status('worker',{'state':'running','renderer_ready':True,'renderer_mode':'on-demand-single','heartbeat':int(time.time()*1000),'article_concurrency':1,'network_concurrency':max(1,min(2,int(server.CFG.get('upstream_workers',2) or 2))),'selenium_active':SELENIUM_ACTIVE_COUNT})
@@ -1161,8 +1181,10 @@ def run():
                     STORE.set_status('worker',{'state':'running','renderer_ready':True,'renderer_mode':'on-demand-single','heartbeat':int(time.time()*1000),'article_concurrency':1,'network_concurrency':max(1,min(2,int(server.CFG.get('upstream_workers',2) or 2))),'selenium_active':SELENIUM_ACTIVE_COUNT})
                     STORE.set_status('activity','新着候補を収集中（未完成記事は非公開）')
                     fetching=True
-                    discovery=browser.discover(listing_cursor)
+                    current_probe, probe = probe, None
+                    discovery=browser.discover(listing_cursor,current_probe) if current_probe else browser.discover(listing_cursor)
                     listing_cursor += 2
+                    probe = _listing_probe(discovery, listing_cursor)
                     db_started=time.monotonic()
                     items=list((discovery or {}).get('items') or [])
                     core_ok=int((discovery or {}).get('coreOk') or 0);core_total=int((discovery or {}).get('coreTotal') or 0)

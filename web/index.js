@@ -2065,41 +2065,55 @@ function discoveryIssue(result){
   return e?.name==='AbortError'?'timeout':e?.discoveryCode||'fetch';
 }
 
-async function fetchPublisherListing(cfg) {
+async function fetchPublisherListing(cfg,recovery=false) {
   const url=publisherHome(cfg).href;
   const x=await fetchDecoded(url,{timeout:8000,cache:'no-cache',discovery:true});
   const issue=publisherRoute(cfg,x);
   if(issue)return {items:[],issue};
+  if(recovery && url.startsWith('https:') && !(x.finalUrl||url).startsWith('https:'))
+    return {items:[],issue:'redirect'};
   const items=parsePublisherListing(x.text,cfg,x.finalUrl||url);
   return {items,stale:x.stale};
 }
 
-async function fetchHighUpdateFeeds(cursor=null) {
-  // Raspberry Pi版では数十RSSを一斉にTLS接続すると失敗しやすい。
-  // 既存のpoolを使い、一覧と合計で最大4本ずつ取得する。
-  const tasks = HIGH_UPDATE_FEEDS.map(cfg => async () => {
-    const x = await fetchDecoded(cfg.url, {timeout:45000, cache:'no-cache', discovery:true});
+async function fetchHighUpdateFeeds(cursor=null,probe=null) {
+  const feedCount=HIGH_UPDATE_FEEDS.length, listings=[];
+  const recovery={
+    23:'https://blog.livedoor.jp/rbkyn844/index.rdf',
+    45:'http://gadgetlife2ch.blomaga.jp/index.rdf',
+    60:'https://jyouhouya3.net/feed'
+  };
+  if(WORKER_MODE && Number.isSafeInteger(cursor) && cursor>=0 && feedCount){
+    for(let i=0;i<Math.min(2,feedCount);i++)listings.push((cursor+i)%feedCount);
+  }
+  // Preserve both normal listing slots. Exchange one failed feed slot
+  // for a same-publisher listing only when that listing isn't already due.
+  const alternate=listings.length===2 && Number.isInteger(probe) &&
+    recovery[probe] && HIGH_UPDATE_FEEDS[probe-1]?.url===recovery[probe] &&
+    !listings.includes(probe-1) ? probe-1 : -1;
+  const tasks=HIGH_UPDATE_FEEDS.map((cfg,i)=>async()=>{
+    if(i===alternate)return {items:[],issue:'listing_probe'};
+    const x=await fetchDecoded(cfg.url,{timeout:45000,cache:'no-cache',discovery:true});
     const issue=publisherRoute(cfg,x);
     if(issue)return {items:[],issue};
-    const items = parseFeed(x.text, cfg, x.finalUrl || cfg.url);
-    return {items,stale:x.stale};
+    return {items:parseFeed(x.text,cfg,x.finalUrl||cfg.url),stale:x.stale};
   });
-  const feedCount=tasks.length;
-  if(WORKER_MODE && Number.isSafeInteger(cursor) && cursor>=0 && feedCount){
-    for(let i=0;i<Math.min(2,feedCount);i++){
-      const cfg=HIGH_UPDATE_FEEDS[(cursor+i)%feedCount];
-      tasks.push(()=>fetchPublisherListing(cfg));
-    }
-  }
+  if(alternate>=0)listings.push(alternate);
+  for(const i of listings)tasks.push(()=>fetchPublisherListing(HIGH_UPDATE_FEEDS[i],i===alternate));
   const responses=await runPool(tasks,FEED_CONCURRENCY);
   const feeds=discoveryResult(responses.slice(0,feedCount));
   const issues=[];
   responses.forEach((result,n)=>{
     const reason=discoveryIssue(result);
-    if(reason)issues.push({source:n<feedCount?n+1:(cursor+n-feedCount)%feedCount+1,
+    if(reason)issues.push({source:n<feedCount?n+1:listings[n-feedCount]+1,
       channel:n<feedCount?'rss':'listing',reason});
   });
-  return {...feeds,issues,listing:discoveryResult(responses.slice(feedCount))};
+  const pages=responses.slice(feedCount);
+  const listing=discoveryResult(pages);
+  if(alternate>=0 && pages.at(-1)?.value?.stale){
+    listing.items=discoveryResult(pages.slice(0,-1)).items;
+  }
+  return {...feeds,issues,listing};
 }
 
 // A feed is a discovery hint, not an arbitrary URL queue. In particular,
@@ -2121,10 +2135,10 @@ function eligibleFeedArticles(items,now=Date.now()){
   });
 }
 
-async function fetchFullFastSet(cursor=null) {
+async function fetchFullFastSet(cursor=null,probe=null) {
   // アンテナ系統と直RSSは独立しているため同時開始する。
   // v0.1.46まではコメントに反して直列awaitだったため、遅い側の待ち時間が加算されていた。
-  const [core,direct] = await Promise.all([fetchFastCore(),fetchHighUpdateFeeds(cursor)]);
+  const [core,direct] = await Promise.all([fetchFastCore(),fetchHighUpdateFeeds(cursor,probe)]);
   const fresh=eligibleFeedArticles(direct.items);
   // An expired or unrelated feed must not authorize removing articles.
   const usable=new Set(fresh.map(row=>row.source));
