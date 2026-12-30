@@ -203,7 +203,8 @@ def _lost_media(warning):
     # Optional link previews and poster errors remain separate diagnostics.
     return (isinstance(warning, dict) and warning.get('completed') is False and
             (warning.get('required_reply') or
-             warning.get('media_type') in ('image', 'gif', 'x-image', 'x-video', 'video')))
+             warning.get('media_type') in ('image', 'gif', 'x-image', 'x-video', 'video',
+                                           'instagram-image', 'instagram-post')))
 
 
 class _StoryText(HTMLParser):
@@ -247,7 +248,7 @@ class _StoryText(HTMLParser):
                     self.missing += 1
                 elif path and ASSET_RE.fullmatch(path):
                     self.images.add(path)
-            if 'prepared-image-fallback' in cls:
+            if 'prepared-image-fallback' in cls or 'instagram-static-fallback' in cls:
                 self.missing += 1
             if 'youtube-inline-card' in cls and a.get('data-youtube-id'):
                 self.players.add('y:' + a['data-youtube-id'])

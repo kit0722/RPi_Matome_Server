@@ -86,6 +86,7 @@ async function prepareInstagramPosts(root,warnings=[]) {
       const r=await fetch(`/api/instagram-resolve?url=${encodeURIComponent(postUrl)}`,{cache:'no-store'});
       if(r.ok)resolved=await r.json();
     }catch{}
+    const beforeImages=warnings.length;
     if(resolved?.ok){
       if(resolved.caption){
         const caption=document.createElement('p');caption.textContent=resolved.caption;card.append(caption);
@@ -108,6 +109,10 @@ async function prepareInstagramPosts(root,warnings=[]) {
     }
     if(!card.querySelector('img,video')){
       if(required && !articleHasText) throw new Error('レス1のInstagram投稿画像を取得できません');
+      // A long reply and a link back to the post do not prove image retrieval.
+      // A failed gallery item already has its own diagnostic.
+      if(warnings.length===beforeImages)warnings.push({media_type:'instagram-post',failed_url:postUrl,
+        required_reply:required,completed:false,reason:resolved?.ok?'Instagram投稿の媒体なし':'Instagram投稿を取得できません'});
       const msg=document.createElement('p');msg.className='instagram-static-fallback';msg.textContent='Instagram投稿画像を取得できませんでした';card.append(msg);
     }
     const link=document.createElement('a');link.href=postUrl;link.target='_blank';link.rel='noopener noreferrer';link.textContent='Instagramで見る';card.append(link);

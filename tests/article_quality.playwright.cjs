@@ -3029,6 +3029,31 @@ async function main(){
   assert.deepEqual(relabel,[false,[true,...Array(10).fill(false)],true,true,true]);
   passed('PASS distinguish a retitled Pickup with matching story link, canonical addresses, local artwork and encoded topic from unrelated pages');
   await start();
+  const instagramQuality=await p.evaluate(async()=>{
+    const normal=window.fetch,asset=prepareAsset,box=document.createElement('article');
+    const ref=id=>'<div data-instagram-post-id="'+id+'" data-instagram-post-url="https://www.instagram.com/p/'+id+'/"></div>';
+    box.innerHTML='<p>本文</p><div data-reader-post="2">'+ref('missing')+'</div>'+
+      '<div data-reader-post="3">'+ref('partial')+'</div><div class="site-feedback-card">'+ref('missing')+'</div>'+
+      '<div data-reader-post="4">'+ref('good')+'</div>';
+    document.body.append(box);
+    try{
+      let requests=0;
+      window.fetch=async url=>{
+        requests++;
+        if(String(url).includes('missing'))return new Response('',{status:404});
+        return Response.json({ok:true,image_urls:String(url).includes('partial')?['one','two']:['one']});
+      };
+      prepareAsset=async url=>{if(url==='two')throw new Error('2枚目を取得できません');return '/prepared/assets/'+'c'.repeat(64)+'.png'};
+      const warnings=[];await prepareInstagramPosts(box,warnings);
+      return [requests,[...box.querySelectorAll('.instagram-static-card')].map(n=>[n.dataset.instagramPostId,
+        n.querySelectorAll('img').length,!!n.querySelector('.instagram-static-fallback'),!!n.querySelector('a[href]')]),
+        warnings.map(w=>[w.media_type,w.completed,!!w.reason,w.failed_url.includes('/p/')])];
+    }finally{window.fetch=normal;prepareAsset=asset;box.remove()}
+  });
+  assert.deepEqual(instagramQuality,[3,[['missing',0,true,true],['partial',1,false,true],['missing',0,true,true],['good',1,false,true]],
+    [['instagram-post',false,true,true],['instagram-image',false,true,true]]]);
+  passed('PASS report unavailable Instagram posts and partial galleries once while keeping reply and comment placement');
+  await start();
   const savedEmbed=await p.evaluate(async()=>{
     const holder=document.createElement('article');
     const url='https://x.com/sample/status/20000002';
@@ -3132,7 +3157,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,170,'article quality check count');
+  assert.equal(completed.size,171,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

@@ -739,6 +739,34 @@ class ArticleQuality(unittest.TestCase):
                      quality=dict(reader_comments=0))
         self.assertEqual(self.db.completed_count(),1)
 
+    def test_missing_instagram_in_later_reply_stays_out_of_ready_count(self):
+        self.queue(self.a)
+        self.db.next_job()
+        quality=dict(reader_comments=0)
+        failed='<p class="instagram-static-fallback">Instagram投稿画像を取得できませんでした</p>'
+        with self.assertRaisesRegex(ValueError,'画像を取得'):
+            self.publish(self.a,story()+failed,quality=quality)
+        self.assertEqual(self.db.completed_count(),0)
+        self.publish(self.a,story()+'<footer hidden>'+failed+'</footer>',quality=quality)
+        self.assertEqual(self.db.completed_count(),1)
+
+    def test_partial_instagram_does_not_replace_a_good_snapshot(self):
+        self.queue(self.a)
+        self.publish(self.a,story(),quality=dict(reader_comments=0))
+        before=self.row(self.a)
+        for kind in ('instagram-image','instagram-post'):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError,'メディア未完了'):
+                self.publish(self.a,story()+'<p>新しい本文</p>',pics=1,quality=dict(reader_comments=0),
+                             warnings=[dict(media_type=kind,completed=False,required_reply=False)])
+        self.assertEqual(self.row(self.a)['revision'],before['revision'])
+        self.assertEqual(self.db.completed_count(),1)
+        self.assertTrue(self.db.reprepare(self.a))
+        self.db.next_job()
+        self.assertEqual(self.db.article(self.a)['html'],story())
+        self.publish(self.a,story()+'<p>修復済み</p>',quality=dict(reader_comments=0),
+                     warnings=[dict(media_type='instagram-image',completed=True)])
+        self.assertNotEqual(self.row(self.a)['revision'],before['revision'])
+
     def test_fallback_and_unresolved_required_media_are_retryable(self):
         self.queue(self.a)
         self.db.next_job()
