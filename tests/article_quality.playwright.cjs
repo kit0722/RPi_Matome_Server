@@ -448,6 +448,47 @@ async function main(){
   passed('PASS missing publisher image URLs remain explicit, ordered and incomplete on replay');
   assert.deepEqual(untouchedPhoto,[true,true,true,true,true,true,true,true]);
   passed('PASS keep ordinary pictures, partial templates, different links, captions, quotes and other publishers');
+  const verifiedPromos=await p.evaluate(()=>{
+    const article='https://itaishinja.com/archives/14533.html';
+    const link='https://itaishinja.com/archives/%3Ca%20target=';
+    const banner='/prepared/assets/34c5c046e1865f84d6a20dbee33e89eacabfcabc07afb4077268c62ca5ed0325.jpg';
+    const book='/prepared/assets/f8a0742354ac1fe1b041fb1cb2fb918838685819321010e1671753d1ca1e3541.jpg';
+    const ok=book.replace('f8a0','f8a1');
+    const reply=src=>'<a target="_blank" href="'+src+'"><img class="pict" hspace="5" alt="" border="0" width="500" src="'+src+'"></a>';
+    const nested=reply(reply('https://livedoor.blogimg.jp/itaishinja/imgs/f/4/f4ccc01c.jpg'));
+    const doc=new DOMParser().parseFromString('<div id="resid33">前'+nested+'続き<img src="/ordinary.jpg"></div>','text/html');
+    const warnings=repairNestedPostPictures(doc,article,nested);
+    const legacy=src=>'<a href="'+link+'">'+(src?'<img src="'+src+'">':'')+'</a>"&gt;<a class="prepared-image-fallback" href="'+link+'">画像を取得できません（元画像を開く）</a>"&gt;';
+    const old=document.createElement('div');
+    old.innerHTML='<div data-reader-post="3">前'+legacy(banner)+'中'+legacy('')+'後</div>'+
+      '<section class="jin-reaction-fallback-aa"><img src="'+book+'" alt="やる夫AA"><img src="'+ok+'" alt="やる夫AA"></section>'+
+      '<div data-reader-post="9"><a href="/review"><img src="'+book+'">書評</a></div>'+
+      '<div class="site-feedback-card"><img src="'+banner+'">感想</div>';
+    repairStoredImageNotices(old);
+    const once=old.innerHTML;repairStoredImageNotices(old);
+    const body=document.createElement('article');
+    const raw=new DOMParser().parseFromString('<h3>＜ネットでの反応＞</h3><p>前後の反応を残して検証する読者の本文です。</p>'+
+      '<a href="https://www.amazon.co.jp/exec/obidos/ASIN/B012345678/archive-22/ref=nosim/"><img src="https://livedoor.blogimg.jp/jin115/imgs/9/9/99112233.jpg"></a>'+
+      '<a href="https://www.amazon.co.jp/dp/B012345678"><img src="https://livedoor.blogimg.jp/jin115/imgs/a/a/aabbccdd.jpg"></a>'+
+      '<img src="https://livedoor.blogimg.jp/jin115/imgs/c/c/ccddddaa.gif">','text/html');
+    restoreJin115ReactionFallback(body,raw,'https://jin115.com/archives/100.html');
+    return [[doc.body.textContent,doc.images.length,warnings.length],
+      [old.textContent,old.querySelectorAll("img").length,old.querySelectorAll("a").length,once===old.innerHTML,old.querySelector('.jin-reaction-fallback-aa img')?.getAttribute('src')===ok],
+      [...body.querySelectorAll('img')].map(el=>['99112233','aabbccdd','ccddddaa'].find(t=>el.src.includes(t)))];
+  });
+  assert.deepEqual(verifiedPromos[0],['前続き',1,0]);
+  passed('PASS suppress the verified cross-promotion inside an exact duplicated template, retain adjacent photos');
+  assert.deepEqual(verifiedPromos[1],['前中元記事に画像URLがありません後書評感想',3,1,true,true]);
+  passed('PASS immutable cache repairs preserve reviews and comments while dropping two scoped banner copies');
+  assert.deepEqual(verifiedPromos[2],['aabbccdd','ccddddaa']);
+  passed('PASS do not resurrect an affiliate cover when restoring reaction pictures, retain ordinary citations and art');
+  assert.deepEqual(await p.evaluate(()=>{
+    const pic='/prepared/assets/34c5c046e1865f84d6a20dbee33e89eacabfcabc07afb4077268c62ca5ed0325.jpg';
+    const link='https://itaishinja.com/archives/42.html';
+    return [isReaderRankingThumb(pic,link),isReaderRankingThumb(pic+'2',link),
+      isReaderRankingThumb(pic,'https://notitaishinja.com/archives/42.html'),isReaderRankingThumb(pic,'')];
+  }),[true,false,false,false]);
+  passed('PASS known ranking image cannot reappear via the article thumbnail on its original host');
   const oldEscapes=await p.evaluate(()=>{
     const doc=new DOMParser().parseFromString('<div id="resid8"><span>8: <span>&amp;#21517;&amp;#21069;&amp;#60;</span> 2026/11/23(月) 18:57:21.90</span><b><span>&amp;#21517;&amp;#21069;</span></b></div>','text/html');
     normalizeLegacyHeads(doc,'itaishinja.com');
@@ -3091,7 +3132,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,166,'article quality check count');
+  assert.equal(completed.size,170,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

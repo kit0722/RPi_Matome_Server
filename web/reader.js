@@ -3389,7 +3389,11 @@ function repairNestedPostPictures(doc,base,source){
        last.getAttribute('src')!==url||
        url&&!/^https:\/\/livedoor\.blogimg\.jp\/itaishinja\/imgs\/[a-f0-9]\/[a-f0-9]\/[a-f0-9]{8}\.(?:jpe?g|png|gif|webp)$/i.test(url))continue;
     if(!source.startsWith(template(template(url)),offsets[index].index))continue;
-    if(url){
+    // These three source paths all carried the same VIPPER ranking
+    // banner (SHA-256 34c5c046…a5ed0325), not photographs in the reply.
+    if(/^https:\/\/livedoor\.blogimg\.jp\/itaishinja\/imgs\/(?:f\/4\/f4ccc01c|9\/3\/9328a265|f\/8\/f8a158ac)\.jpg$/.test(url)){
+      link.remove();
+    }else if(url){
       const clean=doc.createElement('a'),img=doc.createElement('img');
       clean.href=url;
       img.className='pict';
@@ -6751,6 +6755,18 @@ function restoreJin115ReactionFallback(container, rawDoc, base) {
   const beforeStop = el => !stop || !!(el.compareDocumentPosition(stop) & Node.DOCUMENT_POSITION_FOLLOWING);
   const aaImgs = [...rawDoc.querySelectorAll('img')].filter(img => {
     if (!isAfter(img) || !beforeStop(img)) return false;
+    // A product cover can be hosted on the same CDN as genuine reaction
+    // pictures. Check its enclosing link before cloning the bare image.
+    const sponsor=img.closest('a[href]');
+    if(sponsor){
+      const href=sponsor.getAttribute('href');
+      if(sponsor.relList.contains('sponsored')||isAffiliateAdUrl(href,base))return false;
+      try{
+        const u=new URL(href,base);
+        if(/(^|\.)amazon\.co\.jp$/i.test(u.hostname)&&
+           /^\/exec\/obidos\/ASIN\/[a-z0-9]{10}\/[a-z0-9_-]+-\d{2,3}(?:\/|$)/i.test(u.pathname))return false;
+      }catch{}
+    }
     if (img.closest('blockquote,iframe,[class*="twitter"],[class*="tweet"],[class*="sns"],[class*="social"]')) return false;
     const src = rawImageUrl(img, base) || '';
     if (!src || isAffiliateAdUrl(src, base)) return false;

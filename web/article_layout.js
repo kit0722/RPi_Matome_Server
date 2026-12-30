@@ -2181,7 +2181,41 @@ function readerPosterUnavailable(button){
   note.textContent='サムネイル取得不可';
   return note;
 }
+// Clean only the verified legacy slots, in the detached rendering copy.
+// The same title art in a review or a reader comment is not an advert.
+const readerRankingBanner='/prepared/assets/34c5c046e1865f84d6a20dbee33e89eacabfcabc07afb4077268c62ca5ed0325.jpg';
+function isReaderRankingThumb(path,article){
+  if(path!==readerRankingBanner)return false;
+  try{return /^(?:www\.)?itaishinja\.com$/i.test(new URL(article).hostname);}catch{return false;}
+}
+function repairStoredPublisherPromos(root){
+  const book='/prepared/assets/f8a0742354ac1fe1b041fb1cb2fb918838685819321010e1671753d1ca1e3541.jpg';
+  const banner=readerRankingBanner;
+  const broken='https://itaishinja.com/archives/%3Ca%20target=';
+  const reserved='blockquote,pre,code,.site-feedback-card,.comment-body,[itemprop="comment"]';
+  for(const photo of root.querySelectorAll('.jin-reaction-fallback-aa > img[src="'+book+'"][alt="やる夫AA"]')){
+    if(photo.closest(reserved))continue;
+    const group=photo.parentNode;
+    photo.remove();
+    if(!group.childElementCount&&!group.textContent.trim())group.remove();
+  }
+  for(const a of root.querySelectorAll('[data-reader-post] a[href="'+broken+'"]')){
+    if(a.closest(reserved)||a.textContent||a.childNodes.length>1)continue;
+    const sep=a.nextSibling,failed=sep?.nextSibling,end=failed?.nextSibling;
+    if(sep?.nodeType!==3||sep.data!=='">'||!failed?.matches?.('a.prepared-image-fallback')||
+       failed.getAttribute('href')!==broken||failed.childElementCount||
+       failed.textContent!=='画像を取得できません（元画像を開く）'||
+       end?.nodeType!==3||!end.data.startsWith('">'))continue;
+    const img=a.firstChild;
+    if(img&&!img.matches?.('img[src]'))continue;
+    if(!img)a.replaceWith(root.ownerDocument.createTextNode('元記事に画像URLがありません'));
+    else if(img.getAttribute('src')===banner)a.remove();
+    else a.replaceWith(img);
+    sep.remove();failed.remove();end.deleteData(0,2);
+  }
+}
 function repairStoredImageNotices(root){
+  repairStoredPublisherPromos(root);
   for(const note of root.querySelectorAll('.youtube-inline-thumb a.prepared-image-fallback')){
     note.replaceWith(readerPosterUnavailable(note.closest('.youtube-inline-thumb')));
   }

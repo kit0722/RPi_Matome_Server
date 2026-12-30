@@ -989,6 +989,10 @@ async function prepareSnapshot(info) {
   const makeNoImageThumb=()=>prepareBlob(new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#eee"/><text x="160" y="96" text-anchor="middle" fill="#777" font-size="24">画像なし</text></svg>'],{type:'image/svg+xml'}));
   let thumb='';
   if (info.thumb) { try { thumb=await prepareAsset(new URL(info.thumb,info.finalUrl).href); } catch {} }
+  if(isReaderRankingThumb(thumb,info.finalUrl)){
+    if(!root.querySelector('img[src="'+thumb+'"]'))preparedAssets.delete(thumb);
+    thumb='';
+  }
   if (!thumb) thumb=root.querySelector('img')?.getAttribute('src') || '';
   if (!thumb) thumb=await makeNoImageThumb();
   try { const thumbProbe=new Image();thumbProbe.src=thumb;await thumbProbe.decode();if(!thumbProbe.naturalWidth)throw new Error('thumbnail decode failed'); }

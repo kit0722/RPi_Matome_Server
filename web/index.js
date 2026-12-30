@@ -1460,6 +1460,12 @@ function makeThumb(item, index, generation) {
   let finished = false, loading = false, startedAt = 0, retryTimer = 0;
   const tryLocalThumb = () => {
     if (finished || loading || generation !== thumbGeneration) return;
+    // A blocked cached banner is not a network failure. A future thumb
+    // map can still supply a usable picture for this row.
+    if(typeof isReaderRankingThumb==='function'&&isReaderRankingThumb(item.thumb,item.link)){
+      ph.textContent='画像なし';
+      return;
+    }
     loading = true;
     if (!startedAt) startedAt = Date.now();
     // Return a promise so the six-worker queue limits actual image requests.
