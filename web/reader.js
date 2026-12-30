@@ -1802,6 +1802,7 @@ async function fetchAdditionalArticlePages(firstDoc, firstUrl, firstTitle, maxPa
     }
 
     await recoverNewsQuotes(nextDoc,fetched.finalUrl);
+    const pictureWarnings=repairNestedPostPictures(nextDoc,fetched.finalUrl,fetched.text);
     restoreInnerProductText(nextDoc,fetched.finalUrl,fetched.text);
     removeTemplateFurniture(nextDoc,fetched.finalUrl);
     const archive=readArchiveBody(nextDoc,fetched.finalUrl);
@@ -1829,7 +1830,7 @@ async function fetchAdditionalArticlePages(firstDoc, firstUrl, firstTitle, maxPa
       }
     }
     for(const record of records)record.seq='p'+pageNo+'_'+record.seq;
-    pages.push({box:best, doc:nextDoc, url:fetched.finalUrl, pageNo,records});
+    pages.push({box:best, doc:nextDoc, url:fetched.finalUrl, pageNo,records,pictureWarnings});
     doc = nextDoc;
     url = fetched.finalUrl;
   }
@@ -3362,6 +3363,52 @@ function normalizeHeartOpeners(doc){
     if(head.nextElementSibling?.matches('.t_b'))head.textContent=m[1];
   }
 }
+// A publisher template sometimes puts the entire photo anchor into BOTH
+// attributes. The parser produces three images and two literal quote tails.
+// Match that exact sibling sequence. Never reparse an attribute as markup.
+function repairNestedPostPictures(doc,base,source){
+  const warnings=[];
+  if(mediaHost(base)!=='itaishinja.com')return warnings;
+  const links=doc.querySelectorAll('div[id^="resid"] a[href="<a target="]');
+  if(!links.length||!source)return warnings;
+  // HTML parsers discard duplicate href attributes. Verify the original
+  // two full links as well, so a different target/caption is never lost.
+  const offsets=[...source.matchAll(/<a target="_blank" href="<a target="_blank" href="/g)];
+  if(offsets.length!==links.length)return warnings;
+  const template=u=>'<a target="_blank" href="'+u+'"><img class="pict" hspace="5" alt="" border="0" width="500" src="'+u+'"></a>';
+  for(const [index,link] of links.entries()){
+    const row=link.closest('div[id^="resid"]');
+    if(!/^resid\d+$/.test(row?.id)||link.closest('aside,nav,footer,pre,code,blockquote,template,.comment-set,.comment-body,.site-feedback-card,[itemprop="comment"]'))continue;
+    const first=link.firstChild,sep=link.nextSibling,mid=sep?.nextSibling,last=mid?.nextSibling,tail=last?.nextSibling;
+    if(link.childNodes.length!==1||sep?.nodeType!==3||sep.data!=='">'||
+       tail?.nodeType!==3||!tail.data.startsWith('">')||
+       ![first,mid,last].every(n=>n?.nodeType===1&&n.matches('img.pict[src]')&&
+          !n.matches('[srcset],[data-src],[data-original],[title]')&&!n.getAttribute('alt')))continue;
+    const url=first.getAttribute('src');
+    if(mid.getAttribute('src')!=='<a target='||mid.getAttribute('href')!==url||
+       last.getAttribute('src')!==url||
+       url&&!/^https:\/\/livedoor\.blogimg\.jp\/itaishinja\/imgs\/[a-f0-9]\/[a-f0-9]\/[a-f0-9]{8}\.(?:jpe?g|png|gif|webp)$/i.test(url))continue;
+    if(!source.startsWith(template(template(url)),offsets[index].index))continue;
+    if(url){
+      const clean=doc.createElement('a'),img=doc.createElement('img');
+      clean.href=url;
+      img.className='pict';
+      img.src=url;
+      clean.appendChild(img);
+      link.replaceWith(clean);
+    }else{
+      const reason='元記事に画像URLがありません';
+      link.replaceWith(doc.createTextNode(reason));
+      warnings.push({media_type:'image',required_reply:true,failed_url:base,reason,completed:false});
+    }
+    sep.remove();
+    mid.remove();
+    last.remove();
+    tail.deleteData(0,2);
+  }
+  return warnings;
+}
+
 function normalizeLegacyHeads(doc,host){
   // Normalize only boundaries present in the publication. Ordinals in
   // edited threads may skip, repeat, or be presented out of numeric order.
@@ -9663,7 +9710,7 @@ async function extractArticle() {
   if (isEsuteruUrl(finalUrl) && !hasInlineComments(doc)) { try { await augmentEsuteruCommentDocument(doc, finalUrl); } catch {} }
   if(PREPARING&&offerOnlyPage(doc,finalUrl,title))throw new Error('記事対象外:広告専用ページ');
   await recoverNewsQuotes(doc,finalUrl);
-  const quoteWarnings=[...(readerQuoteWarnings.get(doc)||[])];
+  const quoteWarnings=[...(readerQuoteWarnings.get(doc)||[]),...repairNestedPostPictures(doc,finalUrl,text)];
   const feedbackPages=[await collectPublishedFeedback(doc,finalUrl)];
   restoreInnerProductText(doc,finalUrl,text);
   removeTemplateFurniture(doc,finalUrl);
@@ -9834,7 +9881,7 @@ async function extractArticle() {
     const extraPages = await fetchAdditionalArticlePages(doc, finalUrl, title, 12);
     const feedback=[...contentEl.querySelectorAll('.site-feedback-section')];
     for (const page of extraPages) {
-      quoteWarnings.push(...(readerQuoteWarnings.get(page.doc)||[]));
+      quoteWarnings.push(...(readerQuoteWarnings.get(page.doc)||[]),...page.pictureWarnings);
       feedbackPages.push(await collectPublishedFeedback(page.doc,page.url));
       threadRecords.push(...page.records);
       const divider = document.createElement("div");

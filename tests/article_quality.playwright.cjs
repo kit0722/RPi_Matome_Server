@@ -419,6 +419,35 @@ async function main(){
   });
   assert.deepEqual(numberedOnly,[['1','2','21','16'],4,1,false,true]);
   passed('PASS Kanasoku numbers without dates retain the whole discussion on both sides of a feed');
+  const brokenPictures=await p.evaluate(()=>{
+    const src='https://itaishinja.com/archives/14533.html';
+    const pic='https://livedoor.blogimg.jp/itaishinja/imgs/1/2/12abd123.jpg';
+    const photo=u=>'<a target="_blank" href="'+u+'"><img class="pict" hspace="5" alt="" border="0" width="500" src="'+u+'"></a>';
+    function check(markup,url=src,wrap=''){
+      const doc=new DOMParser().parseFromString('<div id="resid8"><span>8：名前：2026/12/09 09:01:02</span><b>前</b>'+
+        (wrap?'<'+wrap+'>':'')+markup+(wrap?'</'+wrap+'>':'')+'後<a class="ref" href="/keep">参照</a></div>','text/html');
+      const el=doc.getElementById('resid8'),before=el.innerHTML;
+      const warnings=repairNestedPostPictures(doc,url,markup);
+      const first=el.innerHTML;
+      const again=repairNestedPostPictures(doc,url,markup);
+      const images=[...el.querySelectorAll('img')].map(n=>[n.getAttribute('src'),n.closest('a')?.getAttribute('href')]);
+      return [images,el.textContent.split('09:01:02').at(-1),warnings.map(w=>[w.media_type,w.failed_url,w.required_reply,w.completed]),
+        first===el.innerHTML&&again.length===0,el.querySelector('.ref')?.getAttribute('href'),before===first];
+    }
+    const nested=photo(photo(pic)),empty=photo(photo(''));
+    return [pic,src,check(nested),check(empty+'次'+nested+'続'+empty),
+      [check(nested,'https://other.test/'),check(nested,src,'blockquote'),check(photo(pic)+photo(pic)),
+       check(nested.replace(pic,'https://example.test/keep.png')),check(nested.replace('alt=""','alt="図"')),
+       check(nested.replace('"></a>"><img','"></a>">保護<img')),check(photo(photo('https://other.test/1.jpg'))),check(nested.replaceAll('hspace="5"','hspace="4"'))].map(x=>x[5])];
+  });
+  const [repairedURL,reportedPage,fixedPhoto,emptyPhoto,untouchedPhoto]=brokenPictures;
+  assert.deepEqual(fixedPhoto,[[[repairedURL,repairedURL]],'前後参照',[],true,'/keep',false]);
+  passed('PASS duplicated nested post picture restores a single working link at the same position');
+  const sourceMissing=['image',reportedPage,true,false];
+  assert.deepEqual(emptyPhoto,[[[repairedURL,repairedURL]],'前元記事に画像URLがありません次続元記事に画像URLがありません後参照',[sourceMissing,sourceMissing],true,'/keep',false]);
+  passed('PASS missing publisher image URLs remain explicit, ordered and incomplete on replay');
+  assert.deepEqual(untouchedPhoto,[true,true,true,true,true,true,true,true]);
+  passed('PASS keep ordinary pictures, partial templates, different links, captions, quotes and other publishers');
   const oldEscapes=await p.evaluate(()=>{
     const doc=new DOMParser().parseFromString('<div id="resid8"><span>8: <span>&amp;#21517;&amp;#21069;&amp;#60;</span> 2026/11/23(月) 18:57:21.90</span><b><span>&amp;#21517;&amp;#21069;</span></b></div>','text/html');
     normalizeLegacyHeads(doc,'itaishinja.com');
@@ -3062,7 +3091,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,163,'article quality check count');
+  assert.equal(completed.size,166,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }
