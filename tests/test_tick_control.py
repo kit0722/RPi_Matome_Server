@@ -212,3 +212,125 @@ class TickTests(unittest.TestCase):
             anchor.assert_not_called()
         self.assertEqual(self.store.buffer_count(),0)
         self.assertEqual(self.store.standby_count(),50)
+
+
+class BackgroundReaderTests(unittest.TestCase):
+    """Never publish, write to the DB or extend a viewer session for prefetch."""
+    setUpClass=classmethod(http.HTTPStabilityTests.setUpClass.__func__)
+    tearDownClass=classmethod(http.HTTPStabilityTests.tearDownClass.__func__)
+    request=http.HTTPStabilityTests.request
+
+    def setUp(self):
+        http.HTTPStabilityTests.setUp(self)
+        self.module.VIEWER_LAST_ACTIVITY=0
+        self.now=1000.
+        self.api='/api/app-article?url='+self.module.urllib.parse.quote(self.url,safe='')
+        self.headers={'X-Matome-Purpose':'prefetch'}
+        clock=SimpleNamespace(time=self.module.time.time,monotonic=lambda:self.now)
+        self.enterContext(patch.object(self.module,'time',clock))
+        self.module.PREFETCH_BODIES.clear()
+
+    def invoke(self, *active, before=None, stop_at=None):
+        waits=[]
+        observations=[]
+        reader=self.store.open_viewer_reader
+        def watch():
+            handle=reader()
+            observations.append((len(waits),handle))
+            self.assertFalse(handle.in_transaction)
+            return handle
+        def wait(delay):
+            if len(waits)==len(active):
+                return True
+            self.assertEqual(delay,5)
+            waits.append(delay)
+            self.now+=delay
+            if before:
+                before(len(waits))
+            if len(waits)==stop_at:
+                raise InterruptedError('controlled stop')
+            return False
+        self.readers=observations
+        self.release=self.enterContext(patch.object(self.store,'release_tick',return_value=(None,5)))
+        with patch.object(self.store,'open_viewer_reader',side_effect=watch):
+            with patch.object(self.module,'viewer_recently_active',side_effect=active):
+                self.module.standby_release_pump(SimpleNamespace(wait=wait))
+        self.assertEqual(self.release.call_count,sum(active))
+        self.assertEqual(len(waits),len(active))
+        self.assert_closed()
+
+    def assert_closed(self):
+        for tick,handle in self.readers:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                handle.execute('SELECT 1')
+
+    def pair(self):
+        self.module.note_article_prefetch()
+        self.module.note_article_prefetch()
+
+    def test_successful_app_and_background_reads_never_count_as_a_view(self):
+        self.assertEqual(self.request(self.api)[0],200)
+        self.assertFalse(self.module.prefetch_recently_busy())
+        self.now+=.125
+        code,reply=self.request(self.api.replace('app-article','ready-article'),headers=self.headers)
+        self.assertEqual((code,reply['article']['html']),(200,'<p>body</p>'))
+        self.assertTrue(self.module.prefetch_recently_busy())
+        self.assertFalse(self.module.viewer_recently_active())
+        self.assertEqual(self.module.VIEWER_LAST_ACTIVITY,0)
+        self.assertEqual(len(self.module.PREFETCH_BODIES),2)
+        self.now+=4.875
+        self.assertFalse(self.module.prefetch_recently_busy())
+
+    def test_failed_and_interactive_reads_do_not_start_prefetch(self):
+        self.assertEqual(self.request(self.api+'missing')[0],404)
+        self.assertEqual(self.request(self.api+'&rev=old')[0],409)
+        ready=self.api.replace('app-article','ready-article')
+        self.assertEqual(self.request(ready+'missing',headers=self.headers)[0],409)
+        self.assertEqual(self.request(ready+'&rev=old',headers=self.headers)[0],200)
+        self.assertEqual(self.request(ready)[0],200)
+        self.assertEqual(self.request('/api/ready-list',headers=self.headers)[0],200)
+        self.assertTrue(self.module.viewer_recently_active())
+        self.assertFalse(self.module.PREFETCH_BODIES)
+
+    def test_idle_or_single_background_read_does_not_keep_sqlite_open(self):
+        self.invoke(False,False,False,before=lambda _:self.module.note_article_prefetch())
+        self.assertEqual(self.readers,[])
+        self.assertFalse(self.module.viewer_recently_active())
+
+    def test_bounded_burst_closes_on_idle_without_publication(self):
+        def pulse(turn):
+            if turn in (1,2,4):
+                for _ in range(1500):
+                    self.pair()
+            if turn==4:
+                self.assertEqual(len(self.readers),1)
+                self.assert_closed()
+        self.invoke(False,False,False,False,False,before=pulse)
+        self.assertEqual([n for n,c in self.readers],[1,4])
+        self.assertEqual(len(self.module.PREFETCH_BODIES),2)
+        self.assertFalse(self.module.viewer_recently_active())
+
+    def test_active_reader_shares_existing_handle_and_alone_releases(self):
+        self.invoke(False,True,True,False,before=lambda _:self.pair())
+        self.assertEqual([n for n,c in self.readers],[1])
+        self.assertEqual(self.release.call_count,2)
+
+    def test_exit_while_prefetching_closes_without_tick(self):
+        with self.assertRaises(InterruptedError):
+            self.invoke(False,False,before=lambda _:self.pair(),stop_at=2)
+        self.assertEqual(len(self.readers),1)
+        self.assert_closed()
+        self.release.assert_not_called()
+
+    def test_busy_reader_does_not_turn_prefetch_into_release(self):
+        def wait(delay):
+            self.assertEqual(delay,5)
+            self.now+=delay
+            self.pair()
+            return self.now>1010
+        with (patch.object(self.store,'release_tick') as tick,
+              patch.object(self.store,'open_viewer_reader',side_effect=sqlite3.OperationalError('busy')) as opening):
+            self.module.standby_release_pump(SimpleNamespace(wait=wait))
+            tick.assert_not_called()
+            self.assertEqual(opening.call_count,2)
+        self.assertFalse(self.module.viewer_recently_active())
