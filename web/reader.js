@@ -8542,7 +8542,10 @@ function rawReplyMarkerLeaves(root, allowStandalone=false) {
   return [...root.querySelectorAll(selector)].filter(el=>{
     // A publication counter (for example one comment at 1:00) is not
     // the opening post. It can precede both an introductory quote and #2.
-    if(el.closest('.posted1p,.commentprc,.commentpr'))return false;
+    // Reader comment counters are independent of forum numbering. In a
+    // thread starting at 250 they can supply both '1' and '2', or only
+    // the closing marker of an otherwise isolated bare '1'.
+    if(el.closest('.posted1p,.commentprc,.commentpr,li.comment-set,.site-feedback-section'))return false;
     const n=rawReplyMarkerNumber(el,allowStandalone);
     if(n==null) return false;
     // Keep the smallest marker node so parent containers containing replies are not selected.

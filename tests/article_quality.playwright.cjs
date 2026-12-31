@@ -62,6 +62,41 @@ async function main(){
   await stub(p,{},log);
   const start=()=>p.goto(server+'/prepare.html?worker=1&url='+encodeURIComponent(source));
   await start();
+  const markers=await p.evaluate(()=>{
+    const url='https://footballnet.2chblog.jp/archives/458867.html';
+    const at='2026/12/30(水) 10:11:12.99 ID:xyz';
+    const post=(n,text)=>'<div class="t_h"><span>'+n+': 投稿者 '+at+'</span></div><div class="t_b">'+text+'</div>';
+    const comment=n=>'<div id="comment-'+n+'"></div><li class="comment-set"><div><span class="comment-number">'+
+        n+'<!-- slot --></span><span class="comment-author">読者</span></div><div class="comment-body">応援'+n+'</div></li>';
+    const tail='<ol>'+comment(1)+comment(2)+'</ol>';
+    function inspect(article,extra=tail){
+      const doc=new DOMParser().parseFromString('<article><div class="article-body"><div class="article-body-inner">'+
+        article+'</div></div></article>'+extra,'text/html');
+      const box=doc.querySelector('article');
+      const first=rawFirstReplyBundle(doc,box);
+      const text=first?.textContent||'';
+      return [!!first,text.includes('先頭'),text.includes('応援'),text.includes('次の投稿'),
+        doc.querySelectorAll('.comment-set .comment-body').length];
+    }
+    return [
+      inspect(post(250,'本文')+post(309,'次の投稿')),
+      inspect(post(1,'先頭')+post(25,'次の投稿')),
+      inspect('<span>1</span><p>先頭</p><span>2</span><p>次の投稿</p>'),
+      inspect('<p>編集部による記事</p>','<section class="site-feedback-section"><div class="site-feedback-card">'+
+        '<span>1: 読者</span><span>応援</span></div><div class="site-feedback-card"><span>2: 読者</span></div></section>'),
+      inspect(post(37,'<span>&gt;&gt;1</span>')+post(38,'<span>&gt;&gt;2</span>'),''),
+      inspect('<span>1</span><p>先頭</p>')
+    ];
+  });
+  assert.deepEqual(markers[0],[false,false,false,false,2]);
+  passed('PASS numbered reader comments never become a missing opening reply on a thread starting at 250');
+  assert.deepEqual(markers[1],[true,true,false,false,2]);
+  assert.deepEqual(markers[2],[true,true,false,false,2]);
+  passed('PASS retain actual numbered and bare opening replies with a separate numbered comment list');
+  assert.deepEqual(markers[3],[false,false,false,false,0]);
+  assert.deepEqual(markers[4],[false,false,false,false,0]);
+  assert.deepEqual(markers[5],[false,false,false,false,2]);
+  passed('PASS formatted feedback and citations cannot supply either boundary of a bare reply');
   const compactNews=await p.evaluate(()=>{
     const address='https://news4vip.livedoor.biz/archives/91400201.html';
     const row=(n,text,num=n)=>'<div id="n'+n+'" data-res="'+num+'"><div><div>'+
@@ -3157,7 +3192,7 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,171,'article quality check count');
+  assert.equal(completed.size,174,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }
