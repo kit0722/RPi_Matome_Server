@@ -699,6 +699,93 @@ function missingOriginalGif(raw){
   const url=readerFailedPhotoURL(raw);
   return url&&isGifUrl(url)&&!isReaderSpacer(url)?url:'';
 }
+// A publisher may strip the source JPEG's metadata while mirroring a linked
+// photo. Only the linked copy may have extra headers. Keep that richer file,
+// including its colour profile, without guessing from dimensions or thumbnails.
+function sameSnapshotJPEG(link,mirror){
+  const start=b=>b.length>8&&b[0]===255&&b[1]===216&&b[b.length-2]===255&&b[b.length-1]===217;
+  if(!start(link)||!start(mirror)||mirror[2]!==255||mirror[3]!==219)return false;
+  const offset=link.length-mirror.length;
+  if(offset<=0||offset>65536)return false;
+  let i=2;
+  while(i<offset+2){
+    if(link[i]!==255)return false;
+    const marker=link[i+1],size=link[i+2]*256+link[i+3],end=i+2+size;
+    if(size<2||end>offset+2)return false;
+    const prefix=s=>size>=s.length+2&&link.subarray(i+4,i+4+s.length).every((v,j)=>v===s.charCodeAt(j));
+    if(marker===224){
+      if(size!==16||!prefix('JFIF\0')||link[end-2]||link[end-1])return false;
+    }else if(marker===226){
+      if(size<148||!prefix('ICC_PROFILE\0')||link[i+16]!==1||link[i+17]!==1)return false;
+      const profile=new DataView(link.buffer,link.byteOffset+i+18,size-16);
+      if(profile.getUint32(0)!==size-16||profile.getUint32(36)!==0x61637370)return false; // 'acsp'
+    }else if(marker!==254)return false; // Do not skip EXIF, orientation or other application data.
+    i=end;
+  }
+  for(let k=2;k<mirror.length;k++)if(mirror[k]!==link[offset+k])return false;
+  return true;
+}
+
+function adjacentSnapshotPhoto(first,img){
+  const owner=readerMediaOwner(first);
+  if(!owner||readerMediaOwner(img)!==owner||!img.parentElement?.matches('a[href]'))return false;
+  const excluded='figure,blockquote,aside,[hidden],[aria-hidden="true"],.site-feedback-card,.prepared-video,'+
+    '.youtube-inline-card,.x-static-card,.instagram-static-card';
+  if(first.closest(excluded)||img.closest(excluded)||img.style.display==='none'||img.style.visibility==='hidden')return false;
+  // Whitespace and line wrapping are harmless. Stop at prose, a second
+  // link, another post, a caption, an embed or a long gap in the tree.
+  let node=first;
+  for(let steps=0;steps<48;steps++){
+    while(!node.nextSibling){
+      node=node.parentNode;
+      if(!node||node===owner)return false;
+    }
+    node=node.nextSibling;
+    while(node.nodeType===Node.ELEMENT_NODE){
+      if(node===img)return true;
+      if(node!==img.parentNode&&(!node.matches('div,p,span,br')||
+          node.matches('[data-reader-head],[data-reader-post],[id],[role],[aria-label]')))return false;
+      if(!node.firstChild)break;
+      node=node.firstChild;
+    }
+    if(node.nodeType===Node.TEXT_NODE&&node.data.trim())return false;
+  }
+  return false;
+}
+
+function snapshotPhotoPairs(){
+  let pending=null,remaining=8*1024*1024;
+  const redundant=new Set();
+  return {
+    async accept(img,chosen,next){
+      const prev=pending;
+      pending=null;
+      const blob=chosen.blob;
+      if(!blob||blob.type!=='image/jpeg'||blob.size>2*1024*1024||blob.size>=remaining)return;
+      if(img.matches('.direct-image-preview')){
+        if(next&&img.dataset.sourceHref&&img.alt==='リンク先画像'&&!img.matches('[id],[title],[role],[aria-label],.direct-gif-preview'))
+          pending={img,next,blob,path:chosen.local};
+        return;
+      }
+      if(prev?.next!==img||blob.size>=prev.blob.size||prev.blob.size-blob.size>65536||
+          blob.size+prev.blob.size>remaining||!adjacentSnapshotPhoto(prev.img,img))return;
+      remaining-=blob.size+prev.blob.size;
+      try{
+        const a=new Uint8Array(await prev.blob.arrayBuffer()),b=new Uint8Array(await blob.arrayBuffer());
+        if(!sameSnapshotJPEG(a,b))return;
+      }catch{return} // A comparison failure must not remove a photo.
+      prev.img.remove();
+      redundant.add(chosen.local);
+      return prev.path;
+    },
+    finish(html,thumb){
+      for(const path of redundant){
+        if(path!==thumb&&!html.includes(path)&&!preparedVideos.some(v=>v.poster===path))preparedAssets.delete(path);
+      }
+    }
+  };
+}
+
 async function prepareSnapshot(info) {
   const root=contentEl;
   // Comment cards are never evidence that the article itself is readable.
@@ -784,6 +871,7 @@ async function prepareSnapshot(info) {
   // Resolve actual media once, before publication, keeping every nonduplicate image.
   // Old Livedoor/2ch themes often put the real GIF in href/data-original/srcset while src is only
   // a placeholder. Try all known media candidates and keep the first decodable one.
+  const photos=snapshotPhotoPairs();
   const snapshotImages=[...root.querySelectorAll('img')];
   for (const [index,img] of snapshotImages.entries()) {
     // Overlap only the next deferred download with this one. prepareAsset
@@ -847,7 +935,7 @@ async function prepareSnapshot(info) {
         } else {
           const probe=new Image();probe.src=local;await probe.decode();
           if (!probe.naturalWidth) throw new Error('画像デコード失敗');
-          chosen={local,animatedImage:false};
+          chosen={local,animatedImage:false,blob};
         }
         break;
       } catch (e) {
@@ -893,7 +981,7 @@ async function prepareSnapshot(info) {
       img.dataset.preparedGif=chosen.animated;img.dataset.preparedPoster=chosen.poster;
       img.src=chosen.poster;img.dataset.gifClickMode='1';
     } else {
-      img.src=chosen.local;
+      img.src=await photos.accept(img,chosen,next)||chosen.local;
     }
     for (const name of [...img.attributes].map(a=>a.name)) {
       if (name.startsWith('data-') && !['data-prepared-gif','data-prepared-poster','data-gif-click-mode'].includes(name)) img.removeAttribute(name);
@@ -1086,8 +1174,10 @@ async function prepareSnapshot(info) {
   const quality={version:1,forum:threadStats||null,...(info.forumRef?{forum_ref:info.forumRef}:{}),pages:Number(articleEl.dataset.joinedPages||1),
     reader_comments:root.querySelectorAll('.site-feedback-card').length};
   for(const img of root.querySelectorAll('img'))preserveAssetSize(img);
+  const html=await verifiedMarkup(root,quality);
+  photos.finish(html,thumb);
   return {schema:33,complete:true,title:info.title,original_url:info.finalUrl,quality,
-    source_date:info.date,meta:metaEl.textContent,html:await verifiedMarkup(root,quality),thumb,assets:[...preparedAssets],videos:preparedVideos,warnings,comment_stats:commentStats,site_feedback:siteFeedback,gossip_body_stats:gossipBodyStats,alfalfa_body_stats:alfalfaBodyStats,reply_stats:matometaReplyStats};
+    source_date:info.date,meta:metaEl.textContent,html,thumb,assets:[...preparedAssets],videos:preparedVideos,warnings,comment_stats:commentStats,site_feedback:siteFeedback,gossip_body_stats:gossipBodyStats,alfalfa_body_stats:alfalfaBodyStats,reply_stats:matometaReplyStats};
 }
 
 // Twitter variants and temporary query strings still refer to the same underlying video.

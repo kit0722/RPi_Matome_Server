@@ -281,6 +281,94 @@ async function main(){
   await stub(p,{},log);
   const start=()=>p.goto(server+'/prepare.html?worker=1&url='+encodeURIComponent(source));
   await start();
+  const photos=await p.evaluate(async()=>{
+    const canvas=document.createElement('canvas');
+    canvas.width=canvas.height=32;
+    const jpeg=async color=>{
+      const ctx=canvas.getContext('2d');
+      ctx.fillStyle=color;ctx.fillRect(0,0,32,32);
+      const result=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg'));
+      // Canvas encoders differ in the metadata they emit. Locate the real
+      // quantization table and explicitly construct each header under test.
+      const b=new Uint8Array(await result.arrayBuffer());
+      let i=2;
+      while(b[i]===255&&b[i+1]>=224&&b[i+1]<=239)i+=2+b[i+2]*256+b[i+3];
+      if(b[i]!==255||b[i+1]!==219)throw new Error('missing JPEG quantization table');
+      return new Uint8Array([255,216,...b.slice(i)]);
+    };
+    const bare=await jpeg('#284041'),other=await jpeg('#bd4527'),changed=bare.slice();
+    changed[9]^=1;
+    const segment=(id,bytes)=>new Uint8Array([255,216,255,id,0,bytes.length+2,...bytes,...bare.slice(2)]);
+    const ink=segment(224,[74,70,73,70,0,1,1,0,0,1,0,1,0,0]);
+    const header=[...new TextEncoder().encode('ICC_PROFILE\0'),1,1];
+    const profile=new Uint8Array(132);profile[3]=132;profile.set([97,99,115,112],36);
+    const icc=segment(226,[...header,...profile]),shortICC=segment(226,[...header,12]);
+    const comment=segment(254,[1,2,3]),exif=segment(225,[69,120,105,102,0,0]);
+    const invalid=ink.slice();invalid[5]=255;
+    const compare=[
+      sameSnapshotJPEG(ink,bare),sameSnapshotJPEG(comment,bare),sameSnapshotJPEG(icc,bare),
+      sameSnapshotJPEG(ink,other),sameSnapshotJPEG(ink,changed),
+      sameSnapshotJPEG(exif,bare),sameSnapshotJPEG(invalid,bare),
+      sameSnapshotJPEG(ink,bare.slice(0,-2)),sameSnapshotJPEG(ink,ink),sameSnapshotJPEG(bare,ink),sameSnapshotJPEG(shortICC,bare)
+    ];
+    const linked='/prepared/assets/'+'c'.repeat(64)+'.jpg',mirror='/prepared/assets/'+'d'.repeat(64)+'.jpg';
+    const blob=b=>new Blob([b],{type:'image/jpeg'});
+    async function check(kind,existing=''){
+      const tmpl=document.createElement('template');
+      const before='<a href="https://one.test/l.jpg">記事のリンク</a>';
+      const preview='<img class="direct-image-preview" alt="リンク先画像" data-source-href="https://one.test/l.jpg">';
+      const photo='<a href="https://two.test/m.jpg" title="元ページ"><img alt="掲載写真"></a>';
+      const gap={text:'補足',caption:'<figcaption>別の写真</figcaption>',embed:'<video></video>',
+        link:'<a href="#x"></a>',post:'</div><div data-reader-post="2">',spacer:'<br> ',nested:'<div><span><br></span></div>'};
+      tmpl.innerHTML='<div data-reader-post="1"><p><span>'+before+preview+' </span></p>'+(gap[kind]||'')+photo+'</div>';
+      const root=tmpl.content,[first,last]=root.querySelectorAll('img');
+      if(kind==='figure'){
+        const fig=document.createElement('figure');
+        last.parentElement.after(fig);fig.append(last.parentElement);
+      }
+      if(kind==='original')first.className='';
+      if(kind==='other')first.removeAttribute('data-source-href');
+      if(kind==='hidden')last.style.display='none';
+      if(kind==='label')first.title='画像の別名';
+      if(kind==='quote')first.parentNode.className='x-static-card';
+      if(kind==='second')last.className='direct-image-preview';
+      if(kind==='absent')first.parentElement.parentElement.parentElement.removeAttribute('data-reader-post');
+      const prior=root.textContent;
+      const pair=snapshotPhotoPairs();
+      let data=blob(ink);
+      if(kind==='broken')data.arrayBuffer=async()=>{throw new Error('read error')};
+      let reads=0;
+      if(kind==='big')data={type:'image/jpeg',size:3*1024*1024,arrayBuffer(){reads++;throw new Error()}};
+      preparedAssets.add(mirror);
+      first.src=await pair.accept(first,{local:linked,blob:data},kind==='interrupted'?null:last)||linked;
+      const still=kind==='animation'?undefined:blob(kind==='change'?changed:bare);
+      last.src=await pair.accept(last,{local:mirror,blob:still})||mirror;
+      pair.finish(tmpl.innerHTML+(existing==='another'?mirror:''),existing==='thumb'?mirror:'');
+      const kept=preparedAssets.has(mirror);
+      preparedAssets.delete(mirror);
+      return [root.querySelectorAll('img').length,last.getAttribute('src')===linked,kept,
+        root.textContent===prior&&last.alt==='掲載写真'&&last.parentNode.title==='元ページ'&&
+        root.querySelectorAll('a[href]').length===(kind==='link'?3:2),reads];
+    }
+    const guards=['text','caption','embed','link','post','original','other','label','quote',
+      'second','absent','broken','big','interrupted','animation','change','figure','hidden'];
+    const guarded=[];
+    for(const kind of guards)guarded.push(await check(kind));
+    return {compare,seen:await check('spacer'),nested:await check('nested'),
+      retained:[await check('','thumb'),await check('','another')],
+      guarded};
+  });
+  assert.deepEqual(photos.compare.slice(0,3),[true,true,true]);
+  passed('PASS direct JPEG retains the source profile and comments when a mirror removed those headers');
+  assert.deepEqual(photos.compare.slice(3),Array(8).fill(false));
+  passed('PASS changed scans, quantization, EXIF, truncation and ambiguous headers never certify a mirror');
+  assert.deepEqual(photos.seen,[1,true,false,true,0]);
+  assert.deepEqual(photos.nested,photos.seen);
+  passed('PASS adjacent mirror keeps the publisher link, caption, source bytes and original prose');
+  assert.deepEqual(photos.retained,Array(2).fill([1,true,true,true,0]));
+  passed('PASS still referenced mirrors remain available for the list thumbnail and other posts');
+  assert.deepEqual(photos.guarded,Array(18).fill([2,false,true,true,0]));
+  passed('PASS only generated neighbouring previews qualify and uncertain or over-budget images are kept');
   const markers=await p.evaluate(()=>{
     const url='https://footballnet.2chblog.jp/archives/458867.html';
     const at='2026/12/30(水) 10:11:12.99 ID:xyz';
@@ -3690,7 +3778,7 @@ async function main(){
   assert.deepEqual(stillGif.zoom,[240,160,true,one]);
   assert.ok(stillGif.direct.includes(0)&&stillGif.direct.includes(1));
   passed('PASS a one-frame GIF remains zoomable without a player beside a running animation');
-  assert.equal(completed.size,193,'article quality check count');
+  assert.equal(completed.size,198,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }
