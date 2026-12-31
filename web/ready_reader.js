@@ -12,7 +12,7 @@ async function loadPreparedArticle() {
   for (const card of contentEl.querySelectorAll('.youtube-inline-card[data-youtube-id]')) {
     card.querySelector('button')?.addEventListener('click',()=>{
       const frame=document.createElement('iframe');frame.className='youtube-inline-frame';
-      frame.src=`https://www.youtube-nocookie.com/embed/${card.dataset.youtubeId}?autoplay=1&rel=0`;
+      frame.src=`https://www.youtube-nocookie.com/embed/${card.dataset.youtubeId}?autoplay=1&mute=1&rel=0`;
       frame.title='YouTube動画';frame.allow='autoplay; encrypted-media; picture-in-picture; fullscreen';frame.allowFullscreen=true;
       card.replaceChildren(frame);
     },{once:true});
@@ -54,7 +54,7 @@ async function loadPreparedArticle() {
       warmVideoCard(card,record);
       const video=document.createElement(record?.kind==='audio'?'audio':'video');
       video.className='prepared-video-player';
-      video.controls=true;video.preload='metadata';video.setAttribute('playsinline','');video.playsInline=true;
+      video.controls=true;video.muted=true;video.defaultMuted=true;video.preload='metadata';video.setAttribute('playsinline','');video.playsInline=true;
       if(record?.poster)video.poster=record.poster;
       const proxy='/api/video-stream?article='+encodeURIComponent(requestedUrl)+'&key='+encodeURIComponent(card.dataset.videoKey)+'&retry='+Date.now();
       const direct=httpVideoCandidates(record);

@@ -15,6 +15,8 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import urllib.error
+from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -429,7 +431,9 @@ class PreparationHandler(server.Handler):
             except Exception as first_err:
                 # Only an ordinary transport failure may use the alternate
                 # client. Never bypass TLS verification or retry an auth error.
-                if (not esuteru_comment or getattr(first_err,'code',None) in (401,403,407) or
+                if (not esuteru_comment or isinstance(first_err, server.CacheWaitExpired) or
+                        (cancel_event is not None and cancel_event.is_set()) or
+                        getattr(first_err,'code',None) in (401,403,407) or
                         re.search(r'certificate|verify failed|ssl|tls|認証|証明書',str(first_err),re.I)):
                     raise
                 cmd=['curl','-sS','-L','--compressed','--max-time','20','--fail-with-body','--proto','=https',
@@ -467,10 +471,11 @@ class PreparationHandler(server.Handler):
                 print('ESUTERU_PROXY_ERROR '+json.dumps({
                     'url':url,'referer':referer,'force':force,'error':str(e)[:1000]
                 },ensure_ascii=False,separators=(',',':')),flush=True)
-            try:self._json({'ok':False,'error':str(e)},502)
+            detail=f'upstream HTTP {e.code}' if isinstance(e,urllib.error.HTTPError) else str(e)
+            try:self._json({'ok':False,'error':detail},502)
             except (BrokenPipeError, ConnectionResetError):pass
         finally:
-            server.unregister_cancel_event(rid)
+            server.unregister_cancel_event(rid,cancel_event)
 
     def do_POST(self):
         if self.path=='/api/prepare-asset':
@@ -858,10 +863,15 @@ class Browser:
             return {'ok':False,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'error':last}
         return self._operation(info['id'],'instagram',work,float(server.CFG.get('selenium_instagram_hard_timeout_seconds',30) or 30))
 
-    def discover(self, listing_cursor=None, probe=None):
+    def discover(self, listing_cursor=None, probe=None, deferred=()):
         cursor = 'null' if listing_cursor is None else str(int(listing_cursor))
-        if probe in (23,45,60):
-            cursor+=','+str(int(probe))
+        paused=sorted({n for n in deferred if type(n) is int and n in RECOVERY_SOURCES})
+        if type(probe) is int and probe in RECOVERY_SOURCES:
+            cursor+=','+str(probe)
+        elif paused:
+            cursor+=',null'
+        if paused:
+            cursor+=','+json.dumps(paused,separators=(',',':'))
         return self.run('/index.html?worker=1',f'return await fetchFullFastSet({cursor});','discovery')
 
     def prepare(self,item):
@@ -1112,12 +1122,54 @@ def _prepare_claimed_job(browser, job):
     return True
 
 
+RECOVERY_SOURCES=(23,45,60)
+
+
+class PublisherRecovery:
+    """Bound requests to the three known outages without persisting a blacklist.
+
+    One ordinary timeout still gets the existing same-publisher listing
+    opportunity. Defer only a failed alternate or a refusal, and never count
+    a deferred slot as a successful feed. A fresh result clears the delay.
+    """
+    def __init__(self):
+        self._delays={}
+        self._probe=None
+
+    def plan(self, now):
+        paused=tuple(n for n in RECOVERY_SOURCES if self._delays.get(n,(0,0))[1]>now)
+        return (None if self._probe in paused else self._probe),paused
+
+    def record(self, result, cursor, now):
+        self._probe=None
+        if not result or result.get('feedTotal')!=67:
+            return
+        issues=_publisher_issues(result)
+        rss={row['source']:row['reason'] for row in issues if row['channel']=='rss'}
+        if result.get('feedOk')!=67-len(rss):
+            return
+        pages={row['source']:row['reason'] for row in issues if row['channel']=='listing'}
+        for n in RECOVERY_SOURCES:
+            reason=rss.get(n)
+            if reason=='deferred':
+                continue
+            alternate=reason=='listing_probe'
+            if not reason or (alternate and n not in pages):
+                self._delays.pop(n,None)
+            elif (alternate and pages[n]!='deferred') or reason in (
+                    'upstream_401','upstream_403','upstream_407','upstream_429','redirect','parked'):
+                previous=self._delays.get(n,(0,0))[0]
+                delay=min(900,2*previous if previous else 120)
+                self._delays[n]=(delay,now+delay)
+        self._probe=_listing_probe(result,cursor)
+
+
 def _listing_probe(last, cursor):
     # One alternate slot per round. Never retry a refusal, follow a parked
     # domain, or discard a stale article set while waiting for a fresh feed.
     if not last or last.get('feedTotal') != 67:
         return None
-    source = (23, 45, 60)[(cursor // 2) % 3]
+    source = RECOVERY_SOURCES[(cursor // 2) % len(RECOVERY_SOURCES)]
     issues = _publisher_issues(last)
     if any(row['source'] == source and row['channel'] == 'listing' for row in issues):
         return None
@@ -1138,7 +1190,7 @@ def _publisher_issues(discovery):
         source, channel, reason = (item.get(k) for k in ('source','channel','reason'))
         if (type(source) is int and 1 <= source <= total and channel in ('rss','listing')
                 and isinstance(reason, str) and re.fullmatch(
-                    r'(?:fetch|timeout|tls|redirect|parked|empty|stale|no_articles|listing_probe|(?:http|upstream)_[45][0-9]{2})', reason)):
+                    r'(?:fetch|timeout|tls|redirect|parked|empty|stale|no_articles|listing_probe|deferred|(?:http|upstream)_[45][0-9]{2})', reason)):
             issues.append(dict(source=source, channel=channel, reason=reason))
     return issues
 
@@ -1170,21 +1222,23 @@ def run():
     origin='http://127.0.0.1:'+str(httpd.server_port)
     browser=None;next_discovery=0;next_audit=0;done=0
     listing_cursor = 0
-    probe = None
+    recovery = PublisherRecovery()
+    preparation=STORE.preparation_batch()
     try:
         while True:
             STORE.set_status('worker',{'state':'running','renderer_ready':True,'renderer_mode':'on-demand-single','heartbeat':int(time.time()*1000),'article_concurrency':1,'network_concurrency':max(1,min(2,int(server.CFG.get('upstream_workers',2) or 2))),'selenium_active':SELENIUM_ACTIVE_COUNT})
             try:
                 fetching=False
                 if time.time()>=next_discovery:
+                    preparation.begin()
                     if browser is None:browser=Browser(origin)
                     STORE.set_status('worker',{'state':'running','renderer_ready':True,'renderer_mode':'on-demand-single','heartbeat':int(time.time()*1000),'article_concurrency':1,'network_concurrency':max(1,min(2,int(server.CFG.get('upstream_workers',2) or 2))),'selenium_active':SELENIUM_ACTIVE_COUNT})
                     STORE.set_status('activity','新着候補を収集中（未完成記事は非公開）')
                     fetching=True
-                    current_probe, probe = probe, None
-                    discovery=browser.discover(listing_cursor,current_probe) if current_probe else browser.discover(listing_cursor)
+                    probe,deferred=recovery.plan(time.monotonic())
+                    discovery=browser.discover(listing_cursor,probe,deferred)
                     listing_cursor += 2
-                    probe = _listing_probe(discovery, listing_cursor)
+                    recovery.record(discovery,listing_cursor,time.monotonic())
                     db_started=time.monotonic()
                     items=list((discovery or {}).get('items') or [])
                     core_ok=int((discovery or {}).get('coreOk') or 0);core_total=int((discovery or {}).get('coreTotal') or 0)
@@ -1197,6 +1251,7 @@ def run():
                         'feed_excluded':int(discovery.get('feedExcluded') or 0),
                         'feed_parsed':int(discovery.get('feedParsed',feed_ok) or 0),
                         'publisher_issues':_publisher_issues(discovery),
+                        'feed_deferred':sum(r['channel']=='rss' and r['reason']=='deferred' for r in _publisher_issues(discovery)),
                         'listing_total':int(discovery.get('listingTotal') or 0),
                         'listing_ok':int(discovery.get('listingOk') or 0),
                         'listing_stale':int(discovery.get('listingStale') or 0),
@@ -1222,6 +1277,7 @@ def run():
                 # upstream slots, but backlog never creates another Chromedriver/Chromium.
                 job=STORE.next_job()
                 if job is None:
+                    preparation.close()
                     STORE.set_status('activity','完成済み記事を公開中・次の候補取得待ち')
                     # Free headless Chromium completely while idle.
                     if browser is not None:
@@ -1229,16 +1285,19 @@ def run():
                     time.sleep(5);continue
                 try:
                     if browser is None:browser=Browser(origin)
-                    STORE.set_status('activity','準備中: '+str(job.get('title') or job['link']))
-                    STORE.set_status('current_url',job['link'])
+                    preparation.begin()
+                    STORE.set_status_many({'activity':'準備中: '+str(job.get('title') or job['link']),
+                                           'current_url':job['link']})
                     published=_prepare_claimed_job(browser,job)
                     if published:
                         _log_retry_success(job)
                         done+=1
                     maintain_completed()
                     if browser is not None and browser.should_recycle():
+                        preparation.close()
                         browser.close();browser=None
                 except Exception as e:
+                    preparation.close()
                     stage=e.stage if isinstance(e,PreparationStageError) else '準備ワーカー'
                     raw=e.original if isinstance(e,PreparationStageError) else e
                     if isinstance(raw,SeleniumDeferred):
@@ -1255,6 +1314,7 @@ def run():
                 if done>=1000000:done=0
                 time.sleep(.2)
             except Exception as e:
+                preparation.close()
                 STORE.set_status('worker',{'state':'error','heartbeat':int(time.time()*1000),'error':str(e)[:500]})
                 print('準備処理:',str(e),flush=True)
                 if browser is not None:
@@ -1274,8 +1334,12 @@ def run():
                     time.sleep(15)
                     next_discovery=time.time()+60
     finally:
-        if browser is not None:browser.close()
-        httpd.shutdown()
+        # Release all local resources even if the browser driver died.
+        with ExitStack() as cleanup:
+            cleanup.callback(httpd.server_close)
+            cleanup.callback(httpd.shutdown)
+            if browser is not None:cleanup.callback(browser.close)
+            cleanup.callback(preparation.close)
 
 
 if __name__=='__main__':

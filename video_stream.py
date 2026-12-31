@@ -17,12 +17,12 @@ _WARM_GATE=threading.BoundedSemaphore(2)
 
 def _prune_meta_cache(now=None):
     now=time.time() if now is None else now
-    for key,value in list(_URLS.items()):
-        if not value or value[1]<=now:_URLS.pop(key,None)
-    for key,until in list(_WARM_FAIL.items()):
-        if until<=now:_WARM_FAIL.pop(key,None)
-    if len(_URLS)>1000:
-        for key,_ in sorted(_URLS.items(),key=lambda kv:kv[1][1])[:len(_URLS)-800]:_URLS.pop(key,None)
+    for cache,expiry in ((_URLS,lambda v:v[1]),(_WARM_FAIL,lambda v:v)):
+        for key in [k for k,v in cache.items() if not v or expiry(v)<=now]:
+            cache.pop(key,None)
+        if len(cache)>1000:
+            for key in sorted(cache,key=lambda k:expiry(cache[k]))[:len(cache)-800]:
+                cache.pop(key,None)
 
 
 def _movie_destination(raw):
@@ -49,7 +49,7 @@ def video_key(raw):
 def _http_url(raw):
     try:
         u=urllib.parse.urlparse(str(raw or '').strip())
-        return str(raw).strip() if u.scheme in ('http','https') and u.netloc else ''
+        return str(raw).strip() if u.scheme in ('http','https') and u.hostname and u.username is None else ''
     except Exception:return ''
 
 
@@ -79,14 +79,21 @@ def request_remote(url,ua,range_header='',method='GET',referer='',timeout=12):
     return urllib.request.urlopen(urllib.request.Request(url,headers=headers,method=method),timeout=timeout)
 
 
-def refresh_url(record,ua):
+def _timeout(deadline,maximum):
+    if deadline is None:return maximum
+    remaining=deadline-time.monotonic()
+    if remaining<.1:raise TimeoutError('media startup deadline')
+    return min(maximum,remaining)
+
+
+def refresh_url(record,ua,deadline=None):
     """Resolve a fresh X/Twitter MP4 URL without downloading the video body."""
     candidates=[]
     tweet=record.get('tweet_id') or ''
     if re.fullmatch(r'\d+',tweet):
         query=urllib.parse.urlencode({'id':tweet,'lang':'ja','token':record.get('tweet_token') or ''})
         try:
-            with request_remote('https://cdn.syndication.twimg.com/tweet-result?'+query,ua,timeout=8) as r:
+            with request_remote('https://cdn.syndication.twimg.com/tweet-result?'+query,ua,timeout=_timeout(deadline,8)) as r:
                 data=json.loads(r.read(2_000_000))
             def walk(obj):
                 if isinstance(obj,dict):
@@ -98,14 +105,16 @@ def refresh_url(record,ua):
                 elif isinstance(obj,list):
                     for value in obj:walk(value)
             walk(data)
+        except urllib.error.HTTPError as exc:exc.close()
         except Exception:pass
     source=record.get('source_page') or ''
     if source and not any(video_key(u)==record.get('key') for _,u in candidates):
         try:
-            with request_remote(source,ua,timeout=8) as r:
+            with request_remote(source,ua,timeout=_timeout(deadline,8)) as r:
                 text=html.unescape(r.read(4_000_000).decode('utf-8','replace')).replace('\\/','/').replace('\\u002F','/')
             for url in re.findall(r'https?://[^\s"<>\\]+?\.mp4(?:\?[^\s"<>\\]*)?',text):
                 candidates.append((0,url.rstrip("'")))
+        except urllib.error.HTTPError as exc:exc.close()
         except Exception:pass
     matching=[x for x in candidates if video_key(x[1])==record.get('key')]
     if not matching and tweet and not _http_url(record.get('url')) and len({video_key(u) for _,u in candidates})==1:
@@ -113,52 +122,65 @@ def refresh_url(record,ua):
     return max(matching,key=lambda x:x[0])[1] if matching else ''
 
 
-def _probe(url,record,ua):
-    """One-byte GET avoids origins/CDNs that reject HEAD while downloading almost nothing."""
+def _probe(url,record,ua,deadline=None):
+    """A one-byte GET must return actual media bytes on the expected interval."""
     try:
-        with request_remote(url,ua,'bytes=0-0','GET',record.get('source_page',''),timeout=8) as r:
-            mime=(r.headers.get('Content-Type') or '').lower()
-            return r.status in (200,206) and 'text/html' not in mime and 'application/json' not in mime
-    except Exception:return False
+        response,*_=_open_candidate(url,record,ua,None,'HEAD',timeout=_timeout(deadline,8))
+        response.close()
+        return True
+    except urllib.error.HTTPError as exc:
+        exc.close()
+    except Exception:
+        pass
+    return False
 
 
 def warm(handler,store,parsed,ua):
-    """Warm metadata once per video key; concurrent tabs share the same resolution work."""
+    """Best effort only. Never queue a viewer thread behind another preload."""
     q=urllib.parse.parse_qs(parsed.query)
     article_url=(q.get('article') or [''])[0];key=(q.get('key') or [''])[0]
     article=store.article(article_url)
     record=next((v for v in (article or {}).get('videos',[]) if v.get('key')==key),None)
     if not record:return handler._json({'ok':False,'error':'再生情報がありません'},404)
-    cache_key=(article_url,key);now=time.time();owner=False
+    cache_key=(article_url,key)
+    status=None
     with _LOCK:
-        _prune_meta_cache(now)
-        cached=_URLS.get(cache_key)
-        if cached and cached[1]>now:return handler._json({'ok':True,'warmed':True,'shared':False})
-        if _WARM_FAIL.get(cache_key,0)>now:return handler._json({'ok':True,'warmed':False,'cooldown':True})
-        event=_WARMING.get(cache_key)
-        if event is None:
-            event=threading.Event();_WARMING[cache_key]=event;owner=True
-    if not owner:
-        event.wait(9)
-        with _LOCK:
-            cached=_URLS.get(cache_key)
-            ok=bool(cached and cached[1]>time.time())
-        return handler._json({'ok':True,'warmed':ok,'shared':True})
-    ok=False
+        _prune_meta_cache()
+        if cache_key in _URLS:
+            status={'ok':True,'warmed':True,'shared':False}
+        elif cache_key in _WARM_FAIL:
+            status={'ok':True,'warmed':False,'cooldown':True}
+        elif cache_key in _WARMING:
+            status={'ok':True,'warmed':False,'shared':True,'pending':True}
+        elif not _WARM_GATE.acquire(blocking=False):
+            status={'ok':True,'warmed':False,'busy':True}
+        else:
+            _WARMING[cache_key]=True
+    if status is not None:
+        return handler._json(status)
+    chosen=''
     try:
-        with _WARM_GATE:
-            fresh=refresh_url(record,ua) if _is_x(record) else ''
-            for candidate in _candidate_urls(record,fresh_url=fresh):
-                if _probe(candidate,record,ua):
-                    with _LOCK:_URLS[cache_key]=(candidate,time.time()+600)
-                    ok=True;break
-        if not ok:
-            with _LOCK:_WARM_FAIL[cache_key]=time.time()+20
-        return handler._json({'ok':True,'warmed':ok,'shared':False})
+        # A valid stored URL needs no page fetch or syndication request.
+        # The reader cancels a preload at ten seconds. Share one budget
+        # across all candidates instead of multiplying it by the URL count.
+        deadline=time.monotonic()+9
+        for candidate in _sources(record,'',ua,deadline):
+            if time.monotonic()>=deadline:break
+            if _probe(candidate,record,ua,deadline):
+                chosen=candidate
+                break
+        with _LOCK:
+            if chosen:
+                _URLS.setdefault(cache_key,(chosen,time.time()+600))
+            elif cache_key not in _URLS:
+                _WARM_FAIL[cache_key]=time.time()+20
+            if len(_URLS)>1000 or len(_WARM_FAIL)>1000:
+                _prune_meta_cache()
     finally:
         with _LOCK:
-            ev=_WARMING.pop(cache_key,None)
-            if ev:ev.set()
+            _WARMING.pop(cache_key,None)
+            _WARM_GATE.release()
+    return handler._json({'ok':True,'warmed':bool(chosen),'shared':False})
 
 
 def _mime_for(response,url,kind='video'):
@@ -169,19 +191,141 @@ def _mime_for(response,url,kind='video'):
     return 'audio/mpeg' if kind=='audio' else 'video/mp4'
 
 
-def _open_candidate(url,record,ua,range_header,method):
-    # Never forward HEAD to fragile CDNs. For a local HEAD, probe with a one-byte GET.
-    response=(request_remote(url,ua,'bytes=0-0','GET',record.get('source_page',''),timeout=10)
-              if method=='HEAD' else
-              request_remote(url,ua,range_header,'GET',record.get('source_page',''),timeout=15))
-    mime=(response.headers.get('Content-Type') or '').split(';',1)[0].strip().lower()
-    # Do not disguise an origin error page as video/mp4. Reject it here so relay() can try
-    # the next stored source/fresh X URL instead of sending HTML to the media element.
-    if (mime.startswith('text/') or mime in ('application/json','application/problem+json',
-                                             'application/xml','application/xhtml+xml')):
+class _Unsatisfied(ValueError):
+    """The origin ignored a range outside the returned representation."""
+
+
+def _range_header(raw):
+    if not raw:return None
+    m=re.fullmatch(r'bytes=([0-9]{0,20})-([0-9]{0,20})',raw.strip(),re.I)
+    if not m or not any(m.groups()):raise ValueError('invalid range')
+    start,end=(int(part) if part else None for part in m.groups())
+    if (start is None and not end) or (None not in (start,end) and start>end):
+        raise ValueError('invalid range')
+    return start,end
+
+
+def _interval(requested,total):
+    start,end=requested
+    if start is None:
+        if total is None:raise ValueError('unknown suffix position')
+        return max(0,total-end),total-1
+    if total is not None:
+        if start>=total:raise _Unsatisfied(total)
+        end=min(end,total-1) if end is not None else total-1
+    return start,end
+
+
+def _layout(response,requested):
+    """Check upstream headers before selecting a source or writing any client bytes."""
+    headers=response.headers
+    raw=headers.get('Content-Length')
+    if raw is not None and not re.fullmatch(r'[0-9]{1,20}',raw.strip()):
+        raise ValueError('invalid length')
+    size=int(raw) if raw is not None else None
+    mime=headers.get('Content-Type','').split(';',1)[0].strip().lower()
+    if (size==0 or response.status not in (200,206)
+            or headers.get('Content-Encoding','identity').strip().lower() not in ('','identity')
+            or mime.startswith(('text/','image/','multipart/')) or mime.endswith(('json','xml'))):
+        raise ValueError('not a playable response')
+    part=headers.get('Content-Range','').strip()
+    if response.status==206:
+        m=re.fullmatch(r'bytes ([0-9]{1,20})-([0-9]{1,20})/([0-9]{1,20}|\*)',part,re.I)
+        if not m:raise ValueError('missing or invalid content range')
+        start,end=int(m[1]),int(m[2])
+        total=None if m[3]=='*' else int(m[3])
+        if (start>end or (total is not None and end>=total)
+                or (size is not None and size!=end-start+1)):
+            raise ValueError('inconsistent content range')
+        if not requested:
+            if start or total!=end+1:raise ValueError('unsolicited partial response')
+            return 200,0,total,None,total
+        first,last=_interval(requested,total)
+        if start!=first or (last is not None and end>last) or (requested[0] is None and end!=last):
+            raise ValueError('wrong content range')
+        return 206,0,end-start+1,f'bytes {start}-{end}/{m[3]}',total
+    if part:raise ValueError('unexpected content range')
+    if not requested:return 200,0,size,None,size
+    if size is None:
+        if requested[0]!=0:raise ValueError('cannot seek without length')
+        return 200,0,None,None,None
+    start,end=_interval(requested,size)
+    return 206,start,end-start+1,f'bytes {start}-{end}/{size}',size
+
+
+def _open_candidate(url,record,ua,requested,method,timeout=None):
+    # Never send HEAD to a CDN that may reject it. A one-byte GET reveals total size.
+    head=method=='HEAD'
+    if head:requested=(0,0)
+    header='bytes=%s-%s'%tuple('' if p is None else p for p in requested) if requested else ''
+    timeout=timeout or (10 if head else 15)
+    deadline=time.monotonic()+timeout
+    response=request_remote(url,ua,header,'GET',record.get('source_page',''),timeout=timeout)
+    try:
+        status,skip,length,part,total=_layout(response,requested)
+        while skip:
+            # Do not drain a very large range-ignoring server forever.
+            if time.monotonic()>=deadline:raise TimeoutError('media seek deadline')
+            chunk=response.read(min(skip,65536))
+            if not chunk:raise ValueError('short video before requested position')
+            skip-=len(chunk)
+        # For short seeks verify the complete body. Bound startup buffering on long streams.
+        count=min(length,8192) if length is not None else 8192
+        if length is None:
+            prefix=getattr(response,'read1',response.read)(count)
+        else:
+            prefix=response.read(count)
+        if not prefix or (length is not None and len(prefix)!=count):
+            raise ValueError('incomplete video prefix')
+        if (not requested or requested[0]==0) and re.match(
+                br'(?i)\s*(?:<!doctype\s+html|<html\b|<\?xml\b|<head\b|\{\s*")',prefix):
+            raise ValueError('error document')
+        if head:return response,200,total,None,b''
+        return response,status,length,part,prefix
+    except Exception:
         response.close()
-        raise ValueError('動画候補がHTML/エラー応答を返しました: '+(mime or 'unknown'))
-    return response
+        raise
+
+
+def _send_416(handler,part=''):
+    handler.send_response(416)
+    if re.fullmatch(r'bytes \*/[0-9]{1,20}',part,re.I):handler.send_header('Content-Range',part)
+    handler.send_header('Content-Length','0')
+    handler.send_header('Cache-Control','no-store')
+    handler.end_headers()
+
+
+def _sources(record,cached_url,ua,deadline=None):
+    candidates=_candidate_urls(record,cached_url=cached_url)
+    yield from candidates
+    if _is_x(record) and (deadline is None or time.monotonic()<deadline):
+        fresh=refresh_url(record,ua,deadline)
+        if fresh and fresh not in candidates:yield fresh
+
+
+def _send_stream(handler,record,chosen,result):
+    response,status,length,part,prefix=result
+    with response:
+        handler.send_response(status)
+        handler.send_header('Content-Type',_mime_for(response,chosen,record.get('kind') or 'video'))
+        handler.send_header('Cache-Control','no-store, no-cache, max-age=0')
+        handler.send_header('Accept-Ranges','bytes')
+        handler.send_header('X-Content-Type-Options','nosniff')
+        handler.send_header('X-RPi-Video-Source','resolved' if handler.command=='HEAD' else 'relay')
+        if length is not None:handler.send_header('Content-Length',str(length))
+        if part:handler.send_header('Content-Range',part)
+        handler.end_headers()
+        if handler.command=='HEAD':return
+        if length is None:handler.close_connection=True
+        handler.wfile.write(prefix)
+        remaining=None if length is None else length-len(prefix)
+        while remaining is None or remaining>0:
+            chunk=response.read(128*1024 if remaining is None else min(128*1024,remaining))
+            if not chunk:
+                if remaining:raise EOFError('truncated upstream stream')
+                return
+            handler.wfile.write(chunk)
+            if remaining is not None:remaining-=len(chunk)
 
 
 def relay(handler,store,parsed,ua):
@@ -191,110 +335,51 @@ def relay(handler,store,parsed,ua):
     article=store.article(article_url)
     record=next((v for v in (article or {}).get('videos',[]) if v.get('key')==key),None)
     if not record:return handler._json({'error':'再生情報がありません。一覧を更新してください'},404)
-    header=handler.headers.get('Range','')
-    match=re.fullmatch(r'bytes=(\d*)-(\d*)',header) if header else None
-    if header and (not match or not any(match.groups())):
-        return handler._json({'error':'invalid range'},416)
+    try:
+        requested=_range_header(handler.headers.get('Range',''))
+    except ValueError:
+        return _send_416(handler)
 
     cache_key=(article_url,key)
-    with _LOCK:cached=_URLS.get(cache_key)
-    cached_url=cached[0] if cached and cached[1]>time.time() else ''
-    fresh=''
-    candidates=_candidate_urls(record,cached_url=cached_url)
-    response=None;chosen='';last_error=None;headers_sent=False
-
-    try:
-        # Try every stored <source>, not just the first one.
-        for candidate in candidates:
-            try:
-                response=_open_candidate(candidate,record,ua,header,handler.command)
-                chosen=candidate;break
-            except urllib.error.HTTPError as exc:
-                last_error=exc
-                if exc.code==416 and len(candidates)==1:
-                    handler.send_response(416)
-                    if exc.headers.get('Content-Range'):handler.send_header('Content-Range',exc.headers['Content-Range'])
-                    handler.send_header('Content-Length','0');handler.send_header('Cache-Control','no-store');handler.end_headers();exc.close();return
-                exc.close()
-            except Exception as exc:last_error=exc
-
-        # X URLs may need a fresh resolution. Do this only after stored candidates fail.
-        if response is None and _is_x(record):
-            fresh=refresh_url(record,ua)
-            if fresh and fresh not in candidates:
-                try:
-                    response=_open_candidate(fresh,record,ua,header,handler.command);chosen=fresh
-                except Exception as exc:last_error=exc
-
-        if response is None:
-            raise ValueError('動画を取得できませんでした') from last_error
-
-        if chosen:
+    with _LOCK:
+        _prune_meta_cache()
+        cached=_URLS.get(cache_key)
+    unsatisfied=None
+    # Limit setup and alternate lookups, never the duration of a healthy stream.
+    deadline=time.monotonic()+15
+    for candidate in _sources(record,cached[0] if cached else '',ua,deadline):
+        if time.monotonic()>=deadline:break
+        try:
+            result=_open_candidate(candidate,record,ua,requested,handler.command,
+                                   timeout=_timeout(deadline,10 if handler.command=='HEAD' else 15))
+        except urllib.error.HTTPError as exc:
+            if exc.code==416 and requested:
+                unsatisfied=exc.headers.get('Content-Range','') if exc.headers else ''
+            exc.close()
+            if exc.code!=416 and cached and candidate==cached[0]:
+                with _LOCK:
+                    if _URLS.get(cache_key)==cached:_URLS.pop(cache_key,None)
+            continue
+        except _Unsatisfied as exc:
+            unsatisfied='bytes */'+str(exc.args[0])
+            continue
+        except Exception:
             with _LOCK:
-                _prune_meta_cache()
-                _URLS[cache_key]=(chosen,time.time()+300)
-
-        with response:
-            upstream_status=response.status
-            mime=_mime_for(response,chosen,record.get('kind') or 'video')
-            raw_length=response.headers.get('Content-Length')
-            content_range=response.headers.get('Content-Range')
-
-            # A synthetic local HEAD was fetched upstream as bytes=0-0 GET.
-            if handler.command=='HEAD':
-                total=None
-                if content_range:
-                    m=re.search(r'/([0-9]+)$',content_range)
-                    if m:total=int(m.group(1))
-                if total is None and upstream_status==200 and raw_length is not None:total=int(raw_length)
-                handler.send_response(200)
-                handler.send_header('Content-Type',mime)
-                if total is not None:handler.send_header('Content-Length',str(total))
-                handler.send_header('Accept-Ranges','bytes')
-                handler.send_header('Cache-Control','no-store, no-cache, max-age=0')
-                handler.send_header('X-RPi-Video-Source','resolved')
-                handler.end_headers();return
-
-            length=int(raw_length) if raw_length is not None else None
-            status=upstream_status
-            skip=0;remaining=length
-            if header and status==200:
-                # Some hosts ignore Range. Slice locally when size is known.
-                if length is not None:
-                    total=length
-                    if match.group(1):start=int(match.group(1));end=min(total-1,int(match.group(2))) if match.group(2) else total-1
-                    else:start=max(0,total-int(match.group(2)));end=total-1
-                    if start>=total or start>end:
-                        handler.send_response(416);handler.send_header('Content-Range',f'bytes */{total}')
-                        handler.send_header('Content-Length','0');handler.end_headers();return
-                    skip=start;remaining=end-start+1;status=206;content_range=f'bytes {start}-{end}/{total}'
-                else:
-                    # Unknown-length full response can still play progressively from byte zero.
-                    requested_start=int(match.group(1) or 0) if match else 0
-                    if requested_start!=0:raise ValueError('取得元がシーク情報を返しませんでした')
-                    status=200;content_range=None;remaining=None
-            if status==206 and not content_range:raise ValueError('取得元のRange応答が不正です')
-            while skip:
-                chunk=response.read(min(skip,65536))
-                if not chunk:raise ValueError('動画ストリームが途中で終了しました')
-                skip-=len(chunk)
-
-            handler.send_response(status)
-            handler.send_header('Content-Type',mime)
-            handler.send_header('Cache-Control','no-store, no-cache, max-age=0')
-            handler.send_header('Accept-Ranges','bytes')
-            handler.send_header('X-Content-Type-Options','nosniff')
-            handler.send_header('X-RPi-Video-Source','relay')
-            if remaining is not None:handler.send_header('Content-Length',str(remaining))
-            if content_range:handler.send_header('Content-Range',content_range)
-            handler.end_headers();headers_sent=True
-            if remaining is None:handler.close_connection=True
-            while remaining is None or remaining>0:
-                chunk=response.read(128*1024 if remaining is None else min(128*1024,remaining))
-                if not chunk:break
-                handler.wfile.write(chunk)
-                if remaining is not None:remaining-=len(chunk)
-    except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):pass
-    except Exception as e:
-        if not headers_sent:handler._json({'error':str(e)},502)
-        else:handler.close_connection=True
+                if cached and candidate==cached[0] and _URLS.get(cache_key)==cached:
+                    _URLS.pop(cache_key,None)
+            continue
+        stamp=(candidate,time.time()+300)
+        with _LOCK:
+            _URLS[cache_key]=stamp
+            _WARM_FAIL.pop(cache_key,None)
+            if len(_URLS)>1000:_prune_meta_cache()
+        try:
+            _send_stream(handler,record,candidate,result)
+        except Exception:
+            # A second HTTP reply would corrupt the player's existing response.
+            handler.close_connection=True
+            with _LOCK:
+                if _URLS.get(cache_key)==stamp:_URLS.pop(cache_key,None)
+        return
+    if unsatisfied is not None:return _send_416(handler,unsatisfied)
+    return handler._json({'error':'動画を取得できませんでした'},502)

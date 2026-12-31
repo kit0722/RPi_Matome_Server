@@ -606,6 +606,20 @@ function handleOriginalLinkClick(e) {
 }
 originalLink.addEventListener("click", handleOriginalLinkClick);
 window.addEventListener("pagehide", saveReaderScroll);
+// One listener per page. A retired player must never start another source
+// on return from the background or keep the relay open after navigation.
+const pendingPlayback=new WeakMap();
+function interruptReaderPlayback(leaving){
+  for(const media of contentEl.querySelectorAll('video,audio')){
+    const interrupt=pendingPlayback.get(media);
+    if(interrupt)interrupt();
+    else if(leaving)media.pause();
+  }
+}
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden)interruptReaderPlayback(false);
+});
+window.addEventListener('pagehide',()=>interruptReaderPlayback(true));
 window.addEventListener("pageshow", e => {
   resetReaderBackAnimation();
   if (e.persisted) restoreReaderScroll();
@@ -1757,20 +1771,21 @@ function alfalfaDisplayReplyCount(root){
 
 function maybeFallbackThinPrepared(article){
   let u=null,host='';try{u=new URL(article?.original_url||requestedUrl||'');host=u.hostname.toLowerCase().replace(/^www\./,'');}catch{}
-  const rawText=String(contentEl.innerText||contentEl.textContent||'');
-  const t=rawText.replace(/\s+/g,' ').trim();
-  let numbered=(rawText.match(/(?:^|\n)\s*\d{1,5}\s*[：:](?!\d)/gm)||[]).length;
-  const media=contentEl.querySelectorAll('img,video,.prepared-video,.youtube-inline-card,.x-static-card,.instagram-static-card,[data-instagram-post-url]').length;
   const alf=host==='alfalfalfa.com'||host.endsWith('.alfalfalfa.com');
-  if(alf)numbered=alfalfaDisplayReplyCount(contentEl);
   const kono=host==='konoyubitomare.jp';
   const world=host==='world-fusigi.net';
   const vipper=host==='news23vip.livedoor.blog'||(host==='blog.livedoor.jp'&&/\/news23vip\//i.test(u?.pathname||''));
+  // Avoid forcing layout on every article just to check four site templates.
+  if(!alf&&!kono&&!world&&!vipper)return false;
+  const rawText=String(contentEl.innerText||contentEl.textContent||'');
+  const t=rawText.replace(/\s+/g,' ').trim();
+  const numbered=alf?alfalfaDisplayReplyCount(contentEl):(rawText.match(/(?:^|\n)\s*\d{1,5}\s*[：:](?!\d)/gm)||[]).length;
+  const media=contentEl.querySelector('img,video,.prepared-video,.youtube-inline-card,.x-static-card,.instagram-static-card,[data-instagram-post-url]');
   const navNoise=/(?:人気サイトヘッドライン|楽天市場|Amazon人気アイテム|livedoor\s*Blog|最新コメント|アーカイブ)/i.test(t);
-  const suspicious=(alf && (numbered<2 || (t.length<350 && media===0))) ||
-    (kono && (navNoise || (t.length<220 && media===0))) ||
+  const suspicious=(alf && (numbered<2 || (t.length<350 && !media))) ||
+    (kono && (navNoise || (t.length<220 && !media))) ||
     (world && (/(?:本日のおすすめニュース|アクセスランキング|不思議ネットとは)/.test(t.slice(0,500)) || (numbered<2 && t.length<260))) ||
-    (vipper && t.length<180 && numbered<2 && media===0);
+    (vipper && t.length<180 && numbered<2 && !media);
   if(!suspicious)return false;
   const guardKey='matome_reprepare_guard_v223:'+encodeURIComponent(requestedUrl||'');
   const generation=String(article?.revision||article?.ready_time||requestedRevision||'legacy');
@@ -1804,6 +1819,7 @@ function dedupePreparedMediaDisplay(root){
     if(!id)continue;const ref=scoped(card,id);if(iseen.has(ref)){card.remove();continue;}iseen.add(ref);
   }
   retainReaderPhotos(root,canonicalDisplayMediaKey,scoped);
+  collapseAdjacentPosters(root);
   pruneReaderImgurLinks(root,canonicalDisplayMediaKey,scoped);
 }
 
@@ -2466,7 +2482,7 @@ async function loadPreparedArticle() {
     card.querySelector('button')?.addEventListener('click',()=>{
       const id=card.dataset.youtubeId;
       const frame=document.createElement('iframe');frame.className='youtube-inline-frame';
-      frame.src=`https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0&enablejsapi=1`;
+      frame.src=`https://www.youtube-nocookie.com/embed/${id}?autoplay=1&mute=1&rel=0&enablejsapi=1`;
       frame.title='YouTube動画';frame.allow='autoplay; encrypted-media; picture-in-picture; fullscreen';frame.allowFullscreen=true;
       const fallback=document.createElement('a');
       fallback.className='youtube-open-fallback';
@@ -2476,14 +2492,26 @@ async function loadPreparedArticle() {
       card.replaceChildren(frame,fallback);
     },{once:true});
   }
+  // Only X needs resolution. One observer covers the article, including
+  // repeated cards, without starting a request for every clip on first paint.
+  const warmable=record=>!record?.directOnly && (record?.tweet_id || /^twimg:/.test(record?.key||''));
+  const warmedKeys=new Set();
   const warmVideoCard=(card,record)=>{
-    if (card.dataset.videoWarmStarted === '1') return;
-    card.dataset.videoWarmStarted = '1';
-    if(record?.tweet_id || /^twimg:/.test(record?.key||'')) {
-      // X metadata/URL only. The video body itself is never cached on the Raspberry Pi.
-      fetch('/api/video-warm?article='+encodeURIComponent(requestedUrl)+'&key='+encodeURIComponent(card.dataset.videoKey),{cache:'no-store'}).catch(()=>{});
-    }
+    const key=card.dataset.videoKey;
+    if(!key||!warmable(record)||!card.isConnected||document.hidden||warmedKeys.has(key))return;
+    warmedKeys.add(key);
+    const controller=new AbortController();
+    const cancel=()=>controller.abort();
+    const deadline=setTimeout(cancel,10000);
+    window.addEventListener('pagehide',cancel,{once:true});
+    fetch('/api/video-warm?article='+encodeURIComponent(requestedUrl)+'&key='+encodeURIComponent(key),
+      {cache:'no-store',signal:controller.signal}).catch(()=>{}).finally(()=>{
+        clearTimeout(deadline);
+        window.removeEventListener('pagehide',cancel);
+      });
   };
+  const nearbyVideos=new WeakMap();
+  let videoObserver;
   const httpVideoCandidates=(record)=>{
     const out=[];
     for(const raw of [record?.url,...(record?.urls||[])]) {
@@ -2534,7 +2562,6 @@ async function loadPreparedArticle() {
       sourceLink.href=sourceUrl;sourceLink.target='_blank';sourceLink.rel='noopener noreferrer';
       sourceLink.textContent=storedVideoUrl?'動画URLを開く':'Xで動画を見る';card.append(sourceLink);
     }
-    if(!record?.directOnly && (record?.tweet_id || /^twimg:/.test(record?.key||''))) warmVideoCard(card,record);
     const start=(preferProxy=false)=>{
       if(!record?.directOnly)warmVideoCard(card,record);
       const video=document.createElement(record?.kind==='audio'?'audio':'video');
@@ -2553,58 +2580,81 @@ async function loadPreparedArticle() {
       const proxy='/api/video-stream?article='+encodeURIComponent(requestedUrl)+'&key='+encodeURIComponent(card.dataset.videoKey)+'&retry='+Date.now();
       const direct=httpVideoCandidates(record);
       const isXVideo=!!record?.tweet_id || /^twimg:/.test(record?.key||'') || direct.some(u=>{try{return new URL(u).hostname==='video.twimg.com';}catch{return false;}});
+      const sources=record?.directOnly ? direct :
+        (preferProxy || isXVideo ? [proxy,...direct] : [...direct,proxy]);
       let candidateIndex=0;
-      // Safari/iPhone often stalls on a direct video.twimg.com URL because the CDN expects
-      // X-oriented request headers.  Route X/Twitter video through the Raspberry Pi first.
-      let usingProxy=!record?.directOnly && (preferProxy || isXVideo || direct.length===0);
-      let proxyTried=usingProxy || !!record?.directOnly;
       let settled=false;let timer=0;let sourceGeneration=0;
       const loading=document.createElement('div');loading.className='prepared-video-loading';loading.innerHTML='<span class="prepared-video-spinner" aria-hidden="true"></span><span>動画読み込み中…</span>';
       const retry=document.createElement('button');retry.type='button';retry.className='prepared-video-retry';retry.textContent='再生できませんでした。再試行';retry.hidden=true;
       retry.onclick=()=>start(true);
       const setLoading=(on)=>{loading.hidden=!on;};
-      const markProgress=()=>{if(video.currentTime>0.04||!video.paused){settled=true;clearTimeout(timer);retry.hidden=true;setLoading(false);}};
+      let retired=false;
+      const stopAttempt=()=>{
+        if(retired)return;
+        retired=true;
+        clearTimeout(timer);
+        pendingPlayback.delete(video);
+        ++sourceGeneration;
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+        setLoading(false);retry.hidden=false;
+      };
+      const markProgress=()=>{
+        if(retired||settled||!video.isConnected||video.currentTime<=0.04)return;
+        settled=true;
+        clearTimeout(timer);
+        pendingPlayback.delete(video);
+        retry.hidden=true;setLoading(false);
+      };
       const armTimeout=(generation)=>{
         clearTimeout(timer);timer=setTimeout(()=>{
-          if(generation!==sourceGeneration||settled)return;
+          if(generation!==sourceGeneration||settled||retired)return;
+          if(!video.isConnected||document.hidden){stopAttempt();return;}
           // Metadata alone is not proof of playable media. Require actual playback progress.
           if(video.currentTime>0.04){markProgress();return;}
           fallback();
         },8000);
       };
       const setSource=(src)=>{
-        settled=false;retry.hidden=true;setLoading(true);sourceGeneration++;video.src=src;video.load();armTimeout(sourceGeneration);
-        video.play().catch(()=>{});
+        if(!src||document.hidden||!video.isConnected){stopAttempt();return;}
+        settled=false;retry.hidden=true;setLoading(true);
+        pendingPlayback.set(video,stopAttempt);
+        const generation=++sourceGeneration;
+        video.src=src;video.load();armTimeout(generation);
+        video.play().catch(error=>{
+          if(generation!==sourceGeneration||retired||settled)return;
+          // A rejected autoplay request requires a fresh user gesture, not a new download.
+          if(error?.name==='NotAllowedError')stopAttempt();
+        });
       };
       const fallback=()=>{
+        if(retired)return;
         clearTimeout(timer);
-        // Non-X video: direct candidates first, then the Pi relay.
-        if(!usingProxy&&candidateIndex+1<direct.length){candidateIndex++;setSource(direct[candidateIndex]);return;}
-        if(!usingProxy&&!proxyTried){usingProxy=true;proxyTried=true;setSource(proxy);return;}
-        // X/Twitter video: Pi relay first. If relay fails, try direct CDN URLs only as a last resort.
-        if(usingProxy&&isXVideo&&direct.length){usingProxy=false;candidateIndex=0;setSource(direct[0]);return;}
-        if(!usingProxy&&isXVideo&&candidateIndex+1<direct.length){candidateIndex++;setSource(direct[candidateIndex]);return;}
-        setLoading(false);retry.hidden=false;
+        if(!video.isConnected||document.hidden){stopAttempt();return;}
+        if(++candidateIndex<sources.length){setSource(sources[candidateIndex]);return;}
+        stopAttempt();
       };
       video.addEventListener('playing',markProgress);
       video.addEventListener('timeupdate',markProgress);
       video.addEventListener('canplay',()=>{if(!video.paused)markProgress();});
       video.addEventListener('error',fallback);
-      video.addEventListener('stalled',()=>{if(!settled)armTimeout(sourceGeneration);});
+      // Repeated stalled events must not move the initial playback deadline.
       card.replaceChildren(video,loading,retry,...(sourceLink?[sourceLink]:[]));
       if(typeof preserveReaderPause==='function')preserveReaderPause(video);
-      setSource(usingProxy?proxy:direct[candidateIndex]);
+      setSource(sources[candidateIndex]);
     };
     card.querySelector('button')?.addEventListener('click',()=>start(false),{once:true});
-    if ('IntersectionObserver' in window) {
-      const io=new IntersectionObserver((entries,observer)=>{
-        for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
-          if(!record?.directOnly)warmVideoCard(card,record);
-          observer.disconnect();break;
+    if(warmable(record) && 'IntersectionObserver' in window){
+      nearbyVideos.set(card,record);
+      if(!videoObserver)videoObserver=new IntersectionObserver((entries,observer)=>{
+        for(const {target,isIntersecting} of entries){
+          if(!isIntersecting)continue;
+          observer.unobserve(target);
+          warmVideoCard(target,nearbyVideos.get(target));
         }
       },{rootMargin:'240px 0px'});
-      io.observe(card);
+      videoObserver.observe(card);
     }
   }
   let imageIndex=0;

@@ -65,7 +65,7 @@ const EXTRA_FEEDS = [
   { name: "2ろぐちゃんねる", url: "https://2logch.com/feed" },
   { name: "カオスちゃんねる", url: "http://chaos2ch.com/index.rdf" },
   { name: "ワラノート", url: "https://waranote.livedoor.biz/index.rdf" },
-  { name: "ガジェット2ch", url: "https://www.gadget2ch.com/index.rdf" },
+  { name: "ガジェット2ch", url: "https://www.gadget2ch.com/feed" },
   { name: "ガジェットライフ速報", url: "http://gadgetlife2ch.blomaga.jp/index.rdf" },
   { name: "GOSSIP速報", url: "http://gossip1.net/index.rdf" },
   { name: "いたしん！", url: "https://itaishinja.com/index.rdf" },
@@ -76,7 +76,7 @@ const EXTRA_FEEDS = [
   { name: "PS5速報！", url: "https://openworldnews.net/index.rdf" },
   { name: "アニはつ", url: "http://anihatsu.com/index.rdf" },
   { name: "超・マンガ速報", url: "https://chomangasokuho.blog.jp/index.rdf" },
-  { name: "1000mg", url: "https://1000mg.jp/feed" },
+  { name: "1000mg", url: "https://1000mg.jp/feed/" },
   { name: "ニュース30over", url: "https://www.news30over.com/index.rdf" },
   { name: "2chコピペ情報局", url: "https://news.2chblog.jp/index.rdf" },
   { name: "常識的に考えた", url: "http://blog.livedoor.jp/jyoushiki43/index.rdf" },
@@ -309,13 +309,20 @@ let sharedReadSet = (() => {
     return new Set(JSON.parse(localStorage.getItem(READ_KEY) || "[]"));
   } catch { return new Set(); }
 })();
+let readSetMergedRaw = null;
 function readSet() {
   // v0.1.209: reader pages can update localStorage while this list page is kept in BFCache/WebView.
   // Always merge the latest persisted read URLs before filtering/rendering so "既読を非表示"
   // takes effect immediately and after returning from an article.
+  // v0.1.91: the list holds up to 3000 URLs; re-parse it only when the stored text changed
+  // (sharedReadSet only grows, so merging an unchanged list again is a no-op).
   try {
-    const persisted = JSON.parse(localStorage.getItem(READ_KEY) || "[]");
-    if (Array.isArray(persisted)) for(const url of persisted) if(typeof url==='string'&&url)sharedReadSet.add(url);
+    const raw = localStorage.getItem(READ_KEY) || "[]";
+    if (raw !== readSetMergedRaw) {
+      const persisted = JSON.parse(raw);
+      if (Array.isArray(persisted)) for(const url of persisted) if(typeof url==='string'&&url)sharedReadSet.add(url);
+      readSetMergedRaw = raw;
+    }
   } catch {}
   return new Set(sharedReadSet);
 }
@@ -1450,6 +1457,21 @@ function pauseThumbsForArticle(ms=1400) {
   thumbResumeTimer = setTimeout(pumpThumbs, ms + 30);
 }
 
+// Back off only for a confirmed 404 from the article lookup. Missing timing
+// information (e.g. a full buffer) cannot establish a new 404 on its own.
+const THUMB_LOOKUP_DELAYS = [1500, 1500, 3000, 6000, 8000, 8000, 8000, 8000, 8000, 8000];
+
+// Cancel only the outgoing list. A pending load must resolve its queue
+// promise so the next generation can immediately use the same six slots.
+const pendingThumbnails = new Set();
+function retireListThumbnails() {
+  thumbGeneration++;
+  thumbQueue.length = 0;
+  clearTimeout(thumbResumeTimer);
+  for (const dispose of pendingThumbnails) dispose();
+  pendingThumbnails.clear();
+}
+
 function makeThumb(item, index, generation) {
   const box = document.createElement("div");
   box.className = "thumbbox";
@@ -1457,17 +1479,29 @@ function makeThumb(item, index, generation) {
   ph.className = "noimg";
   ph.textContent = "画像";
   box.appendChild(ph);
-  let finished = false, loading = false, startedAt = 0, retryTimer = 0;
+  let finished = false, loading = false, queued = false, startedAt = null, retryTimer = 0;
+  let observer, stopLoad;
+  const dispose = () => {
+    finished = true;
+    clearTimeout(retryTimer);
+    observer?.disconnect();
+    stopLoad?.();
+  };
+  pendingThumbnails.add(dispose);
+  let lookupRetries = 0, lastLookupMissing = false;
   const tryLocalThumb = () => {
+    queued = false;
     if (finished || loading || generation !== thumbGeneration) return;
     // A blocked cached banner is not a network failure. A future thumb
     // map can still supply a usable picture for this row.
     if(typeof isReaderRankingThumb==='function'&&isReaderRankingThumb(item.thumb,item.link)){
+      pendingThumbnails.delete(dispose);
       ph.textContent='画像なし';
       return;
     }
     loading = true;
-    if (!startedAt) startedAt = Date.now();
+    if (startedAt === null) startedAt = performance.now();
+    const mapped = String(item.thumb || "");
     // Return a promise so the six-worker queue limits actual image requests.
     return new Promise(resolve => {
       const img = new Image();
@@ -1477,47 +1511,85 @@ function makeThumb(item, index, generation) {
       // Detached lazy images may never start. Visibility is handled below.
       img.loading = "eager";
       let settled = false;
-      const complete = success => {
+      const complete = (success, missing = false) => {
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
+        stopLoad = null;
         loading = false;
         img.onload = img.onerror = null;
         if (generation === thumbGeneration) {
-          if (success) { finished = true; box.replaceChildren(img); }
-          else if (Date.now() - startedAt < 60000) {
+          const remaining = 60000 - (performance.now() - startedAt);
+          if (mapped !== String(item.thumb || "")) {
+            // A newer map can supersede even a successful in-flight image.
+            queueLoad();
+          } else if (success) {
+            pendingThumbnails.delete(dispose);
+            finished = true;
+            box.replaceChildren(img);
+          } else if (remaining > 0 && !missing) {
             retryTimer = setTimeout(queueLoad, 1500);
-          } else ph.textContent = "画像なし";
+          } else if (remaining > 0 && lookupRetries < THUMB_LOOKUP_DELAYS.length) {
+            const delay = Math.min(THUMB_LOOKUP_DELAYS[lookupRetries++], Math.max(1500, remaining));
+            retryTimer = setTimeout(queueLoad, delay);
+          } else {
+            pendingThumbnails.delete(dispose);
+            ph.textContent = "画像なし";
+          }
         }
         resolve();
       };
-      const timeout = setTimeout(() => { complete(false); img.src = ""; }, 8000);
+      stopLoad = () => { complete(false); img.src = ""; };
+      const timeout = setTimeout(stopLoad, 8000);
       img.onload = () => complete(true);
-      img.onerror = () => complete(false);
-      const mapped = String(item.thumb || "");
+      const issuedAt = performance.now();
+      img.onerror = () => {
+        if (mapped) return complete(false);
+        // A local Pi can respond even when the browser reports no Internet.
+        try {
+          const entries = performance.getEntriesByName?.(img.src, "resource");
+          const entry = entries?.[entries.length - 1];
+          if (entry?.initiatorType === "img" && entry.startTime >= issuedAt &&
+              Number.isFinite(entry.responseStatus)) {
+            lastLookupMissing = entry.responseStatus === 404;
+          }
+        } catch { lastLookupMissing = false; }
+        complete(false, lastLookupMissing);
+      };
       img.src = mapped ? (window.MatomePi?.assetUrl?.(mapped) || mapped) :
         (window.MatomePi?.articleThumbUrl?.(item.link) || `/api/thumb?article=${encodeURIComponent(item.link)}`);
     });
   };
   const queueLoad = () => {
     clearTimeout(retryTimer);
-    if (!finished && !loading && generation === thumbGeneration) enqueueThumb(tryLocalThumb, generation);
+    if (!finished && !loading && !queued && generation === thumbGeneration) {
+      pendingThumbnails.add(dispose);
+      queued = true;
+      enqueueThumb(tryLocalThumb, generation);
+    }
   };
   let eligible = index < THUMB_PRELOAD_COUNT;
   box.refreshThumb = url => {
+    if (generation !== thumbGeneration) return;
+    if (url && url !== item.thumb) {
+      finished = false;
+      startedAt = null;
+      lastLookupMissing = false;
+      lookupRetries = 0;
+    }
     item.thumb = url;
     if (eligible) queueLoad();
   };
   if (eligible) queueLoad();
   else if ("IntersectionObserver" in window) {
-    const io = new IntersectionObserver(es => {
-      if (generation !== thumbGeneration) { io.disconnect(); return; }
+    observer = new IntersectionObserver(es => {
+      if (generation !== thumbGeneration) { observer.disconnect(); return; }
       if (es.some(e => e.isIntersecting)) {
-        io.disconnect(); eligible = true; queueLoad();
+        observer.disconnect(); eligible = true; queueLoad();
       }
     }, {rootMargin: THUMB_ROOT_MARGIN});
-    io.observe(box);
-  } else setTimeout(() => { eligible = true; queueLoad(); }, 800);
+    observer.observe(box);
+  } else retryTimer = setTimeout(() => { eligible = true; queueLoad(); }, 800);
   return box;
 }
 
@@ -1780,15 +1852,16 @@ function render(force=false, {preserveReader=false} = {}) {
     statusEl.textContent = `${start + 1}-${start + items.length}件 / 全${enabledAll.length}件表示・${siteCount}サイト`;
   }
 
-  const renderKey = filter + "|q=" + query + "|p" + currentPage + "|" + items.map(x => `${x.link}@${x.timestamp || 0}@${x.thumb || ""}`).join("|");
+  // Reused rows capture the selected revision and destination in their handlers.
+  // Same URL and timestamp alone do not identify an updated saved article.
+  const renderKey = JSON.stringify([filter,query,currentPage,items.map(x=>[x.link,x.timestamp,x.thumb,x.ready,x.revision,x.title,x.source,x.time])]);
   if (!force && renderKey === lastRenderKey) {
     syncSelectedRows();
     return;
   }
   lastRenderKey = renderKey;
 
-  thumbGeneration++;
-  thumbQueue.length = 0;
+  retireListThumbnails();
   const generation = thumbGeneration;
   const reads = readSet();
   const mobileList = isMobileLayout();
@@ -1845,8 +1918,10 @@ function render(force=false, {preserveReader=false} = {}) {
 
     const meta = document.createElement("div");
     meta.className = "meta";
-    meta.innerHTML = `<span>${item.time || "--:--"}</span><span class="source"></span>`;
-    meta.querySelector(".source").textContent = item.source;
+    const clock=document.createElement('span'), source=document.createElement('span');
+    clock.textContent=item.time||'--:--';
+    source.className='source';source.textContent=item.source||'';
+    meta.append(clock,source);
     const ensureReadLabel = () => {
       if (meta.querySelector('.read-label')) return;
       const r = document.createElement('span');
@@ -2047,6 +2122,7 @@ function publisherRoute(cfg,response){
   try{end=new URL(response.finalUrl||cfg.url);}catch{return 'redirect';}
   const host=u=>u.hostname.toLowerCase().replace(/^www\./,'');
   if(!/^https?:$/.test(end.protocol)||end.username||end.password||end.port||
+     (expected.protocol==='https:'&&end.protocol!=='https:')||
      !(host(end)===host(expected)||(host(expected)==='kasegeru.blog.jp'&&host(end)==='kasemato.net'))||
      !end.pathname.startsWith(expected.pathname))return 'redirect';
   const lead=response.text.slice(0,8192);
@@ -2076,7 +2152,7 @@ async function fetchPublisherListing(cfg,recovery=false) {
   return {items,stale:x.stale};
 }
 
-async function fetchHighUpdateFeeds(cursor=null,probe=null) {
+async function fetchHighUpdateFeeds(cursor=null,probe=null,deferred=[]) {
   const feedCount=HIGH_UPDATE_FEEDS.length, listings=[];
   const recovery={
     23:'https://blog.livedoor.jp/rbkyn844/index.rdf',
@@ -2086,12 +2162,22 @@ async function fetchHighUpdateFeeds(cursor=null,probe=null) {
   if(WORKER_MODE && Number.isSafeInteger(cursor) && cursor>=0 && feedCount){
     for(let i=0;i<Math.min(2,feedCount);i++)listings.push((cursor+i)%feedCount);
   }
+  // Keep the original slot in health totals, with an explicit non-success
+  // result. Ignore unregistered, malformed or out-of-scope deferrals.
+  const paused=new Set();
+  if(listings.length===2 && Array.isArray(deferred)){
+    for(const id of deferred){
+      if(Number.isInteger(id)&&recovery[id]&&HIGH_UPDATE_FEEDS[id-1]?.url===recovery[id])
+        paused.add(id-1);
+    }
+  }
   // Preserve both normal listing slots. Exchange one failed feed slot
   // for a same-publisher listing only when that listing isn't already due.
   const alternate=listings.length===2 && Number.isInteger(probe) &&
     recovery[probe] && HIGH_UPDATE_FEEDS[probe-1]?.url===recovery[probe] &&
-    !listings.includes(probe-1) ? probe-1 : -1;
+    !paused.has(probe-1) && !listings.includes(probe-1) ? probe-1 : -1;
   const tasks=HIGH_UPDATE_FEEDS.map((cfg,i)=>async()=>{
+    if(paused.has(i))return {items:[],issue:'deferred'};
     if(i===alternate)return {items:[],issue:'listing_probe'};
     const x=await fetchDecoded(cfg.url,{timeout:45000,cache:'no-cache',discovery:true});
     const issue=publisherRoute(cfg,x);
@@ -2099,7 +2185,8 @@ async function fetchHighUpdateFeeds(cursor=null,probe=null) {
     return {items:parseFeed(x.text,cfg,x.finalUrl||cfg.url),stale:x.stale};
   });
   if(alternate>=0)listings.push(alternate);
-  for(const i of listings)tasks.push(()=>fetchPublisherListing(HIGH_UPDATE_FEEDS[i],i===alternate));
+  for(const i of listings)tasks.push(()=>paused.has(i)?{items:[],issue:'deferred'}:
+    fetchPublisherListing(HIGH_UPDATE_FEEDS[i],i===alternate));
   const responses=await runPool(tasks,FEED_CONCURRENCY);
   const feeds=discoveryResult(responses.slice(0,feedCount));
   const issues=[];
@@ -2135,10 +2222,10 @@ function eligibleFeedArticles(items,now=Date.now()){
   });
 }
 
-async function fetchFullFastSet(cursor=null,probe=null) {
+async function fetchFullFastSet(cursor=null,probe=null,deferred=[]) {
   // アンテナ系統と直RSSは独立しているため同時開始する。
   // v0.1.46まではコメントに反して直列awaitだったため、遅い側の待ち時間が加算されていた。
-  const [core,direct] = await Promise.all([fetchFastCore(),fetchHighUpdateFeeds(cursor,probe)]);
+  const [core,direct] = await Promise.all([fetchFastCore(),fetchHighUpdateFeeds(cursor,probe,deferred)]);
   const fresh=eligibleFeedArticles(direct.items);
   // An expired or unrelated feed must not authorize removing articles.
   const usable=new Set(fresh.map(row=>row.source));
@@ -2491,11 +2578,25 @@ const MOBILE_READY_CACHE_INDEX='matome_ready_prefetch_index_v147';
 function mobileReadyCacheKey(url,rev=''){return 'matome_ready_prefetch_v147:'+encodeURIComponent(url)+'::'+encodeURIComponent(rev||'legacy');}
 function rememberMobileReadyCache(url,rev,text){
   if(!url||!text||text.length>900000)return;
+  // Only this cache's entries may be evicted. A damaged index must not
+  // address history, UI preferences or positions saved in the same WebView.
+  const key=mobileReadyCacheKey(url,rev);
   try{
-    const key=mobileReadyCacheKey(url,rev);sessionStorage.setItem(key,text);
-    let idx=JSON.parse(sessionStorage.getItem(MOBILE_READY_CACHE_INDEX)||'[]').filter(x=>x!==key);idx.unshift(key);
-    for(const old of idx.slice(6))sessionStorage.removeItem(old);
-    sessionStorage.setItem(MOBILE_READY_CACHE_INDEX,JSON.stringify(idx.slice(0,6)));
+    let keys=[];
+    const raw=sessionStorage.getItem(MOBILE_READY_CACHE_INDEX);
+    if(raw)try{keys=JSON.parse(raw);}catch{}
+    const own=Array.isArray(keys)?keys.filter(k=>typeof k==='string'&&k!==key&&
+      /^matome_ready_prefetch_v147:https?%3A%2F%2F.+::/i.test(k)):[];
+    const next=[key,...new Set(own)];
+    const prior=sessionStorage.getItem(key);
+    sessionStorage.setItem(key,text);
+    try{
+      sessionStorage.setItem(MOBILE_READY_CACHE_INDEX,JSON.stringify(next.slice(0,6)));
+    }catch{
+      if(prior===null)sessionStorage.removeItem(key);else sessionStorage.setItem(key,prior);
+      return;
+    }
+    for(const old of next.slice(6))sessionStorage.removeItem(old);
   }catch{}
 }
 const mobileReadyPending=new Map();
@@ -2506,14 +2607,33 @@ function prefetchOneMobileReady(item){
   try{if(sessionStorage.getItem(key))return Promise.resolve(true);}catch{}
   const api='/api/ready-article?url='+encodeURIComponent(url)+(rev?'&rev='+encodeURIComponent(rev):'');
   const p=fetchLiveJSON(api)
-    .then(data=>{if(!data?.article)return false;rememberMobileReadyCache(url,rev,JSON.stringify(data));return true;})
+    .then(data=>{
+      const article=data?.article;
+      if(!article || (article.url && article.url!==url) ||
+         (rev && article.revision && article.revision!==rev))return false;
+      rememberMobileReadyCache(url,rev,JSON.stringify(data));
+      return true;
+    })
     .catch(()=>false).finally(()=>mobileReadyPending.delete(key));
   mobileReadyPending.set(key,p);return p;
 }
+let mobilePrefetchGeneration=0;
 function prefetchMobileReadyArticles(items){
-  if(!isMobileLayout())return;
-  const selected=(items||[]).filter(x=>x?.ready&&x.link).slice(0,4);
-  const run=()=>selected.forEach((item,i)=>setTimeout(()=>prefetchOneMobileReady(item),i*60));
+  const generation=++mobilePrefetchGeneration;
+  if(!isMobileLayout()||!items?.length||document.hidden)return;
+  const active=()=>generation===mobilePrefetchGeneration&&!document.hidden&&isMobileLayout();
+  const run=()=>{
+    if(!active())return;
+    // readSet merges cross-view changes and returns a copy. Take one snapshot
+    // at idle time instead of cloning up to 3,000 history entries per row.
+    const reads=readSet(),seen=new Set();
+    for(const item of items){
+      if(!item?.ready||!item.link||reads.has(item.link)||seen.has(item.link))continue;
+      setTimeout(()=>{if(active())void prefetchOneMobileReady(item);},seen.size*60);
+      seen.add(item.link);
+      if(seen.size===4)break;
+    }
+  };
   if('requestIdleCallback' in window)requestIdleCallback(run,{timeout:400});else setTimeout(run,100);
 }
 

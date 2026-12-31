@@ -379,6 +379,101 @@ class _StoryText(HTMLParser):
         return parser.profile(url, snapshot)
 
 
+def _visible_text(text):
+    return isinstance(text, str) and bool(text.strip() and re.search(r'[^\s\u200b-\u200d\u2060\ufeff]', text))
+
+
+# Richness is evaluated only AFTER independent evidence of a
+# duplicate. Reader text must never contribute to matching stories.
+# Use the publication parser's visible comment boundaries and retain
+# only a bounded total on disk. Old profiles have no such bonus.
+class _PublicationCheck(_StoryText):
+    content = False
+    comment_text = None
+    discussion = 0
+    hidden = unit = card = 0
+    body_seen = filled = False
+
+    def __init__(self, assets, structured, ordered):
+        super().__init__()
+        self.assets = assets
+        self.structured = structured
+        self.ordered = ordered
+        self.boundaries = []
+        self.messages = set()
+
+    def handle_data(self, data):
+        super().handle_data(data)
+        if not self.hidden and self.comment_text is not None and len(self.comment_text)<192:
+            self.comment_text += data[:192-len(self.comment_text)]
+        if not self.hidden and (not self.content or (self.unit and not self.filled)) and _visible_text(data):
+            self.content = self.filled = True
+
+    def handle_endtag(self, tag):
+        super().handle_endtag(tag)
+        depth = len(self.stack)
+        if self.hidden > depth:
+            self.hidden = 0
+        if self.unit > depth:
+            if not self.filled:
+                raise ValueError('記事品質: 読者コメントまたはレスの本文が空です')
+            if self.comment_text is not None:
+                text = unicodedata.normalize('NFKC', self.comment_text).casefold()
+                text = re.sub(r'https?://[^\s<>]+|>>\s*\d{1,6}', '', text)
+                text = re.sub(r'[\W_]+', '', text)
+                if len(text)>=6 and len(set(text))>=4 and text not in self.messages:
+                    self.messages.add(text)
+                    self.discussion += min(len(text), 36) // 3
+                self.comment_text = None
+            self.unit = 0
+        if self.card > depth:
+            if not self.body_seen:
+                raise ValueError('記事品質: 読者コメントの本文がありません')
+            self.card = 0
+
+    def handle_starttag(self, tag, attrs):
+        attrs, classes, invisible = super().handle_starttag(tag, attrs)
+        depth = len(self.stack)
+        if invisible and not self.hidden and tag not in self.VOID:
+            self.hidden = depth
+        if tag in ('script','iframe','object','embed','base','link','meta') or (attrs and any(
+                k.startswith('on') or k in ('srcdoc','ping','background') for k in attrs)):
+            raise ValueError('active/unprepared element: '+tag)
+        if not attrs and tag not in ('video','audio','svg','canvas'):
+            return
+        for field in ('data-reader-head', 'data-reader-post'):
+            if field in attrs:
+                self.boundaries.append((field, attrs[field]))
+        for key in ('src','poster','data-prepared-gif','data-prepared-poster'):
+            if attrs.get(key) and attrs[key] not in self.assets:
+                raise ValueError('unprepared media reference: '+attrs[key])
+        if attrs.get('srcset') or ('url(' in (attrs.get('style') or '').lower()):
+            raise ValueError('unprepared media alternative')
+        # A header, author name or neighbouring reply cannot satisfy an
+        # empty post. Only check records produced by the structured
+        # extractor. Imported unmarked HTML has no such boundaries.
+        if self.structured and 'site-feedback-card' in classes:
+            if self.card or self.unit or self.hidden or tag in self.VOID:
+                raise ValueError('記事品質: 読者コメントの枠が不正です')
+            self.card = depth
+            self.body_seen = False
+        comment = self.structured and 'site-feedback-body' in classes
+        if comment:
+            if not self.card or self.body_seen or depth != self.card+1:
+                raise ValueError('記事品質: 読者コメントの本文の対応が不正です')
+            self.body_seen = True
+            if self.discussion<600:
+                self.comment_text = ''
+        if comment or (self.ordered and 'data-reader-post' in attrs):
+            if self.hidden or self.unit or tag in self.VOID or (self.card and not comment):
+                raise ValueError('記事品質: 読者コメントまたはレスの枠が不正です')
+            self.unit, self.filled = depth, False
+        if not self.hidden and not invisible and (tag in ('video','audio','svg','canvas') or
+                (tag=='img' and (attrs.get('src') or attrs.get('data-prepared-gif'))) or
+                'prepared-video' in classes or 'youtube-inline-card' in classes):
+            self.content = self.filled = True
+
+
 def _story_tokens(p):
     yield 'u' + p['address']
     if p.get('thread'):
@@ -570,7 +665,34 @@ def _nonempty_file(path):
     return stat.S_ISREG(info.st_mode) and info.st_size>0
 
 
+class _PreparationBatch:
+    """Keep WAL available for one active run. No transaction or writer is retained."""
+    def __init__(self,store):
+        self.store=store
+        self.reader=None
+        self.retry_at=0.
+
+    def begin(self):
+        if self.reader is not None or time.monotonic()<self.retry_at:
+            return
+        try:
+            self.reader=self.store.open_viewer_reader()
+        except (sqlite3.Error,OSError):
+            # This optimization is optional. Avoid retrying on every article.
+            self.retry_at=time.monotonic()+60
+
+    def close(self):
+        reader,self.reader=self.reader,None
+        if reader is not None:
+            reader.close()
+
+
 class ReadyStore:
+    # Budget measured in serialized bytes in addition to the entry count.
+    # Larger bodies are still served and revision-checked on every read.
+    ARTICLE_CACHE_BYTES = 4 * 1024 * 1024
+    ARTICLE_CACHE_ENTRIES = 32
+
     def __init__(self, cache):
         self.root = Path(cache) / 'prepared'
         self.assets = self.root / 'assets'
@@ -728,6 +850,9 @@ class ReadyStore:
         finally:
             c.close()
 
+    def preparation_batch(self):
+        return _PreparationBatch(self)
+
     def open_viewer_reader(self):
         """Keep WAL open while the pump is active, without pinning a snapshot."""
         reader = sqlite3.connect(self.db.resolve().as_uri()+'?mode=ro', uri=True, timeout=.15)
@@ -752,8 +877,16 @@ class ReadyStore:
             tmp.unlink(missing_ok=True)
 
     def set_status(self, key, value):
+        self.set_status_many({key:value})
+
+    def set_status_many(self, values):
+        """Publish activity and URL together. Repeated idle labels need no disk change."""
+        rows=[(key,json.dumps(value,ensure_ascii=False)) for key,value in values.items()]
+        if not rows:return
         with self.connect() as c:
-            c.execute('INSERT OR REPLACE INTO status VALUES (?,?)', (key, json.dumps(value, ensure_ascii=False)))
+            c.executemany("""INSERT INTO status(key,value) VALUES (?,?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                WHERE status.value IS NOT excluded.value""", rows)
 
     def mark_shared_reads(self, urls):
         """Persist shared read state without delaying article navigation."""
@@ -2151,10 +2284,7 @@ class ReadyStore:
             raise ValueError('記事対象外:記事一覧ページ')
         if snapshot.get('schema') != SCHEMA or not snapshot.get('complete'):
             raise ValueError('incomplete snapshot')
-        def visible(text):
-            return isinstance(text, str) and bool(text.strip() and re.search(r'[^\s\u200b-\u200d\u2060\ufeff]', text))
-
-        if not visible(snapshot.get('html')) or not visible(snapshot.get('title')):
+        if not _visible_text(snapshot.get('html')) or not _visible_text(snapshot.get('title')):
             raise ValueError('empty extracted article')
         quality = snapshot.get('quality') or {}
         if quality.get('version') == 2:
@@ -2176,94 +2306,8 @@ class ReadyStore:
         if snapshot.get('thumb') not in assets:
             raise ValueError('thumbnail not prepared')
         # Serialized DOM cannot retain live proxies, blob URLs, scripts or remote src attributes.
-        boundaries = []
-
-        # Richness is evaluated only AFTER independent evidence of a
-        # duplicate. Reader text must never contribute to matching stories.
-        # Use the publication parser's visible comment boundaries and retain
-        # only a bounded total on disk. Old profiles have no such bonus.
-        class Check(_StoryText):
-            content = False
-            comment_text = None
-            discussion = 0
-            hidden = unit = card = 0
-            body_seen = filled = False
-
-            def __init__(self):
-                super().__init__()
-                self.messages = set()
-
-            def handle_data(self, data):
-                super().handle_data(data)
-                if not self.hidden and self.comment_text is not None and len(self.comment_text)<192:
-                    self.comment_text += data[:192-len(self.comment_text)]
-                if not self.hidden and (not self.content or (self.unit and not self.filled)) and visible(data):
-                    self.content = self.filled = True
-
-            def handle_endtag(self, tag):
-                super().handle_endtag(tag)
-                depth = len(self.stack)
-                if self.hidden > depth:
-                    self.hidden = 0
-                if self.unit > depth:
-                    if not self.filled:
-                        raise ValueError('記事品質: 読者コメントまたはレスの本文が空です')
-                    if self.comment_text is not None:
-                        text = unicodedata.normalize('NFKC', self.comment_text).casefold()
-                        text = re.sub(r'https?://[^\s<>]+|>>\s*\d{1,6}', '', text)
-                        text = re.sub(r'[\W_]+', '', text)
-                        if len(text)>=6 and len(set(text))>=4 and text not in self.messages:
-                            self.messages.add(text)
-                            self.discussion += min(len(text), 36) // 3
-                        self.comment_text = None
-                    self.unit = 0
-                if self.card > depth:
-                    if not self.body_seen:
-                        raise ValueError('記事品質: 読者コメントの本文がありません')
-                    self.card = 0
-
-            def handle_starttag(self, tag, attrs):
-                attrs, classes, invisible = super().handle_starttag(tag, attrs)
-                depth = len(self.stack)
-                if invisible and not self.hidden and tag not in self.VOID:
-                    self.hidden = depth
-                if tag in ('script','iframe','object','embed','base','link','meta') or (attrs and any(
-                        k.startswith('on') or k in ('srcdoc','ping','background') for k in attrs)):
-                    raise ValueError('active/unprepared element: '+tag)
-                if not attrs and tag not in ('video','audio','svg','canvas'):
-                    return
-                for field in ('data-reader-head', 'data-reader-post'):
-                    if field in attrs:
-                        boundaries.append((field, attrs[field]))
-                for key in ('src','poster','data-prepared-gif','data-prepared-poster'):
-                    if attrs.get(key) and attrs[key] not in assets:
-                        raise ValueError('unprepared media reference: '+attrs[key])
-                if attrs.get('srcset') or ('url(' in (attrs.get('style') or '').lower()):
-                    raise ValueError('unprepared media alternative')
-                # A header, author name or neighbouring reply cannot satisfy an
-                # empty post. Only check records produced by the structured
-                # extractor. Imported unmarked HTML has no such boundaries.
-                if structured and 'site-feedback-card' in classes:
-                    if self.card or self.unit or self.hidden or tag in self.VOID:
-                        raise ValueError('記事品質: 読者コメントの枠が不正です')
-                    self.card = depth
-                    self.body_seen = False
-                comment = structured and 'site-feedback-body' in classes
-                if comment:
-                    if not self.card or self.body_seen or depth != self.card+1:
-                        raise ValueError('記事品質: 読者コメントの本文の対応が不正です')
-                    self.body_seen = True
-                    if self.discussion<600:
-                        self.comment_text = ''
-                if comment or (ordered and 'data-reader-post' in attrs):
-                    if self.hidden or self.unit or tag in self.VOID or (self.card and not comment):
-                        raise ValueError('記事品質: 読者コメントまたはレスの枠が不正です')
-                    self.unit, self.filled = depth, False
-                if not self.hidden and not invisible and (tag in ('video','audio','svg','canvas') or
-                        (tag=='img' and (attrs.get('src') or attrs.get('data-prepared-gif'))) or
-                        'prepared-video' in classes or 'youtube-inline-card' in classes):
-                    self.content = self.filled = True
-        check = Check()
+        check = _PublicationCheck(assets, structured, ordered)
+        boundaries = check.boundaries
         check.feed(snapshot['html'])
         check.close()
         if check.unit or check.card:
@@ -3046,8 +3090,14 @@ class ReadyStore:
                 # Reuse is bounded to two filenames per URL. Drop stale entries for this slot.
                 for old_key in [k for k in self._article_cache if k[0]==row['body_file'] and k!=key]:
                     self._article_cache.pop(old_key,None)
-                self._article_cache[key]=value
-                while len(self._article_cache)>32:self._article_cache.popitem(last=False)
+                if st.st_size <= self.ARTICLE_CACHE_BYTES:
+                    self._article_cache[key]=value
+                    self._article_cache.move_to_end(key)
+                    total=sum(k[2] for k in self._article_cache)
+                    while (len(self._article_cache)>self.ARTICLE_CACHE_ENTRIES or
+                           total>self.ARTICLE_CACHE_BYTES):
+                        oldest,_=self._article_cache.popitem(last=False)
+                        total-=oldest[2]
             return value
         except (OSError,ValueError,TypeError,RecursionError):
             if _recheck:

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import codecs
+import stat
 from xml.parsers import expat
 import argparse, gzip, hashlib, html, html.parser, io, json, mimetypes, os, re, socket, sqlite3, subprocess, threading, time, urllib.error, urllib.parse, urllib.request, uuid, zlib
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
@@ -118,7 +120,67 @@ MOBILE_IMAGE_LOCKS = [threading.Lock() for _ in range(128)]
 MOBILE_IMAGE_GATE = threading.BoundedSemaphore(max(1,min(2,int(CFG.get("mobile_image_workers",1) or 1))))
 UPSTREAM_GATE = threading.BoundedSemaphore(max(1,min(2,int(CFG.get("upstream_workers",2) or 2))))
 REFRESH = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cache-touch")
+TOUCH_LOCK = threading.Lock()
+TOUCH_PENDING = set()
+MAX_PENDING_TOUCHES = 128
 MAINTENANCE = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cache-maint")
+MAINTENANCE_LOCK = threading.Lock()
+REVISION_PENDING = set()
+MAX_PENDING_REVISIONS = 128
+RETENTION_PENDING = None
+
+
+def schedule_revision(url,revision):
+    """Keep stale clients from queueing identical SQLite write transactions."""
+    key=(url,revision)
+    with MAINTENANCE_LOCK:
+        if key in REVISION_PENDING or len(REVISION_PENDING)>=MAX_PENDING_REVISIONS:
+            return
+        REVISION_PENDING.add(key)
+
+    def finished(_):
+        with MAINTENANCE_LOCK:
+            REVISION_PENDING.discard(key)
+    try:
+        future=MAINTENANCE.submit(READY.reconcile_revision,url,revision)
+    except RuntimeError:
+        finished(None)
+        return
+    future.add_done_callback(finished)
+
+
+def schedule_retention(force=False):
+    """Coalesce queued scans. A settings change during a scan gets one follow-up."""
+    global RETENTION_PENDING
+    with MAINTENANCE_LOCK:
+        if RETENTION_PENDING is not None:
+            if force:
+                RETENTION_PENDING['force']=True
+            return
+        pending=RETENTION_PENDING={'force':force}
+
+    def clear(_=None):
+        global RETENTION_PENDING
+        with MAINTENANCE_LOCK:
+            if RETENTION_PENDING is pending:
+                RETENTION_PENDING=None
+
+    def run():
+        # Take the last requested mode before scanning. A later request
+        # creates a new job and is never cleared by this job's callback.
+        clear()
+        if pending['force']:
+            READY.maintain_if_due(0)
+        else:
+            READY.maintain_if_due()
+    try:
+        future=MAINTENANCE.submit(run)
+    except RuntimeError:
+        clear()
+        return
+    future.add_done_callback(clear)
+
+
 # Release waiting, fully prepared articles even while the reader page is open.
 # Browser timers alone pause under iOS WebKit suspension and were leaving the
 # new-buffer counter stalled until the user returned to the list.
@@ -166,7 +228,7 @@ def standby_release_pump(stop_event):
 
 LEGACY_CLEANUP_LOCK = threading.RLock()
 LEGACY_CLEANUP_STATE = {"running":False,"last_run":0.0,"result":{"removed":0,"freed_bytes":0}}
-UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.344"
+UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.345"
 IMAGE_EXT_RE = re.compile(r"\.(?:jpe?g|png|gif|webp|avif|bmp)(?:$|[?#])", re.I)
 FEED_HINT_RE = re.compile(r"(?:\.rdf(?:$|[?#])|/feed/?(?:$|[?#])|[?&](?:xml|feed)(?:=|&|$)|new-soku\.net/new\.php|2chub\.sekaiwatch\.jp|matomeant\.com|owata-net\.com|ikioi\.jp)", re.I)
 
@@ -196,54 +258,139 @@ CACHE_LOCK_DIR = CACHE / "locks"
 CACHE_LOCK_DIR.mkdir(parents=True, exist_ok=True)
 CANCEL_LOCK = threading.RLock()
 CANCEL_EVENTS = {}
-CANCEL_EARLY = {}
+MAX_EARLY_CANCELS = 2048
+CANCEL_EARLY = OrderedDict()
+
+# Both processes import this module. Keep the on-disk mapping fixed across
+# releases. The cache itself still uses each URL's full digest.
+CACHE_LOCK_SLOTS = 4096
+_held_cache_slots = threading.local()
+
+
+class CacheWaitExpired(TimeoutError):
+    """No upstream request may start after the caller has gone away."""
+
+
+def _cache_time_left(deadline, cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise CacheWaitExpired("取得が中止されました")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise CacheWaitExpired("キャッシュ待ちがタイムアウトしました")
+    return remaining
+
 
 @contextmanager
-def cache_url_lock(url):
-    digest=hashlib.sha256(url.encode("utf-8","ignore")).hexdigest()
-    local=FETCH_LOCKS[int(digest[:8],16)%len(FETCH_LOCKS)]
-    with local:
-        fh=None
-        try:
-            try:
-                import fcntl
-                fh=(CACHE_LOCK_DIR/(digest+".lock")).open("a+b")
-                fcntl.flock(fh.fileno(),fcntl.LOCK_EX)
-            except Exception:
-                if fh:
-                    try:fh.close()
-                    except Exception:pass
-                    fh=None
+def _local_cache_slot(lock, deadline, cancel_event):
+    if deadline is None:
+        with lock:
             yield
+        return
+    while not lock.acquire(timeout=min(.1, _cache_time_left(deadline, cancel_event))):
+        pass
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+@contextmanager
+def cache_url_lock(url, *, deadline=None, cancel_event=None):
+    digest = hashlib.sha256(url.encode("utf-8", "ignore")).hexdigest()
+    key = int(digest[:8], 16)
+    slot = key % CACHE_LOCK_SLOTS
+    with _local_cache_slot(FETCH_LOCKS[key % len(FETCH_LOCKS)], deadline, cancel_event):
+        if os.name != "posix":
+            # Same thread-only behaviour as before on non-POSIX hosts.
+            yield
+            return
+
+        import fcntl
+        # flock on another open file description would wait on our own
+        # lock if a nested fetch happened to use the same slot.
+        held = getattr(_held_cache_slots, "active", None)
+        if held is None:
+            held = _held_cache_slots.active = set()
+        owner = (os.getpid(), slot)
+        if owner in held:
+            yield
+            return
+
+        path = CACHE_LOCK_DIR / f"slot-{slot:03x}.lock"
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_size or info.st_nlink != 1):
+                raise OSError("unexpected cache lock file")
+            # If flock fails, let get_cached_or_fetch use its stale fallback.
+            # Never race another publisher by continuing without this lock.
+            if deadline is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                delay = .01
+                while True:
+                    _cache_time_left(deadline, cancel_event)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        pause = min(delay, _cache_time_left(deadline, cancel_event))
+                        if cancel_event is None:
+                            time.sleep(pause)
+                        else:
+                            cancel_event.wait(pause)
+                        delay = min(.1, delay * 2)
+            if not os.path.samestat(info, path.lstat()):
+                raise OSError("cache lock changed")
+            held.add(owner)
+            try:
+                yield
+            finally:
+                held.remove(owner)
         finally:
-            if fh:
-                try:
-                    import fcntl
-                    fcntl.flock(fh.fileno(),fcntl.LOCK_UN)
-                except Exception:pass
-                fh.close()
+            os.close(fd)
+
+
+def _expire_early_cancels(now):
+    # Entries are inserted in deadline order. Refresh moves an ID to the tail.
+    while CANCEL_EARLY and next(iter(CANCEL_EARLY.values()))<=now:
+        CANCEL_EARLY.popitem(last=False)
+
 
 def register_cancel_event(rid):
     if not rid or not re.fullmatch(r"[A-Za-z0-9_-]{8,80}",rid):return None
-    ev=threading.Event();now=time.time()
+    ev=threading.Event()
     with CANCEL_LOCK:
-        for key,until in list(CANCEL_EARLY.items()):
-            if until<=now:CANCEL_EARLY.pop(key,None)
+        now=time.monotonic()
+        _expire_early_cancels(now)
         if CANCEL_EARLY.pop(rid,0)>now:ev.set()
-        CANCEL_EVENTS[rid]=ev
+        CANCEL_EVENTS.setdefault(rid,set()).add(ev)
     return ev
+
 
 def cancel_request(rid):
     if not rid or not re.fullmatch(r"[A-Za-z0-9_-]{8,80}",rid):return False
     with CANCEL_LOCK:
-        ev=CANCEL_EVENTS.get(rid)
-        if ev:ev.set()
-        else:CANCEL_EARLY[rid]=time.time()+30
+        now=time.monotonic()
+        _expire_early_cancels(now)
+        events=CANCEL_EVENTS.get(rid)
+        if events:
+            for ev in events:ev.set()
+        else:
+            CANCEL_EARLY[rid]=now+30
+            CANCEL_EARLY.move_to_end(rid)
+            if len(CANCEL_EARLY)>MAX_EARLY_CANCELS:CANCEL_EARLY.popitem(last=False)
     return True
 
-def unregister_cancel_event(rid):
-    if rid:
-        with CANCEL_LOCK:CANCEL_EVENTS.pop(rid,None)
+
+def unregister_cancel_event(rid,event):
+    if event is None:return
+    with CANCEL_LOCK:
+        events=CANCEL_EVENTS.get(rid)
+        if events:
+            events.discard(event)
+            if not events:CANCEL_EVENTS.pop(rid,None)
 
 
 def classify(url, content_type=""):
@@ -305,9 +452,80 @@ def cache_entry_path(meta):
     if not re.fullmatch(r"[a-f0-9]{64}\.bin",name):return None
     path=DATA/name
     try:
-        if not path.is_file() or path.stat().st_size!=int(meta.get("size") or -1):return None
+        info=path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size!=int(meta.get("size") or -1):return None
     except OSError:return None
     return path
+
+@contextmanager
+def cached_stream(meta):
+    """Pin the checked inode until the last byte, including during expiry/replace."""
+    path=cache_entry_path(meta)
+    stream=None
+    if path:
+        try:
+            stream=open(
+                path,'rb',opener=lambda name,flags:os.open(name,flags|os.O_NOFOLLOW|os.O_NONBLOCK))
+            info=os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size!=meta['size']:
+                stream.close()
+                stream=None
+        except OSError:
+            if stream is not None:stream.close()
+            stream=None
+    try:
+        yield stream
+    finally:
+        if stream is not None:stream.close()
+
+
+def schedule_touch(url,meta):
+    """A burst of reads must not create an unbounded SQLite write queue."""
+    if time.time()-float(meta.get("last_access") or 0)<60:
+        return
+    with TOUCH_LOCK:
+        if url in TOUCH_PENDING or len(TOUCH_PENDING)>=MAX_PENDING_TOUCHES:
+            return
+        TOUCH_PENDING.add(url)
+
+    def finished(_):
+        with TOUCH_LOCK:
+            TOUCH_PENDING.discard(url)
+    try:
+        future=REFRESH.submit(touch,url)
+    except RuntimeError:
+        finished(None)
+        return
+    future.add_done_callback(finished)
+
+
+def send_cached(handler,stream,url,meta,*,thumbnail=False):
+    schedule_touch(url,meta)
+    handler.send_response(200)
+    default='image/jpeg' if thumbnail else 'text/html; charset=utf-8'
+    handler.send_header('Content-Type',meta.get('content_type') or default)
+    handler.send_header('Content-Length',str(meta['size']))
+    if thumbnail:
+        handler.send_header('Cache-Control','public, max-age=3600')
+        handler.send_header('X-RPi-Thumb','HIT')
+    else:
+        handler.send_header('X-Upstream-URL',meta.get('final_url') or url)
+        handler.send_header('X-RPi-Cache','HIT')
+        handler.send_header('Cache-Control','no-store')
+    handler.end_headers()
+    if getattr(handler,'command',None)=='HEAD':return
+    remaining=meta['size']
+    try:
+        while remaining:
+            chunk=stream.read(min(256*1024,remaining))
+            if not chunk:
+                handler.close_connection=True
+                break
+            handler.wfile.write(chunk)
+            remaining-=len(chunk)
+    except (ConnectionError,TimeoutError):
+        handler.close_connection=True
+
 
 def touch_if_needed(url, meta, now=None, interval=60):
     now=time.time() if now is None else now
@@ -395,6 +613,10 @@ def upstream(url, timeout=15, referer="", cancel_event=None):
     try:
         remaining=max(.2,deadline-time.monotonic())
         return _upstream(url, remaining, referer, cancel_event=cancel_event)
+    except urllib.error.HTTPError as exc:
+        # The caller needs the status, not an open error stream.
+        exc.close()
+        raise
     finally:
         UPSTREAM_GATE.release()
 
@@ -531,8 +753,9 @@ def get_cached_or_fetch(url, force=False, timeout=15, referer="", cancel_event=N
     if meta and not path:
         invalidate_cache(url);meta=None
     try:
-        with cache_url_lock(url):
-            if cancel_event is not None and cancel_event.is_set():raise TimeoutError("取得が中止されました")
+        deadline = time.monotonic() + max(.2, float(timeout))
+        with cache_url_lock(url, deadline=deadline, cancel_event=cancel_event):
+            _cache_time_left(deadline, cancel_event)
             recent=get_meta(url);recent_path=cache_entry_path(recent)
             if recent and recent_path and float(recent["fetched_at"])>=now:
                 try:
@@ -542,7 +765,8 @@ def get_cached_or_fetch(url, force=False, timeout=15, referer="", cancel_event=N
                 else:
                     touch_if_needed(url,recent)
                     return body,recent,"HIT"
-            body,ct,final_url=upstream(url,timeout=timeout,referer=referer,cancel_event=cancel_event)
+            body,ct,final_url=upstream(url,timeout=_cache_time_left(deadline, cancel_event),
+                                       referer=referer,cancel_event=cancel_event)
             kind=classify(final_url or url,ct)
             if feed:
                 check_feed(body,ct)
@@ -891,7 +1115,7 @@ def resolve_instagram_post(raw_url):
     return {'ok':False,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'error':last_error}
 
 class Handler(SimpleHTTPRequestHandler):
-    server_version = "RPiMatome/0.1.344"
+    server_version = "RPiMatome/0.1.345"
     protocol_version = "HTTP/1.1"
     def _mark_interactive_request(self):
         # A suspended app may refresh a list, prefetch a body or renew a
@@ -964,7 +1188,7 @@ class Handler(SimpleHTTPRequestHandler):
             if not article or not cache_info:
                 return self._json({"ok":False,"error":"completed article unavailable"},404)
             if article.get('revision') and article['revision'] != cache_info.get('revision'):
-                MAINTENANCE.submit(READY.reconcile_revision,url,cache_info.get('revision'))
+                schedule_revision(url,cache_info.get('revision'))
                 return self._json({"ok":False,"error":"revision changed"},409)
             if requested_rev and requested_rev != cache_info.get('revision'):
                 return self._json({"ok":False,"error":"revision changed","revision":cache_info.get('revision')},409)
@@ -1024,7 +1248,7 @@ class Handler(SimpleHTTPRequestHandler):
             # A stale revision URL must never be cached as immutable content for that revision.
             stale_rev=bool(article and rev and rev!=str(article.get("revision") or ""))
             if stale_rev and article.get('revision'):
-                MAINTENANCE.submit(READY.reconcile_revision,url,rev)
+                schedule_revision(url,rev)
             cc=("no-store" if stale_rev else "private, max-age=86400, immutable" if article and rev else "private, max-age=120" if article else "no-store")
             return self._json({"ok":bool(article),"article":article,"mobile_image":mobile_image,**({"recovery":recovery} if recovery and not article else {})},200 if article else 409,cc)
         if u.path == "/api/ready-lease":
@@ -1086,7 +1310,7 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception: return self._json({"ok":False,"error":"bad name"},400)
             if data is None: return self._json({"ok":False,"error":"not found"},404)
             return self._json({"ok":True,"data":data})
-        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.344","build":344,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH,"new_max":MAX_NEW_BUFFER})
+        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.345","build":345,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH,"new_max":MAX_NEW_BUFFER})
         return super().do_GET()
     def do_HEAD(self):
         u=urllib.parse.urlparse(self.path)
@@ -1125,7 +1349,7 @@ class Handler(SimpleHTTPRequestHandler):
             result={"ok":True,**acknowledged,"items":items,"preparation":progress,
                     "checked_at":int(time.time()*1000)}
             # Retention scans and asset cleanup must not block the button.
-            MAINTENANCE.submit(READY.maintain_if_due)
+            schedule_retention()
             return self._json(result)
         if u.path == "/api/release-standby":
             mark_viewer_active()
@@ -1180,7 +1404,7 @@ class Handler(SimpleHTTPRequestHandler):
                         except (OSError, ValueError):
                             print("standby settings require verification",flush=True)
                     return self._json({"ok":False,"error":"standby settings unavailable"},503)
-                MAINTENANCE.submit(READY.maintain_if_due,0)
+                schedule_retention(force=True)
             return self._json({"ok":True,"standby_articles":applied,"choices":list(STANDBY_CHOICES),"new_max":MAX_NEW_BUFFER})
         if u.path == "/api/reprepare":
             url=str(data.get("url") or "").strip()
@@ -1291,29 +1515,14 @@ class Handler(SimpleHTTPRequestHandler):
         if not re.match(r"^https?://", url, re.I):
             return self._json({"ok":False,"error":"bad url"},400)
         meta = get_meta(url)
-        if not meta or meta.get("kind") == "image":
-            self.send_response(404); self.send_header("Content-Length","0"); self.send_header("Cache-Control","no-store"); self.end_headers(); return
-        path = DATA / meta["file_name"]
-        if not path.exists():
-            self.send_response(404); self.send_header("Content-Length","0"); self.send_header("Cache-Control","no-store"); self.end_headers(); return
-        # 操作中の表示を最優先。last_access更新は裏へ回してDB書込み待ちを避ける。
-        try: REFRESH.submit(touch, url)
-        except Exception: pass
-        self.send_response(200)
-        self.send_header("Content-Type", meta.get("content_type") or "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(path.stat().st_size))
-        self.send_header("X-Upstream-URL", meta.get("final_url") or url)
-        self.send_header("X-RPi-Cache", "HIT")
-        self.send_header("Cache-Control", "no-store")
+        if meta and meta.get('kind')!='image':
+            with cached_stream(meta) as stream:
+                if stream is not None:
+                    return send_cached(self,stream,url,meta)
+        self.send_response(404)
+        self.send_header("Content-Length","0")
+        self.send_header("Cache-Control","no-store")
         self.end_headers()
-        try:
-            with path.open("rb") as f:
-                while True:
-                    chunk=f.read(256*1024)
-                    if not chunk: break
-                    self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
 
     def api_thumb(self, u):
         q = urllib.parse.parse_qs(u.query)
@@ -1327,10 +1536,9 @@ class Handler(SimpleHTTPRequestHandler):
         if not thumb:
             meta_article = get_meta(article)
             if meta_article and meta_article.get("kind") != "image":
-                path_article = DATA / meta_article["file_name"]
-                if path_article.exists():
+                with cached_stream(meta_article) as stream:
                     try:
-                        text = decode_html(path_article.read_bytes(), meta_article.get("content_type") or "")
+                        text = decode_html(stream.read() if stream else b'', meta_article.get("content_type") or "")
                         thumb = representative_image_from_html(text, meta_article.get("final_url") or article)
                         if thumb:
                             save_article_thumb(article, thumb)
@@ -1348,28 +1556,12 @@ class Handler(SimpleHTTPRequestHandler):
             return
 
         meta = get_meta(thumb)
-        if meta:
-            path = DATA / meta["file_name"]
-            if path.exists() and (meta.get("content_type") or "").lower().startswith("image/"):
-                touch(thumb)
-                self.send_response(200)
-                self.send_header("Content-Type", meta.get("content_type") or "image/jpeg")
-                self.send_header("Content-Length", str(path.stat().st_size))
-                self.send_header("Cache-Control", "public, max-age=3600")
-                self.send_header("X-RPi-Thumb", "HIT")
-                self.end_headers()
-                try:
-                    with path.open("rb") as f:
-                        while True:
-                            chunk=f.read(256*1024)
-                            if not chunk: break
-                            self.wfile.write(chunk)
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-                return
+        if meta and (meta.get('content_type') or '').lower().startswith('image/'):
+            with cached_stream(meta) as stream:
+                if stream is not None:
+                    return send_cached(self,stream,thumb,meta,thumbnail=True)
 
-        # Do not block page rendering. Warm it at high priority and let the browser retry.
-        pass  # Prepared list thumbnails never use this legacy warming path.
+        # The worker alone warms thumbnails for unpublished articles.
         self.send_response(404)
         self.send_header("Content-Length","0")
         self.send_header("Cache-Control","no-store")
@@ -1392,8 +1584,12 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception as first_err:
                 # Some Esuteru comment pages reject Python urllib while accepting a normal curl request.
                 # Keep this fallback strictly scoped to comment pages so other sites retain existing behavior.
-                if not esuteru_comment: raise
-                cmd=['curl','-sS','-L','--compressed','--max-time','20','--fail-with-body','-A',UA,'-H','Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8','-H','Accept-Language: ja,en-US;q=0.7,en;q=0.4']
+                if (not esuteru_comment or isinstance(first_err, CacheWaitExpired) or
+                        (cancel_event is not None and cancel_event.is_set()) or
+                        getattr(first_err,'code',None) in (401,403,407) or
+                        re.search(r'certificate|verify failed|ssl|tls|認証|証明書',str(first_err),re.I)):
+                    raise
+                cmd=['curl','-sS','-L','--compressed','--max-time','20','--fail-with-body','--proto','=https','-A',UA,'-H','Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8','-H','Accept-Language: ja,en-US;q=0.7,en;q=0.4']
                 if referer: cmd += ['-e',referer]
                 cmd += [url]
                 try:
@@ -1410,13 +1606,14 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers();self.wfile.write(body)
         except urllib.error.HTTPError as e:self._json({"ok":False,"error":f"upstream HTTP {e.code}"},502)
         except Exception as e:self._json({"ok":False,"error":str(e)},502)
-        finally:unregister_cancel_event(rid)
+        finally:unregister_cancel_event(rid,cancel_event)
 
 
 class ViewerHandler(Handler):
-    """Limit idle keep-alive waits on the public viewer only."""
+    """Bound inactive client reads and writes separately from keep-alive."""
 
     idle_between_requests = 300.0
+    client_inactivity = 90.0
 
     def handle_one_request(self):
         # BaseHTTPRequestHandler sets close_connection before the first
@@ -1436,13 +1633,24 @@ class ViewerHandler(Handler):
             finally:
                 # Never apply the idle limit to headers, uploads or streaming.
                 self.connection.settimeout(previous)
-        return super().handle_one_request()
+        # This is a socket inactivity timeout, not an overall request or
+        # playback deadline. Active uploads and long streams keep progressing.
+        previous = self.connection.gettimeout()
+        try:
+            limit = self.client_inactivity
+            self.connection.settimeout(limit if previous is None else min(limit, previous))
+            return super().handle_one_request()
+        except ConnectionError:
+            self.close_connection = True
+        finally:
+            self.connection.settimeout(previous)
+
 
 
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("--host",default="0.0.0.0"); ap.add_argument("--port",type=int,default=int(CFG["port"])); args=ap.parse_args()
     httpd=ThreadingHTTPServer((args.host,args.port),ViewerHandler)
-    print(f"RPi Matome Server v0.1.344  http://{args.host}:{args.port}/")
+    print(f"RPi Matome Server v0.1.345  http://{args.host}:{args.port}/")
     print(f"cache: text {CFG['text_retention_days']}d / image {CFG['image_retention_days']}d / max {CFG['max_cache_gb']}GB")
     stop_release=threading.Event()
     release_thread=threading.Thread(target=standby_release_pump, args=(stop_release,),

@@ -1116,7 +1116,7 @@ function expandYouTubeLinks(root=document) {
     btn.addEventListener('click', () => {
       const frame = document.createElement('iframe');
       frame.className = 'youtube-inline-frame';
-      frame.src = `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0`;
+      frame.src = `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&mute=1&rel=0`;
       frame.title = 'YouTube video player';
       frame.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share';
       frame.allowFullscreen = true;

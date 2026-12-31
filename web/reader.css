@@ -1214,7 +1214,7 @@ html #content .site-feedback-card .site-feedback-meta:not(.meta-press-preview) {
 }
 html #content .site-feedback-card .site-feedback-body {
   margin:0 !important;
-  line-height:1.56 !important;
+  line-height:var(--reader-user-line-height,1.6) !important;
 }
 
 /* A local citation is part of the same article on tablet and phone. */

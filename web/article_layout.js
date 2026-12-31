@@ -87,22 +87,41 @@ function balanceReaderInk(root){
   }
   const mix=(a,b,t)=>[0,1,2].map(i=>a[i]*(1-t)+b[i]*t);
   const lin=v=>v<=10.314?v/3294.6:Math.pow((v/255+.055)/1.055,2.4);
-  const light=c=>.2126*lin(c[0])+.7152*lin(c[1])+.0722*lin(c[2]);
+  // This cache lives for one layout pass. Ordinary replies share a small
+  // palette, including their inherited background.
+  const luminance=new WeakMap();
+  const light=c=>{
+    let value=luminance.get(c);
+    if(value===undefined){
+      value=.2126*lin(c[0])+.7152*lin(c[1])+.0722*lin(c[2]);
+      luminance.set(c,value);
+    }
+    return value;
+  };
   const backdrop=(style,parent)=>{
     const bg=rgb(style.backgroundColor);
     return !bg||bg[3]===0?parent:bg.length===3||bg[3]===1?bg:mix(parent,bg,bg[3]);
   };
+  function hasText(el){
+    for(let n=el.firstChild;n;n=n.nextSibling){
+      if(n.nodeType===3&&n.data.trim())return true;
+    }
+    return false;
+  }
   function visit(el,parent){
     if(el.matches('img,video,iframe,svg,canvas,script,style,button,input,select,textarea'))return;
     const st=getComputedStyle(el);
     if(st.display==='none')return;
     const bg=backdrop(st,parent);
-    if(st.visibility==='visible'&&[...el.childNodes].some(n=>n.nodeType===3&&n.textContent.trim())){
+    if(st.visibility==='visible'&&hasText(el)){
       const fg=rgb(st.webkitTextFillColor||st.color);
       if(fg&&fg[3]!==0){
         const ink=fg.length===3?fg:mix(bg,fg,fg[3]);
         const surface=light(bg);
-        const needs=c=>(Math.max(light(c),surface)+.05)/(Math.min(light(c),surface)+.05)<4.5;
+        const needs=c=>{
+          const level=light(c);
+          return (Math.max(level,surface)+.05)/(Math.min(level,surface)+.05)<4.5;
+        };
         if(needs(ink)){
           const pale=surface<.18;
           const target=pale?[255,255,255]:[0,0,0];
@@ -1561,6 +1580,60 @@ function readerPhotoSource(img){
   return img.dataset.preparedGif||img.dataset.hoverGifSrc||img.dataset.originalSrc||
     img.getAttribute('data-original')||img.getAttribute('data-src')||img.getAttribute('data-lazy-src')||
     img.getAttribute('src')||img.currentSrc||'';
+}
+// A publisher may put the exact same still next to a generated card.
+// Compare the immutable file, not a resized thumbnail or the host name.
+// Keep every source link and never cross prose, captions or reply boundaries.
+function collapseAdjacentPosters(root){
+  function neighbour(card,step){
+    let n=card[step];
+    while(n && ((n.nodeType===3&&!n.textContent.trim())||n.nodeName==='BR'))n=n[step];
+    if(n?.nodeType!==1)return null;
+    if(n.matches('img'))return n;
+    if(n.matches('a[href]')&&!n.textContent.trim()&&n.childElementCount===1)
+      return n.querySelector(':scope > img');
+    return null;
+  }
+  function still(img){
+    if(!img||img.dataset.preparedGif||img.dataset.hoverGifSrc||img.dataset.gifClickMode)return '';
+    const key=readerPhotoSource(img);
+    return /^\/prepared\/assets\/[a-f0-9]{64}\.(?:jpe?g|png|webp)$/i.test(key)?key:'';
+  }
+  function label(link,card){
+    try{
+      const u=new URL(link.getAttribute('href'));
+      if(!/^https?:$/.test(u.protocol)||u.username||u.password||u.port)return '';
+      if(card.matches('.youtube-inline-card')){
+        const id=card.dataset.youtubeId;
+        if(/^[\w-]{11}$/.test(id)&&(
+            (/^(?:www\.)?youtube\.com$/.test(u.hostname)&&u.pathname==='/watch'&&u.searchParams.get('v')===id)||
+            (u.hostname==='youtu.be'&&u.pathname==='/'+id)))return 'YouTubeで開く';
+      }else if(card.matches('.prepared-video')){
+        if(card.dataset.videoKey&&readerVideoTarget(u.href)?.key===card.dataset.videoKey)return '元の動画を開く';
+      }else if(u.hostname==='pbs.twimg.com'&&u.pathname.startsWith('/media/'))return '元画像を開く';
+    }catch{}
+    return '';
+  }
+  for(const card of root.querySelectorAll('.youtube-inline-card,.prepared-video,.x-static-card')){
+    if(card.closest('a,figure,figcaption,.site-feedback-section,[hidden],[aria-hidden="true"]'))continue;
+    const candidates=card.matches('.x-static-card')?':scope > img':
+      ':scope > button:is(.youtube-inline-thumb,.prepared-video-play) > img';
+    const keys=new Set([...card.querySelectorAll(candidates)].map(still).filter(Boolean));
+    if(!keys.size)continue;
+    for(const step of ['previousSibling','nextSibling']){
+      const img=neighbour(card,step);
+      if(!img||!keys.has(still(img))||readerMediaOwner(card)!==readerMediaOwner(img)||
+         img.hasAttribute('id')||img.hasAttribute('title')||
+         !/^(?:YouTube|動画サムネイル?)?$/i.test(img.alt.trim()))continue;
+      const link=img.parentElement;
+      if(link?.matches('a[href]')){
+        const text=label(link,card);
+        if(text)img.replaceWith(text);
+      }else if(card.matches('.youtube-inline-card')&&!img.hasAttribute('data-required-media')){
+        img.remove();
+      }
+    }
+  }
 }
 function retainReaderPhotos(root,canonical,scoped){
   const owned=new Set(),seen=new Set(),others=[];
