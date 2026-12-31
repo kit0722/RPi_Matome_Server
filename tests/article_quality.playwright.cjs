@@ -1621,6 +1621,43 @@ async function main(){
   passed('PASS preserve the isolated opening quote and the direct or contained reactions in page order');
   assert.deepEqual(quoteLayouts.slice(2),[[],[],[],[]]);
   passed('PASS reject hidden and ad reactions, ambiguous quote containers and duplicate permalinks');
+  const emptySlots=await p.evaluate(()=>{
+    const attrs='data-ad-client="ca-pub-0000000000000000" data-ad-slot="0000000000"';
+    const slot='<ins '+attrs+'></ins>';
+    function clean(raw){
+      const root=document.createElement('article');
+      root.innerHTML=raw;
+      stripRestoredOffers(root);
+      const first=root.innerHTML;
+      stripRestoredOffers(root);
+      return [first,first===root.innerHTML];
+    }
+    const early='<p>記者の追記</p>', late='<p>次の段落</p>';
+    const paired=clean(early+'<center>\n'+slot+'\n'+slot+'\n</center>'+late);
+    const saved=clean(early+'<div>\n<div> '+slot+'</div><div>'+slot+'</div>\n</div>'+late);
+    const mixed=clean('<div data-reader-post="1">本文の前半'+slot+'<ins>訂正</ins>本文の後半</div>');
+    const linked=clean('<div id="destination">'+slot+'</div><a href="#destination">参照</a>');
+    const examples=[
+      '<ins>普通の追記</ins>', '<ins '+attrs+'>補足と本文</ins>',
+      '<ins '+attrs+'><img alt="残す挿絵"></ins>', '<ins '+attrs+'><a href="#note">注釈</a></ins>',
+      '<ins '+attrs+' datetime="2026-12-31"></ins>', '<ins '+attrs+' aria-label="補足"></ins>',
+      '<ins data-ad-slot="0000000000"></ins>', slot.replace('ca-pub-','unrelated-'),
+      slot.replace('0000000000"', 'x"'), '<code>'+slot+'</code>', '<pre>'+slot+'</pre>',
+      '<blockquote>'+slot+'</blockquote>', '<div class="site-feedback-body">'+slot+'</div>',
+      '<div class="comment-body">'+slot+'</div>', '<ins '+attrs+'>&nbsp;</ins>'
+    ];
+    return {paired,saved,mixed,linked,examples:examples.map(v=>{
+      const root=document.createElement('div');root.innerHTML=v;
+      const [html,same]=clean(v);return same&&html===root.innerHTML;
+    })};
+  });
+  for(const sample of [emptySlots.paired,emptySlots.saved])
+    assert.deepEqual(sample,['<p>記者の追記</p><p>次の段落</p>',true]);
+  passed('PASS remove empty paired publisher ad slots and their anonymous wrappers in prepared and restored articles');
+  assert.deepEqual(emptySlots.mixed,['<div data-reader-post="1">本文の前半<ins>訂正</ins>本文の後半</div>',true]);
+  assert.deepEqual(emptySlots.linked,['<div id="destination"></div><a href="#destination">参照</a>',true]);
+  assert.deepEqual(emptySlots.examples,Array(15).fill(true));
+  passed('PASS preserve insertions, photos, citations, comment examples and fragment destinations around empty ads');
   const decoding=await p.evaluate(async()=>{
     const declared='text/html; charset=utf-8';
     const ascii=t=>Array.from(new TextEncoder().encode(t));
@@ -3398,7 +3435,7 @@ async function main(){
     for(const sample of [r.three,r.two,r.split,r.inline,r.safe,r.author])assert.equal(sample.unchanged,true);
   }
   passed('PASS collapse only blank runs and preserve code and inserted text on the second layout');
-  assert.equal(completed.size,184,'article quality check count');
+  assert.equal(completed.size,186,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

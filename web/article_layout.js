@@ -1279,6 +1279,23 @@ function removeLegacyForumCopies(root,article){
 // the first cleanup. Discard verified sales destinations, not the message,
 // ordinary source links or the reader's pictures.
 function stripRestoredOffers(root){
+  // Restored fragments may keep the ad identifiers after their scripts and
+  // classes have gone. An ordinary <ins> is an editorial insertion.
+  for(const slot of root.querySelectorAll('ins[data-ad-client][data-ad-slot]')){
+    if(slot.attributes.length!==2||!/^ca-pub-\d{16}$/.test(slot.dataset.adClient)||
+       !/^\d{10}$/.test(slot.dataset.adSlot)||slot.childNodes.length||
+       slot.closest('pre,code,blockquote,.site-feedback-card,.site-feedback-body,.comment-body,[itemprop="comment"]'))continue;
+    let box=slot.parentElement;
+    slot.remove();
+    // Only the anonymous center or the two nested empty divs from a pair.
+    for(let depth=0;depth<2&&box&&box!==root;depth++){
+      if(!box.matches('center,div')||box.hasAttributes()||
+         [...box.childNodes].some(n=>n.nodeType!==3||/[^\t\n\r ]/.test(n.data)))break;
+      const parent=box.parentElement;
+      box.remove();
+      box=parent;
+    }
+  }
   const candidates='a[href*="amazon" i],a[href*="amzn." i],a[href*="rakuten.co.jp" i]';
   for(const a of root.querySelectorAll(candidates)){
     const owner=a.closest('[data-reader-post],.t_b,.x-static-text,.site-feedback-body,[data-required-reply="1"],.resBody,.res_body');
