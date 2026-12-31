@@ -1750,17 +1750,26 @@ class ReadyStore:
         return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink)
 
     @classmethod
-    def _verified_asset(cls, path):
+    def _verified_asset(cls, path, inspect=None):
         # Only the preparer calls this. Never hash an entire GIF into memory.
         try:
             st=path.lstat()
             if not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or not st.st_size:
                 return None
             digest=hashlib.sha256()
+            identity = cls._identity(st)
             with path.open('rb') as source:
+                if identity != cls._identity(os.fstat(source.fileno())):
+                    return None
                 for part in iter(lambda:source.read(128*1024),b''):
                     digest.update(part)
-            if digest.hexdigest()==path.name.split('.',1)[0] and cls._identity(st)==cls._identity(path.lstat()):
+                if digest.hexdigest() != path.name.split('.',1)[0]:
+                    return None
+                if inspect is not None:
+                    # Parse exactly the file just hashed, outside the SQLite transaction.
+                    source.seek(0)
+                    inspect(source, st.st_size)
+            if identity == cls._identity(path.lstat()):
                 return st
         except OSError:
             return None
@@ -1818,22 +1827,40 @@ class ReadyStore:
                           (article,public,time.time()))
         return {'path':public,'mime':mime,'bytes':len(data)}
 
-    def known_asset(self, source, article=''):
+    def known_asset(self, source, article='', *, inspect_image=None):
+        """Optionally check the verified file and return its display dimensions.
+
+        The inspector returns an empty dict for a valid image without a known
+        size, or None for an unusable source mapping. Shared files stay intact.
+        """
         source=self._source_key(source)
         with self.connect() as c:
             if article:
                 c.execute('BEGIN IMMEDIATE')
             row = c.execute('SELECT * FROM asset_sources WHERE url=?', (source,)).fetchone()
             if row and article:
+                touched = time.time()
                 c.execute('INSERT OR REPLACE INTO asset_claims(article,path,touched) VALUES (?,?,?)',
-                          (article,row['path'],time.time()))
+                          (article,row['path'],touched))
         if row:
             path = self.asset_path(row['path'])
-            verified=self._verified_asset(path)
-            if verified:
-                return {'path':row['path'],'mime':row['kind'],'bytes':verified.st_size}
-            if article:
-                with self.connect() as c:c.execute('DELETE FROM asset_claims WHERE article=? AND path=?',(article,row['path']))
+            info = {}
+            def inspect(stream, length):
+                nonlocal info
+                info = inspect_image(stream, length, row['kind'])
+            verified = self._verified_asset(path, inspect if inspect_image is not None else None)
+            if verified and info is not None:
+                return dict(info, path=row['path'], mime=row['kind'], bytes=verified.st_size)
+            if article or (verified and info is None):
+                with self.connect() as c:
+                    # A later download may already own the URL or claim. Do not
+                    # discard its newer entry when an older header check fails.
+                    if verified and info is None:
+                        c.execute('DELETE FROM asset_sources WHERE url=? AND path=? AND kind=?',
+                                  (source,row['path'],row['kind']))
+                    if article:
+                        c.execute('DELETE FROM asset_claims WHERE article=? AND path=? AND touched=?',
+                                  (article,row['path'],touched))
 
     def forget_asset_source(self, source):
         """Forget only the source->asset mapping. Never delete a shared asset here."""

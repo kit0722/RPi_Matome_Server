@@ -1167,6 +1167,206 @@ class ArticleMediaQuality(unittest.TestCase):
         with patch.dict(sys.modules,server=self.server):
             self.worker=runpy.run_path(str(Path(__file__).resolve().parents[1]/'prepare_worker.py'))
 
+    @staticmethod
+    def _buffered_animation(blocks=1600):
+        from PIL import Image
+        out = io.BytesIO()
+        a, b = (Image.new('RGB', (29, 31), c) for c in ('red', 'blue'))
+        a.save(out, 'GIF', save_all=True, append_images=[b], duration=[70, 40], loop=0)
+        # An application extension crosses several read boundaries and contains
+        # apparent trailer bytes. Both frames and a real trailer are required.
+        return (out.getvalue()[:-1] + b'!\xff\x0bKITBUFFER10' +
+                (b'\xff' + b';' * 255) * blocks + b'\x00;')
+
+    def test_cached_animation_requires_one_verified_handle_and_bounded_reads(self):
+        data = self._buffered_animation()
+        source = 'https://example.test/pic.gif?v=1'
+        article = 'https://blog.livedoor.jp/love120331/archives/2010.html'
+        cache = self.worker['cache_media']
+        with tempfile.TemporaryDirectory() as tmp:
+            db = store.ReadyStore(tmp)
+            saved = db.save_asset(data, 'image/gif', source)
+            target = db.asset_path(saved['path'])
+            original = Path.open
+            opened, sizes = [], []
+
+            def watch(path, *args, **kwargs):
+                fp = original(path, *args, **kwargs)
+                if path == target:
+                    opened.append(fp)
+                    read = fp.read
+                    def record(*args, **kwargs):
+                        part = read(*args, **kwargs)
+                        sizes.append(len(part))
+                        return part
+                    fp.read = record
+                return fp
+
+            with patch.dict(cache.__globals__, STORE=db), patch.object(Path, 'open', watch):
+                hit = cache(source, 'image', article)
+            self.assertEqual(hit, dict(saved, width=29, height=31))
+            self.assertEqual(len(opened), 1)
+            self.assertTrue(all(fp.closed for fp in opened))
+            self.assertGreaterEqual(sum(sizes), len(data))
+            self.assertLessEqual(max(sizes), 128 * 1024)
+            self.assertLessEqual(sum(sizes), len(data)*2 + 4096)
+            self.server.get_cached_or_fetch.assert_not_called()
+
+    def test_cached_photo_and_inline_svg_do_not_read_a_second_full_copy(self):
+        from PIL import Image
+        cache = self.worker['cache_media']
+        buf = io.BytesIO()
+        Image.new('RGB', (701, 479)).save(buf, 'JPEG')
+        self.server.get_cached_or_fetch.side_effect = AssertionError('unexpected media download')
+        cases = [('https://example.test/preview.jpg', buf.getvalue(), 'image/jpeg', dict(width=701, height=479)),
+                 ('data:image/svg+xml,%3Csvg%2F%3E', b'<svg/>', 'image/svg+xml', {})]
+        with tempfile.TemporaryDirectory() as tmp:
+            db = store.ReadyStore(tmp)
+            for link, raw, mime, extra in cases:
+                saved = db.save_asset(raw, mime, link)
+                with patch.dict(cache.__globals__, STORE=db), patch.object(Path, 'read_bytes',
+                        side_effect=AssertionError('whole-file read')):
+                    self.assertEqual(cache(link, 'image'), dict(saved, **extra))
+            self.server.get_cached_or_fetch.assert_not_called()
+
+    def test_cached_truncated_gif_falls_back_and_preserves_other_claimants(self):
+        cache = self.worker['cache_media']
+        link = 'https://example.test/pic.gif'
+        good = self._buffered_animation()
+        self.server.get_cached_or_fetch.return_value = (good, {'content_type':'image/gif'}, False)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = store.ReadyStore(tmp)
+            tag = 'https://example.test/old'
+            wrong = db.save_asset(good[:-70], 'image/gif', link, tag)
+            other = db.save_asset(good[:-70], 'image/gif', link+'?old=1', tag)
+            self.assertEqual(wrong, other)
+            with patch.dict(cache.__globals__, STORE=db):
+                hit = cache(link, 'image', 'https://example.test/new')
+            self.assertEqual((hit['width'], hit['height']), (29, 31))
+            self.assertNotEqual(hit['path'], wrong['path'])
+            self.assertEqual(db.asset_path(wrong['path']).read_bytes(), good[:-70])
+            self.assertEqual(db.known_asset(link+'?old=1'), other)
+            self.assertEqual(db.known_asset(link)['path'], hit['path'])
+            with db.connect() as c:
+                claims = c.execute('SELECT article FROM asset_claims WHERE path=?', (wrong['path'],)).fetchall()
+            self.assertEqual([r[0] for r in claims], [tag])
+            self.server.get_cached_or_fetch.assert_called_once()
+
+    def test_saved_heartlog_asset_still_requires_gif_signature_and_mime(self):
+        from PIL import Image
+        cache = self.worker['cache_media']
+        article = 'https://blog.livedoor.jp/love120331/archives/42.html'
+        still = io.BytesIO()
+        Image.new('RGB', (12, 20)).save(still, 'JPEG')
+        good = self._buffered_animation(2)
+        self.server.get_cached_or_fetch.return_value = (good, {'content_type':'image/jpeg'}, False)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = store.ReadyStore(tmp)
+            for i, raw in enumerate((still.getvalue(), good)):
+                source = f'https://example.test/cover{i}.GIF?item=198'
+                db.save_asset(raw, 'image/jpeg', source)
+                with db.connect() as c:
+                    c.execute('UPDATE asset_sources SET kind=? WHERE url=?',
+                              ('image/jpeg' if i else 'image/gif', source))
+                with patch.dict(cache.__globals__, STORE=db):
+                    hit = cache(source, 'image', article)
+                self.assertEqual((hit['mime'],hit['width'],hit['height']), ('image/gif',29,31))
+            self.assertEqual(self.server.get_cached_or_fetch.call_count, 2)
+
+    def test_verified_file_replaced_during_header_check_is_not_a_hit(self):
+        from PIL import Image
+        import os
+        source = 'https://example.test/photo.png'
+        cache = self.worker['cache_media']
+        buf = io.BytesIO()
+        Image.new('RGB', (80, 45)).save(buf, 'PNG')
+        original = buf.getvalue()
+        self.server.get_cached_or_fetch.return_value = (original, {'content_type':'image/png'}, False)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = store.ReadyStore(tmp)
+            item = db.save_asset(original, 'image/png', source)
+            path = db.asset_path(item['path'])
+            replacement = Path(tmp)/'swap'
+            replacement.write_bytes(b'X'*len(original))
+            real = Image.open
+            def swap(*args, **kwargs):
+                if replacement.exists():
+                    os.replace(replacement, path)
+                return real(*args, **kwargs)
+            with patch.dict(cache.__globals__, STORE=db), patch.object(Image, 'open', swap):
+                hit = cache(source, 'image')
+            self.assertEqual(hit, dict(item, width=80, height=45))
+            self.assertEqual(path.read_bytes(), original)
+            self.server.get_cached_or_fetch.assert_called_once()
+
+    def test_failed_header_does_not_delete_a_concurrent_replacement(self):
+        from PIL import Image
+        old = io.BytesIO()
+        new = io.BytesIO()
+        Image.new('RGB', (20, 32)).save(old, 'PNG')
+        Image.new('RGB', (40, 64)).save(new, 'PNG')
+        source = 'https://example.test/swap.png'
+        article = 'https://example.test/post'
+        other = source + '?other=1'
+        with tempfile.TemporaryDirectory() as tmp:
+            db = store.ReadyStore(tmp)
+            prior = db.save_asset(old.getvalue(), 'image/png', source)
+            def change_mapping(stream, length, mime):
+                self.assertEqual((stream.read(), length, mime), (old.getvalue(), len(old.getvalue()), 'image/png'))
+                # Another owner changes this source and renews the first claim.
+                later = store.ReadyStore(tmp)
+                later.save_asset(new.getvalue(), 'image/png', source, article)
+                later.save_asset(old.getvalue(), 'image/png', other, article)
+                return None
+            with patch.object(store.time, 'time', return_value=1234.0) as now:
+                def later(*args):
+                    now.return_value = 1235.0
+                    return change_mapping(*args)
+                self.assertIsNone(db.known_asset(source, article, inspect_image=later))
+            current = db.known_asset(source)
+            self.assertNotEqual(current['path'], prior['path'])
+            self.assertEqual(db.known_asset(other), prior)
+            with db.connect() as c:
+                paths = {r[0] for r in c.execute('SELECT path FROM asset_claims WHERE article=?', (article,))}
+            self.assertEqual(paths, {prior['path'], current['path']})
+
+    def test_all_gif_block_boundaries_across_read_window(self):
+        check = self.worker['_validate_image_bytes']
+        base = self._buffered_animation(0)
+        # Move the extension header, size, payload terminator and trailer
+        # across the read window without altering any image or palette.
+        prefix = base[:base.rindex(b'!\xff\x0bKITBUFFER10')]
+        for offset in range(-20, 3):
+            length = 128 * 1024 + offset - len(prefix)
+            blocks, pad = divmod(length-3, 256)
+            payload = b'!\xfe' + (b'\xff'+b';'*255)*blocks + b'\x00' + bytes(pad)
+            tail = b'!\xff\x0bKITBUFFER10\x03;;;\x00;'
+            valid = prefix + payload + tail
+            with self.subTest(offset=offset):
+                self.assertEqual(check(valid, 'image/gif'), (29, 31))
+                for bad in (valid[:-1], valid[:-3], valid[:-5]+b'\xff;'):
+                    with self.assertRaises(ValueError):
+                        check(bad, 'image/gif')
+
+    def test_rejected_large_file_is_not_trusted_even_with_matching_dimensions(self):
+        cache = self.worker['cache_media']
+        source = 'https://example.test/photo.gif'
+        body = self._buffered_animation()
+        self.server.get_cached_or_fetch.return_value = (body, {'content_type':'image/gif'}, False)
+        with tempfile.TemporaryDirectory() as tmp:
+            db = store.ReadyStore(tmp)
+            saved = db.save_asset(body, 'image/gif', source)
+            disk = db.asset_path(saved['path'])
+            changed = body[:200000]+b'X'+body[200001:]
+            self.assertNotEqual(body, changed)
+            self.assertEqual(self.worker['_validate_image_bytes'](changed, 'image/gif'), (29, 31))
+            disk.write_bytes(changed)
+            with patch.dict(cache.__globals__, STORE=db):
+                hit = cache(source, 'image')
+            self.assertEqual(hit, dict(saved, width=29, height=31))
+            self.assertEqual(disk.read_bytes(), body)
+            self.server.get_cached_or_fetch.assert_called_once()
+
     def test_second_frame_must_be_complete_even_when_first_frame_decodes(self):
         from PIL import Image
         data = io.BytesIO()

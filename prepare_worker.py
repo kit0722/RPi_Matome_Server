@@ -172,36 +172,58 @@ def maintain_completed():
     STORE.acknowledge_raw_gc(urls)
 
 
-def _check_gif_blocks(data):
-    """Walk GIF block lengths without decoding every animation frame on the Pi.
+def _check_gif_blocks(stream, length):
+    """Check all blocks, including later frames, in a bounded read window.
 
-    Pillow's GIF verify() accepts a complete first frame followed by a
-    truncated second frame. A ';' in compressed image data isn't a trailer.
+    Pillow verifies only the first GIF frame. A semicolon inside compressed
+    data is not a trailer. Block positions are absolute file offsets.
     """
-    n = len(data)
+    start = 0
+    stream.seek(0)
+    data = stream.read(128 * 1024)
+
+    def byte(pos):
+        nonlocal start, data
+        if pos >= start + len(data):
+            stream.seek(pos)
+            start = pos
+            data = stream.read(128 * 1024)
+        return data[pos - start]
+
     def table_length(flags):
         return (6 << (flags & 7)) if flags & 128 else 0
-    pos = 13 + table_length(data[10])
+
+    pos = 13 + table_length(byte(10))
     image = False
-    while pos < n:
-        kind = data[pos]
+    while pos < length:
+        kind = byte(pos)
         pos += 1
         if kind == 0x3b and image:
             return  # Ignore padding after a complete trailer.
-        if kind == 0x2c and pos + 9 < n:
-            pos += 10 + table_length(data[pos+8])  # descriptor, local palette and code size
-            if pos >= n or not data[pos]:
+        if kind == 0x2c and pos + 9 < length:
+            pos += 10 + table_length(byte(pos+8))  # descriptor, palette and code size
+            if pos >= length or not byte(pos):
                 break
             image = True
         elif kind == 0x21:
             pos += 1  # extension label
         elif kind == 0x00:
-            continue  # padding used by some encoders
+            continue
         else:
             break
-        while pos < n:
-            size = data[pos]
-            pos += 1 + size
+        while pos < length:
+            # Most bytes are in image data sub-blocks. Skip each payload
+            # in this window without one Python call per 255 bytes.
+            if pos >= start + len(data):
+                byte(pos)
+            i = pos - start
+            end = len(data)
+            while i < end:
+                size = data[i]
+                i += size + 1
+                if not size:
+                    break
+            pos = start + i
             if not size:
                 break
     raise ValueError('GIF画像の末尾またはフレームが欠落しています')
@@ -212,15 +234,24 @@ REMOVED_IMAGE_BYTES = 503
 
 def _validate_image_bytes(body,mime, *, external=False):
     """Reject cached HTML/error payloads and corrupt common image formats before persistence."""
+    import io
+    return _validate_image_stream(io.BytesIO(body), len(body), mime, external=external)
+
+
+def _validate_image_stream(stream, length, mime, *, external=False, require_gif=False):
     mime=(mime or '').split(';',1)[0].strip().lower()
-    head=(body[:1024] if body else b'').lstrip().lower()
+    prefix = stream.read(1024)
+    if require_gif and (mime != 'image/gif' or prefix[:6] not in (b'GIF87a', b'GIF89a')):
+        raise ValueError('GIFのリンクから元のGIFを取得できません')
+    head=prefix.lstrip().lower()
     if (head.startswith(b'<!doctype html') or head.startswith(b'<html') or
             head.startswith(b'<?xml') and mime not in ('image/svg+xml',) or
             mime.startswith('text/') or mime in ('application/json','application/problem+json')):
         raise ValueError('画像URLがHTML/エラー応答を返しました')
-    if len(body or b'') == REMOVED_IMAGE_BYTES:
+    if length == REMOVED_IMAGE_BYTES:
         import hashlib
-        if hashlib.sha256(body).hexdigest() == REMOVED_IMAGE_SHA256:
+        stream.seek(0)
+        if hashlib.sha256(stream.read(length)).hexdigest() == REMOVED_IMAGE_SHA256:
             raise ValueError('Imgurが元画像の代わりに削除案内を返しました')
     if not mime.startswith('image/'):
         raise ValueError('必要メディアの種別が不正です: '+mime)
@@ -230,12 +261,12 @@ def _validate_image_bytes(body,mime, *, external=False):
     # Pillow reliably validates these formats on the installed Pi image. AVIF is allowed to pass
     # the MIME/signature gate because support depends on the distro Pillow build.
     if mime in ('image/jpeg','image/png','image/gif','image/webp','image/bmp'):
-        import io
         from PIL import Image
         try:
-            with Image.open(io.BytesIO(body)) as im:
+            stream.seek(0)
+            with Image.open(stream) as im:
                 if im.format == 'GIF':
-                    _check_gif_blocks(body)
+                    _check_gif_blocks(stream, length)
                 w,h=im.size
                 # Dimensions used for the reader come from this verified
                 # asset, never the potentially tiny lazy-load placeholder.
@@ -263,21 +294,10 @@ def _with_image_size(result,size):
     return result
 
 
-def _prepared_asset_valid(existing, *, external=False):
-    try:
-        path=STORE.asset_path(existing.get('path') or '')
-        body=path.read_bytes()
-        size=_validate_image_bytes(body,existing.get('mime') or '',external=external)
-        _with_image_size(existing,size)
-        return True
-    except Exception:
-        return False
-
 def cache_media(url, kind, article=''):
     if kind!='image':raise ValueError('動画・音声本体は永続保存しません')
     import hashlib
     with DOWNLOAD_LOCKS[int(hashlib.sha256(url.encode()).hexdigest()[:8],16)%64]:
-        existing=STORE.known_asset(url,article)
         # v0.1.183: HeartLog historically used a static JPG thumbnail inside a link to
         # the real .gif.  If an older build ever associated that .gif source URL with
         # a JPEG prepared asset, ordinary validity checks consider the JPEG healthy and
@@ -292,22 +312,17 @@ def cache_media(url, kind, article=''):
                           up.path.lower().endswith('.gif'))
         except Exception:
             heartlog_gif=False
-        if existing and heartlog_gif:
+        def inspect_saved(stream, length, mime):
             try:
-                ep=STORE.asset_path(existing.get('path') or '')
-                eb=ep.read_bytes()
-                em=(existing.get('mime') or '').split(';',1)[0].strip().lower()
-                if em!='image/gif' or eb[:6] not in (b'GIF87a',b'GIF89a'):
-                    STORE.forget_asset_source(url)
-                    existing=None
-            except Exception:
-                STORE.forget_asset_source(url)
-                existing=None
-        if existing and _prepared_asset_valid(existing,external=not url.startswith('data:')):
-            return existing
+                size = _validate_image_stream(stream, length, mime,
+                    external=not url.startswith('data:'), require_gif=heartlog_gif)
+            except ValueError:
+                return None
+            return _with_image_size({}, size)
+
+        existing = STORE.known_asset(url, article, inspect_image=inspect_saved)
         if existing:
-            # A broken prepared mapping must not poison every future retry.
-            STORE.forget_asset_source(url)
+            return existing
         if url.startswith('data:'):
             header,payload=url.split(',',1)
             mime=header[5:].split(';')[0]
