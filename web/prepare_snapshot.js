@@ -898,6 +898,11 @@ async function prepareSnapshot(info) {
     for (const name of [...img.attributes].map(a=>a.name)) {
       if (name.startsWith('data-') && !['data-prepared-gif','data-prepared-poster','data-gif-click-mode'].includes(name)) img.removeAttribute(name);
     }
+    // Save the one-frame decision made by isAnimatedImageBlob above.
+    // Apply it after removing untrusted data attributes. Never override a
+    // real animation, an explicit linked GIF, or a different asset format.
+    if(!chosen.animatedImage && !img.dataset.preparedGif && chosen.local.endsWith('.gif'))
+      img.dataset.preparedSingleFrame='1';
     img.removeAttribute('srcset');img.loading='lazy';img.decoding='async';
   }
   if(pendingPictures.size){

@@ -54,6 +54,225 @@ async function stub(page,extracted,log,origin=server){
     return r.fulfill({json:{ok:true,verified:[],bodyOnly:[],urls:[]},status:200});
   });
 }
+// A centered square still can share one grid cell with a play control and
+// a source link. Test the actual reader rules, including the tablet image cap.
+async function clipGeometry(browser){
+  const rows=[];
+  const page=await browser.newPage({viewport:{width:390,height:1100},serviceWorkers:'block'});
+  try{
+    const network=[];
+    await page.route('**/*',route=>{network.push(route.request().resourceType());return route.abort()});
+    await page.setContent('<!doctype html><html lang="ja"><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><main><article id="article"><div id="content" class="content"></div></article></main></body></html>');
+    await page.addStyleTag({content:fs.readFileSync(path.join(web,'reader.css'),'utf8')});
+    for(const width of [320,390,430,680,681,708,709,744,834,1024,1366,390]){
+      await page.setViewportSize({width,height:1100});
+      for(const linked of [false,true]){
+        const row=await page.evaluate(async({width,linked})=>{
+          const root=document.getElementById('content'),html=document.documentElement;
+          html.className=(width>=700?'tablet-ui':'mobile-ui')+(linked?' setting-light-mode':' setting-dark-mode');
+          html.style.setProperty('--reader-user-size',linked?'41px':'13px');
+          root.innerHTML='<div data-reader-post="2"><span class="reader-clip-preview">'+
+            '<div class="prepared-video"><button class="prepared-video-play"><span>動画を再生</span></button>'+
+            '<a href="#source" class="prepared-video-source">動画URLを開く</a></div>'+
+            (linked?'<a href="#picture"><img></a>':'<img>')+'</span></div>';
+          const image=root.querySelector('img'),button=root.querySelector('button');
+          const canvas=document.createElement('canvas');canvas.width=canvas.height=500;
+          const ctx=canvas.getContext('2d');ctx.fillStyle='#777';ctx.fillRect(0,0,500,500);
+          ctx.fillStyle='#111';ctx.beginPath();ctx.arc(250,250,66,0,2*Math.PI);ctx.fill();
+          image.src=canvas.toDataURL();await image.decode();
+          const bounds=node=>node.getBoundingClientRect();
+          const center=r=>[r.left+r.width/2,r.top+r.height/2];
+          const point=(x,y)=>document.elementFromPoint(x,y);
+          const box=bounds(image),play=bounds(button),mark=bounds(button.querySelector('span'));
+          const link=root.querySelector('.prepared-video-source'),src=bounds(link);
+          const [cx,cy]=center(box),[px,py]=center(play),[mx,my]=center(mark);
+          const taps=[0,-.12,.12].map(f=>button.contains(point(cx,cy+f*Math.min(box.width,box.height))));
+          const outside=point(box.left+.12*box.width,cy)===image;
+          const target=point(...center(src));
+          const post=bounds(root.firstElementChild);
+          return {width,linked,image:[box.width,box.height],button:[play.width,play.height],
+            offset:Math.max(Math.abs(px-cx),Math.abs(py-cy),Math.abs(mx-cx),Math.abs(my-cy)),
+            centered:Math.abs(cx-center(post)[0]),taps,outside,source:link.contains(target),
+            fits:box.width>=Math.min(200,post.width)&&box.left>=0&&box.right<=width+1&&
+                 src.top>=box.bottom-1&&src.bottom<=post.bottom+1&&html.scrollWidth<=width+1};
+        },{width,linked});
+        rows.push(row);
+      }
+    }
+    assert.deepEqual(network,[]);
+    return rows;
+  }finally{await page.close()}
+}
+
+// Use the saved reader's real width reservation and glyph detection. The
+// reserved width can be smaller than both the screen and the decoded preview.
+async function preparedClipGeometry(browser){
+  const page=await browser.newPage({viewport:{width:834,height:1100},serviceWorkers:'block'});
+  const log={errors:[],external:0,attempts:[]},rows=[];
+  try{
+    await stub(page,{html:'<div data-reader-post="1">動画の位置を確認するための記事本文です。</div>',title},log);
+    await page.goto(server+'/reader.html?url='+encodeURIComponent(source)+'&rev=qa');
+    await page.locator('#content [data-reader-post]').first().waitFor({state:'visible',timeout:5000});
+    for(const width of [834,390,1024]){
+      await page.setViewportSize({width,height:1100});
+      rows.push(...await page.evaluate(async()=>{
+        const root=document.getElementById('content'),rows=[];
+        document.documentElement.className=innerWidth>=700?'tablet-ui':'mobile-ui';
+        const canvas=document.createElement('canvas');canvas.width=canvas.height=500;
+        const ctx=canvas.getContext('2d');ctx.fillStyle='#aaa';ctx.fillRect(0,0,500,500);
+        ctx.fillStyle='#202020';ctx.beginPath();ctx.arc(250,250,66,0,Math.PI*2);ctx.fill();
+        ctx.fillStyle='#fff';ctx.beginPath();ctx.moveTo(230,215);ctx.lineTo(300,250);ctx.lineTo(230,285);ctx.fill();
+        const glyph=canvas.toDataURL();
+        const cases=[['180x180',180],['320x320',320],['500x500',500],['680x680',680],
+                     ['900x900',900],['32768x32768',32768],['320x32769',0],['320px',0],['',0]];
+        for(const [size,limit] of cases)for(const linked of [false,true]){
+          root.innerHTML='<div data-reader-post="2"><div class="prepared-video" data-video-key="sample">'+
+            '<button class="prepared-video-play"><span>動画を再生</span></button>'+
+            '<a class="prepared-video-source" href="#source">動画URLを開く</a></div>'+
+            (linked?'<a href="#picture"><img></a>':'<img>')+'</div>';
+          const post=root.firstElementChild,img=post.querySelector('img'),card=post.firstElementChild;
+          img.dataset.originalSrc='/prepared/assets/'+'3'.repeat(64)+'.jpg';
+          if(size)img.dataset.preparedSize=size;
+          reserveReaderPhoto(img);
+          img.src=glyph;await img.decode();
+          pairReaderClip(card,{url:'https://i.imgur.com/movie.mp4'},{url:'https://inutomo11.com/archives/1.html'});
+          const button=card.querySelector('button'),source=card.querySelector('a');
+          const rect=el=>el.getBoundingClientRect(),photo=rect(img),play=rect(button),link=rect(source);
+          const x=photo.left+photo.width/2,y=photo.top+photo.height/2;
+          const hit=(x,y)=>document.elementFromPoint(x,y);
+          const postBox=rect(post);
+          rows.push({width:innerWidth,size,linked,paired:!!card.closest('.reader-clip-preview'),
+            expected:Math.min(limit||680,680,postBox.width),image:[photo.width,photo.height],
+            button:[play.width,play.height],offset:Math.max(Math.abs(x-(play.left+play.right)/2),
+              Math.abs(y-(play.top+play.bottom)/2),Math.abs(x-(postBox.left+postBox.right)/2)),
+            play:[-.12,0,.12].every(f=>button.contains(hit(x+f*photo.width,y))),
+            zoom:hit(photo.left+.1*photo.width,y)===img,
+            link:link.top>=photo.bottom-1&&source.contains(hit(link.left+link.width/2,link.top+link.height/2)),
+            fits:document.documentElement.scrollWidth<=innerWidth+1});
+        }
+        return rows;
+      }));
+    }
+    assert.deepEqual(log.errors,[]);assert.equal(log.external,0);
+    return rows;
+  }finally{await page.close()}
+}
+
+// A verified still may be the only local copy after an animation failed.
+// A retry must come from a tap. A different query, a successful warning,
+// or a local animation must retain its normal playback behavior.
+async function checkUnavailableGif(browser){
+  const page=await browser.newPage({viewport:{width:390,height:800},serviceWorkers:'block'});
+  const log={errors:[],external:0,attempts:[]},seen=[];
+  try{
+    const photo='/prepared/assets/'+'4'.repeat(64)+'.jpg',gif='/prepared/assets/'+'5'.repeat(64)+'.gif';
+    const uri='https://fixture.test/preview.gif?version=1';
+    const alternate=uri.replace('=1','=11'),next='https://fixture.test/ready.gif';
+    const still=(id,url,local='')=>'<div data-reader-post="'+id+'"><a href="'+url+'"><img id="retry-'+id+'" src="'+photo+
+      '" data-prepared-size="200x200" '+(local?'data-prepared-gif="'+local+'"':'')+'></a></div>';
+    const warnings=[{media_type:'gif',failed_url:uri,completed:false},
+      {media_type:'gif',failed_url:next,completed:true},{media_type:'image',failed_url:alternate,completed:false},null];
+    const html=still(1,uri)+still(2,alternate)+still(3,next)+still(4,uri,gif)+'<div>本文を保持</div>';
+    await stub(page,{title,html,warnings},log);
+    const data=await page.evaluate(()=>{
+      const c=document.createElement('canvas');c.width=c.height=200;
+      c.getContext('2d').fillRect(0,0,200,200);
+      return c.toDataURL().split(',')[1];
+    });
+    await page.route(/\/prepared\/assets\/|\/api\/mobile-image\?|^https:\/\/fixture\.test\//,async route=>{
+      const u=new URL(route.request().url());
+      if(u.origin==='https://fixture.test'){
+        seen.push({key:u.pathname,version:u.searchParams.get('version'),retry:u.searchParams.has('_gif_retry')});
+      }
+      return route.fulfill({body:Buffer.from(data,'base64'),contentType:'image/png'});
+    });
+    await page.goto(server+'/reader.html?url='+encodeURIComponent(source)+'&rev=qa');
+    await page.waitForFunction(()=>document.querySelectorAll('#content img[data-gif-controller-ready="1"]').length===4,null,{timeout:5000});
+    const img=page.locator('#retry-1');
+    const visit=async id=>{
+      await page.locator('#retry-'+id).evaluate(node=>node.scrollIntoView({block:'center',behavior:'instant'}));
+      await page.waitForFunction(i=>document.getElementById('retry-'+i).classList.contains('hover-gif-playing'),id,{timeout:3500});
+    };
+    await visit(2);await visit(3);await visit(4);
+    await img.evaluate(node=>node.scrollIntoView({block:'center',behavior:'instant'}));
+    await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+    const state=await img.evaluate(el=>[el.complete,el.naturalWidth,el.dataset.originalSrc,el.closest('a').href,
+      el.closest('.prepared-gif-shell').classList.contains('gif-manual'),el.src===new URL(el.dataset.preparedPoster,location.href).href]);
+    const before=[...seen];
+    await img.click({timeout:3000});
+    await page.waitForFunction(()=>document.querySelector('#retry-1').classList.contains('hover-gif-playing')||
+      document.getElementById('lightbox')?.hidden===false,null,{timeout:3500});
+    const restored=await img.evaluate(el=>[el.complete,el.naturalWidth,el.closest('a').href,
+      el.classList.contains('hover-gif-playing'),el.closest('.prepared-gif-shell').classList.contains('gif-manual')]);
+    assert.deepEqual(log.errors,[]);assert.equal(log.external,0);
+    return {photo,uri,before,seen,state,restored};
+  }finally{await page.close()}
+}
+
+// Both fixtures have the GIF extension. Only one has a second frame.
+// A publisher-provided "single frame" claim is intentionally wrong.
+async function singleFramePlayback(browser){
+  const page=await browser.newPage({viewport:{width:480,height:1080},serviceWorkers:'block'});
+  const log={errors:[],external:0,attempts:[]},item={title};
+  const header='474946383961f000a000800000000000ffffff';
+  const frame='21f904000a0000002c0000000001000100000202440100';
+  const single=Buffer.from(header+frame+'3b','hex');
+  const moving=Buffer.from(header+frame+frame.replace('440100','4c0100')+'3b','hex');
+  const paths=['6','7','8'].map((x,i)=>'/prepared/assets/'+x.repeat(64)+(i===2?'.png':'.gif'));
+  const direct=[];
+  try{
+    await stub(page,item,log);
+    await page.route(/\/prepared\/assets\/|\/api\/mobile-image\?/,async route=>{
+      const u=new URL(route.request().url()),local=u.searchParams.get('src')||u.pathname;
+      const i=paths.indexOf(local);
+      if(i<0)return route.abort();
+      if(u.pathname===local)direct.push(i);
+      return route.fulfill({body:[single,moving,image][i],contentType:i===2?'image/png':'image/gif'});
+    });
+    await page.goto(server+'/prepare.html?worker=1&url='+encodeURIComponent(source));
+    const result=await page.evaluate(async({source,title,paths})=>{
+      const store=prepareBlob;
+      try{
+        prepareBlob=async blob=>blob.type==='image/gif'?paths[1]:paths[2];
+        document.getElementById('content').innerHTML='<div data-reader-post="1">動かない画像と動く画像を別に保存します。'+
+          '<img src="'+paths[0]+'"><img src="'+paths[1]+'" data-prepared-single-frame="1"></div>';
+        const article=await prepareSnapshot({title,finalUrl:source});
+        const wrapper=document.createElement('template');wrapper.innerHTML=article.html;
+        return {html:article.html,flags:[...wrapper.content.querySelectorAll('img')].map(img=>[
+          img.dataset.preparedSingleFrame||'',img.dataset.preparedGif||'',img.getAttribute('src')])};
+      }finally{prepareBlob=store}
+    },{source,title,paths});
+    item.html=result.html;
+    direct.length=0;
+    await page.goto(server+'/reader.html?url='+encodeURIComponent(source)+'&rev=qa');
+    await page.waitForFunction(()=>{
+      const imgs=document.querySelectorAll('#content img');
+      return imgs.length===2&&[...imgs].every(img=>img.complete&&img.naturalWidth===240)&&
+             imgs[1].classList.contains('hover-gif-playing');
+    },null,{timeout:4500});
+    const live=await page.evaluate(()=>{
+      const rows=[...document.querySelectorAll('#content img')];
+      return rows.map(img=>[!!img.closest('.prepared-gif-shell'),img.naturalWidth,
+        img.naturalHeight,img.dataset.gifControllerReady||'']);
+    });
+    const beforeTap=direct.slice();
+    const first=page.locator('#content img').first();
+    await first.click({timeout:3000});
+    await page.waitForFunction(()=>!document.getElementById('lightbox').hidden,null,{timeout:3000});
+    // Opening the viewer and decoding its first image are separate tasks.
+    await page.waitForFunction(()=>{
+      const img=document.getElementById('lightboxImg');
+      return img.complete&&img.naturalWidth>0&&!img.hidden;
+    },null,{timeout:3000});
+    const zoom=await page.evaluate(()=>{
+      const img=document.getElementById('lightboxImg'),box=img.getBoundingClientRect();
+      return [img.naturalWidth,img.naturalHeight,box.width>0&&box.height>0,img.getAttribute('src')];
+    });
+    assert.deepEqual(log.errors,[]);assert.equal(log.external,0);
+    return {flags:result.flags,paths,live,zoom,beforeTap,direct};
+  }finally{await page.close()}
+}
+
 async function main(){
  const browser=await chromium.launch({headless:true,args:['--mute-audio']});
  const log={errors:[],external:0,attempts:[]};
@@ -3435,7 +3654,43 @@ async function main(){
     for(const sample of [r.three,r.two,r.split,r.inline,r.safe,r.author])assert.equal(sample.unchanged,true);
   }
   passed('PASS collapse only blank runs and preserve code and inserted text on the second layout');
-  assert.equal(completed.size,186,'article quality check count');
+  const previewRows=await clipGeometry(browser);
+  assert.equal(previewRows.length,24);
+  for(const row of previewRows){
+    assert.ok(row.image[0]>0&&Math.abs(row.image[0]-row.image[1])<=1,JSON.stringify(row));
+    assert.ok(row.image.every((n,i)=>Math.abs(n-row.button[i])<=1),JSON.stringify(row));
+    assert.ok(row.offset<=1&&row.centered<=1&&row.fits,JSON.stringify(row));
+  }
+  passed('PASS center the play control on the square movie still through tablet and phone rotations');
+  for(const row of previewRows){
+    assert.deepEqual(row.taps,[true,true,true],JSON.stringify(row));
+    assert.ok(row.outside&&row.source,JSON.stringify(row));
+  }
+  passed('PASS keep the play disc, image zoom and source link separately tappable at both font limits');
+  const sizedRows=await preparedClipGeometry(browser);
+  assert.equal(sizedRows.length,54);
+  for(const r of sizedRows){
+    assert.ok(r.paired&&r.play&&r.zoom&&r.link&&r.fits&&r.offset<=1,JSON.stringify(r));
+    assert.ok([...r.image,...r.button].every(n=>Math.abs(n-r.expected)<=1),JSON.stringify(r));
+  }
+  passed('PASS honor prepared photo sizes when centering video playback and keep malformed sizes bounded');
+  const retryGif=await checkUnavailableGif(browser);
+  assert.deepEqual(retryGif.state,[true,200,retryGif.photo,retryGif.uri,true,true]);
+  assert.ok(retryGif.before.some(x=>x.version==='11')&&retryGif.before.some(x=>x.key==='/ready.gif'));
+  assert.ok(!retryGif.before.some(x=>x.version==='1'));
+  passed('PASS a failed external GIF does not replace a saved still on scroll while other animations continue');
+  assert.deepEqual(retryGif.seen.filter(x=>x.version==='1'),[{key:'/preview.gif',version:'1',retry:true}]);
+  assert.deepEqual(retryGif.restored,[true,200,retryGif.uri,true,false]);
+  passed('PASS one deliberate GIF retry uses its exact query and leaves the original image link intact');
+  const stillGif=await singleFramePlayback(browser);
+  const [one,many,poster]=stillGif.paths;
+  assert.deepEqual(stillGif.flags,[['1','',one],['',many,poster]]);
+  passed('PASS use decoded frames instead of the GIF extension or a supplied playback hint');
+  assert.deepEqual(stillGif.live,[[false,240,160,''],[true,240,160,'1']]);
+  assert.deepEqual(stillGif.zoom,[240,160,true,one]);
+  assert.ok(stillGif.direct.includes(0)&&stillGif.direct.includes(1));
+  passed('PASS a one-frame GIF remains zoomable without a player beside a running animation');
+  assert.equal(completed.size,193,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }

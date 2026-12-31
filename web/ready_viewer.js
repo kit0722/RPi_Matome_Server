@@ -350,6 +350,12 @@ function watchGifFullVisibility(img, setPlaying, onDisconnect) {
   return {check:schedule,disconnect};
 }
 
+// Older archives have no frame classification. Preserve their playback
+// fallback, and always give a prepared animation priority over this hint.
+function readerSingleFrameGif(img,src){
+  return img.dataset.preparedSingleFrame==='1' && !img.dataset.preparedGif &&
+    /^\/prepared\/assets\/[a-f0-9]{64}\.gif$/i.test(src||'');
+}
 function directGifCandidate(img) {
   if (!img) return '';
   const values=[
@@ -385,12 +391,20 @@ function sameGifResource(a,b) {
   return !!a && !!b && norm(a)===norm(b);
 }
 
-function ensurePreparedGifPlayback(img) {
+function preparedPhoto(src){
+  return /^\/prepared\/assets\/[0-9a-f]{64}\.(?:jpe?g|png|webp|gif|avif|bmp|svg)$/i.test(src||'');
+}
+function ensurePreparedGifPlayback(img, failedGifs) {
   if(!img) return false;
+  let manualOnly=false;
+  if(readerSingleFrameGif(img,img.dataset.originalSrc||img.getAttribute('src')))return false;
   if(!img.dataset.preparedGif){
     const fallback=directGifCandidate(img);
     if(!fallback) return false;
     const poster=img.getAttribute('src')||img.currentSrc||'';
+    // A failed original is not part of the saved article. Keep its local
+    // poster while scrolling and let the reader explicitly retry that URL.
+    manualOnly=!!failedGifs?.has(fallback) && preparedPhoto(img.dataset.originalSrc);
     img.dataset.preparedGif=fallback;
     // v0.1.156: if the current <img src> is already the GIF itself, do not save
     // that same URL as a "poster". Safari may already have completed this image
@@ -401,11 +415,11 @@ function ensurePreparedGifPlayback(img) {
     img.dataset.gifFallbackDetected='1';
     console.info('GIF_FALLBACK_DETECTED',JSON.stringify({url:requestedUrl,gif:fallback,same_src:sameGifResource(poster,fallback)}));
   }
-  setupPreparedGifPlayback(img);
+  setupPreparedGifPlayback(img,manualOnly);
   return true;
 }
 
-function setupPreparedGifPlayback(img) {
+function setupPreparedGifPlayback(img,manualOnly=false) {
   if (!img || !img.dataset.preparedGif || img.dataset.gifControllerReady === '1') return;
   img.dataset.gifControllerReady = '1';
   const gifUrl = img.dataset.preparedGif;
@@ -419,6 +433,10 @@ function setupPreparedGifPlayback(img) {
     shell.className = 'prepared-gif-shell';
     img.parentNode?.insertBefore(shell, img);
     shell.appendChild(img);
+  }
+  if(manualOnly){
+    shell.classList.add('gif-manual');
+    img.title='静止画を保存済み・タップでGIFを再取得';
   }
   const loading = document.createElement('span');
   loading.className = 'prepared-gif-loading';
@@ -448,6 +466,7 @@ function setupPreparedGifPlayback(img) {
     img.classList.remove('hover-gif-playing');
     shell.classList.remove('gif-loading');
     if (!keepError) shell.classList.remove('gif-error');
+    if(manualOnly)shell.classList.add('gif-manual');
     if (posterUrl && img.getAttribute('src') !== posterUrl) img.setAttribute('src', posterUrl);
   };
   const fail = () => {
@@ -472,6 +491,7 @@ function setupPreparedGifPlayback(img) {
     mode = 'gif';
     setLoadingText('GIF読み込み中…');
     shell.classList.remove('gif-error');
+    shell.classList.remove('gif-manual');
     shell.classList.add('gif-loading');
     img.classList.remove('hover-gif-playing');
 
@@ -519,7 +539,7 @@ function setupPreparedGifPlayback(img) {
   watchGifFullVisibility(img, (auto, ratio) => {
     if(document.hidden){manual=false;setPoster(false);return;}
     if (ratio < 0.05) manual = false;
-    if (!document.hidden && (auto || manual)) {
+    if (!document.hidden && ((auto && !manualOnly) || manual)) {
       if (mode === 'poster') start(false);
     } else if (mode !== 'failed') {
       setPoster(false);
@@ -2698,13 +2718,23 @@ async function loadPreparedArticle() {
       videoObserver.observe(card);
     }
   }
+  // Match the complete failed URL, including its query. Never suppress a
+  // different variant or a real prepared GIF from the local archive.
+  const failedGifs=new Set();
+  if(Array.isArray(article.warnings)){
+    for(const warning of article.warnings){
+      if(warning?.media_type!=='gif'||warning.completed!==false)continue;
+      const url=readerFailedPhotoURL(warning.failed_url);
+      if(url)failedGifs.add(url);
+    }
+  }
   let imageIndex=0;
   for (const img of contentEl.querySelectorAll('img')) {
     img.decoding='async';
     if(img.classList.contains('reader-glyph')){img.loading='lazy';continue;}
     img.loading=(imageIndex++ < 2 ? 'eager' : 'lazy');
     if (img.closest('.youtube-inline-card,.prepared-video')) continue;
-    if (ensurePreparedGifPlayback(img)) {
+    if (ensurePreparedGifPlayback(img,failedGifs)) {
       // prepared GIF or display-time GIF fallback: setup already completed.
     } else {
       const original=img.dataset.originalSrc||img.getAttribute('src')||img.src;

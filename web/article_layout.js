@@ -2112,6 +2112,11 @@ function pairReaderClip(card,record,article){
     observed?.disconnect();
     const shell=card.ownerDocument.createElement('span');
     shell.className='reader-clip-preview';
+    // Share reserveReaderPhoto's responsive size without measuring the
+    // layout, overriding a small image or pinning it to one orientation.
+    if(image.dataset.preparedSize && image.style.getPropertyPriority('width')==='important'){
+      shell.style.width=image.style.width;
+    }
     card.before(shell);
     shell.append(card,photo);
     return true;
