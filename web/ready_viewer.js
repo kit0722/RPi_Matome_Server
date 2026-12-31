@@ -828,10 +828,12 @@ function normalizeReaderArticleSpacing(root){
   const flowSel='p,div,section,article,li,dd,dt,span,font';
 
   // Remove source-site vertical rhythm only from ordinary text containers.
+  const ordinary=[];
   for(const el of root.querySelectorAll(flowSel)){
-    if(el.matches(protectedSel)||el.closest(protectedSel))continue;
+    if(el.closest(protectedSel))continue;
     if(el.querySelector?.(mediaSel))continue;
-    el.classList.add('matome-normal-flow');
+    ordinary.push(el);
+    if(!el.classList.contains('matome-normal-flow'))el.classList.add('matome-normal-flow');
     // Avoid first-paint overhang from wide indentation inside a post.
     // Do not rewrite whitespace or apply break-all to ordinary Japanese.
     for(let node=el.firstChild;node;node=node.nextSibling){
@@ -850,30 +852,39 @@ function normalizeReaderArticleSpacing(root){
     if(!String(el.getAttribute('style')||'').trim())el.removeAttribute('style');
   }
 
-  // Drop spacer-only wrappers (including NBSP / zero-width-space / BR-only boxes).
-  for(const el of [...root.querySelectorAll(flowSel)].reverse()){
-    if(el.matches(protectedSel)||el.closest(protectedSel))continue;
-    const text=String(el.textContent||'').replace(/[\u00a0\u200b\ufeff]/g,' ').trim();
-    const hasMedia=!!el.querySelector(mediaSel);
-    if(!text&&!hasMedia&&!el.matches('[data-reader-post],[data-reader-head]')&&
+  // Removing an empty text wrapper cannot remove a protected media node.
+  // Reuse the candidates in child-first order instead of walking every
+  // protected comment, card and media subtree for a second time.
+  for(let i=ordinary.length-1;i>=0;i--){
+    const el=ordinary[i];
+    if(!String(el.textContent||'').replace(/[\u00a0\u200b\ufeff]/g,' ').trim()&&
+       !el.matches('[data-reader-post],[data-reader-head]')&&
        !el.querySelector('[data-reader-post],[data-reader-head]'))el.remove();
   }
 
-  const trimBreaks=parent=>{
-    if(!parent||parent.matches?.(protectedSel)||parent.closest?.(protectedSel))return;
-    const significant=()=>[...parent.childNodes].filter(n=>!(n.nodeType===Node.TEXT_NODE&&!String(n.nodeValue||'').replace(/[\u00a0\u200b\ufeff]/g,' ').trim()));
-    let nodes=significant();
-    while(nodes[0]?.nodeType===Node.ELEMENT_NODE&&nodes[0].tagName==='BR'){nodes[0].remove();nodes=significant();}
-    while(nodes.at(-1)?.nodeType===Node.ELEMENT_NODE&&nodes.at(-1).tagName==='BR'){nodes.at(-1).remove();nodes=significant();}
-    let prevBr=false;
-    for(const node of significant()){
-      const isBr=node.nodeType===Node.ELEMENT_NODE&&node.tagName==='BR';
-      if(isBr&&prevBr){node.remove();continue;}
-      prevBr=isBr;
+  // Only parents with a direct BR can change. Walk the child list once even
+  // on old snapshots with hundreds of leading or trailing blank lines.
+  const parents=new Set();
+  for(const br of root.querySelectorAll('br')){
+    const parent=br.parentNode;
+    if(parent===root||parent.matches?.('p,div,section,article,li,dd,dt,blockquote'))parents.add(parent);
+  }
+  for(const parent of parents){
+    if(parent.closest?.(protectedSel))continue;
+    let started=false,ending=null;
+    for(let node=parent.firstChild,next;node;node=next){
+      next=node.nextSibling;
+      if(node.nodeType===Node.TEXT_NODE&&!node.nodeValue.replace(/[\u00a0\u200b\ufeff]/g,' ').trim())continue;
+      if(node.nodeType===Node.ELEMENT_NODE&&node.tagName==='BR'){
+        if(!started||ending)node.remove();
+        else ending=node;
+      }else{
+        started=true;
+        ending=null;
+      }
     }
-  };
-  trimBreaks(root);
-  for(const parent of root.querySelectorAll('p,div,section,article,li,dd,dt,blockquote'))trimBreaks(parent);
+    ending?.remove();
+  }
 }
 
 // Japanese punctuation/AA can overhang a line even when its container fits.

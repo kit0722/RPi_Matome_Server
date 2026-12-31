@@ -1581,6 +1581,59 @@ function readerPhotoSource(img){
     img.getAttribute('data-original')||img.getAttribute('data-src')||img.getAttribute('data-lazy-src')||
     img.getAttribute('src')||img.currentSrc||'';
 }
+// A restored first reply can enclose the publisher's continuation. Its
+// inner post and outer wrapper have distinct owners, even for the same
+// image. Preserve the stored article and merge only the two known seams.
+function collapseFirstReplyPhotos(root,still){
+  const shellSelector='[data-raw-first-reply="1"][data-required-reply="1"]';
+  const excluded='figure,figcaption,blockquote,aside,button,[hidden],[aria-hidden="true"],[data-reader-head],'+
+    '.site-feedback-section,.site-feedback-card,.prepared-video,.youtube-inline-card,.x-static-card,.instagram-static-card';
+  function imageLink(img){
+    const a=img.parentElement;
+    if(!a?.matches('a[href][data-required-media="1"]')||a.childElementCount!==1||a.textContent.trim()||
+        a.matches('[id],[name],[role],[aria-label],[download],[class]')||
+        img.matches('[id],[title],[role],[aria-label],[class],[usemap],[srcset]')||
+        !/^(?:no title)?$/i.test(a.title.trim())||!/^(?:no title)?$/i.test(img.alt.trim()))return null;
+    return a;
+  }
+  function adjacent(shell,first,last,link,preview){
+    const walker=document.createTreeWalker(shell,NodeFilter.SHOW_ELEMENT|NodeFilter.SHOW_TEXT);
+    walker.currentNode=first;
+    let more=false;
+    for(let budget=32;budget>0;budget--){
+      const node=walker.nextNode();
+      if(!node)return false;
+      if(node===last)return preview||more;
+      if(node===link)continue;
+      if(node.nodeType===Node.TEXT_NODE){
+        if(node.data.trim())return false;
+      }else if(!more&&node.matches('a[name="more"]')&&node.attributes.length===1&&!node.hasChildNodes()){
+        more=true;
+      }else if(!node.matches('br,b,div,span')||node.attributes.length)return false;
+    }
+    return false;
+  }
+  for(const shell of root.querySelectorAll(shellSelector)){
+    const photos=shell.querySelectorAll('img');
+    for(let i=1;i<photos.length;i++){
+      const first=photos[i-1],last=photos[i];
+      if(!shell.contains(first)||!last.parentElement?.matches('a[data-required-media="1"]'))continue;
+      const key=still(first);
+      if(!key||key!==still(last)||readerMediaOwner(last)!==shell||
+          !readerMediaOwner(first)?.matches('[data-reader-post]')||first.closest(shellSelector)!==shell||
+          first.closest(excluded)||last.closest(excluded))continue;
+      const preview=first.matches('.direct-image-preview:not([id],[title],[role],[aria-label])')&&first.alt==='リンク先画像';
+      const a=preview?first.previousElementSibling:imageLink(first),b=imageLink(last);
+      if(!a||!b||!/^https?:\/\//i.test(b.getAttribute('href'))||a.getAttribute('href')!==b.getAttribute('href')||
+          (preview&&(!a.matches('a[data-direct-image-expanded="1"][data-required-media="1"]')||!a.textContent.trim()))||
+          !adjacent(shell,first,last,b,preview))continue;
+      // Leave both the source text and a photo link when a generated preview
+      // precedes the publisher image. Otherwise keep the original first link.
+      if(preview)first.remove();
+      else b.remove();
+    }
+  }
+}
 // A publisher may put the exact same still next to a generated card.
 // Compare the immutable file, not a resized thumbnail or the host name.
 // Keep every source link and never cross prose, captions or reply boundaries.
@@ -1599,6 +1652,7 @@ function collapseAdjacentPosters(root){
     const key=readerPhotoSource(img);
     return /^\/prepared\/assets\/[a-f0-9]{64}\.(?:jpe?g|png|webp)$/i.test(key)?key:'';
   }
+  collapseFirstReplyPhotos(root,still);
   function label(link,card){
     try{
       const u=new URL(link.getAttribute('href'));

@@ -242,6 +242,14 @@ body.embedded .content pre { white-space: pre-wrap; overflow-wrap: normal; word-
   font:600 13px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; text-align:center;
   pointer-events:none;
 }
+/* With a missing poster, switching src can leave the inline image at
+   zero height. Keep the loading target measurable until the GIF decodes,
+   otherwise the visibility observer repeatedly cancels its own request. */
+.prepared-gif-shell.gif-loading,
+.prepared-gif-shell.gif-error > img {
+  min-width: min(100%, 144px) !important;
+  min-height: 44px !important;
+}
 .prepared-gif-shell.gif-loading > .prepared-gif-loading { display:flex; }
 .prepared-gif-shell.gif-error > .prepared-gif-error { display:flex; background:rgba(0,0,0,.62); }
 .prepared-gif-spinner {

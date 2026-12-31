@@ -97,6 +97,52 @@ async function main(){
   assert.deepEqual(markers[4],[false,false,false,false,0]);
   assert.deepEqual(markers[5],[false,false,false,false,2]);
   passed('PASS formatted feedback and citations cannot supply either boundary of a bare reply');
+  const leadPhotos=await p.evaluate(()=>{
+    const asset='/prepared/assets/'+'a'.repeat(64)+'.jpg';
+    const href='https://fixture.test/original.jpg';
+    const link='<a data-required-media="1" href="'+href+'" rel="noopener">';
+    const photo='<img alt="no title" src="'+asset+'">';
+    const image=link+photo+'</a>';
+    const preview=link.replace('<a ','<a data-direct-image-expanded="1" ')+'<b>'+href+'</b><br></a>'+
+      '<img class="direct-image-preview" alt="リンク先画像" src="'+asset+'">';
+    const more='<a name="more"></a>';
+    function inspect(first,between=more,second=image){
+      const box=document.createElement('template');
+      box.innerHTML='<div data-raw-first-reply="1" data-required-reply="1"><div data-reader-head="1">1: 作者</div>'+
+        '<div><div data-reader-post="1"><span>本文'+first+'</span></div></div>\n<br>'+between+
+        '<div><div>'+second+'<br>末尾</div></div></div>';
+      const root=box.content;
+      const keep=()=>JSON.stringify([root.textContent,[...new Set([...root.querySelectorAll('a[href]')].map(x=>x.getAttribute('href')))],
+        root.querySelectorAll('a[name="more"]').length,root.querySelectorAll('[data-reader-post],.site-feedback-card').length]);
+      const prior=keep();
+      collapseAdjacentPosters(root);
+      const once=box.innerHTML;
+      collapseAdjacentPosters(root);
+      return [root.querySelectorAll('img').length,root.querySelectorAll('.direct-image-preview').length,
+        root.querySelectorAll('a[data-required-media="1"] > img').length,prior===keep()&&once===box.innerHTML];
+    }
+    return [inspect(preview,' '),inspect(image),[
+      inspect(image,''),inspect(image,'本文'+more),inspect(preview,'<span>図の説明</span>'),
+      inspect(image,more,'<div data-reader-post="1">'+image+'</div>'),
+      inspect(preview,'','<div class="site-feedback-card">'+image+'</div>'),
+      inspect(image,more,'<figure>'+image+'<figcaption>別の図</figcaption></figure>'),
+      inspect(image,more,image.replace(href,href+'?page=2')),
+      inspect(image,more,image.replace('a'.repeat(64),'b'.repeat(64))),
+      inspect(image,more,image.replace('no title','旅行の記録')),
+      inspect(preview,'',image.replace('<img ','<img data-prepared-gif="/saved/clip.gif" ')),
+      inspect(image,more,image.replace('<a ','<a id="source" ')),
+      inspect(image,more,image.replace('<img ','<img class="reader-glyph" ')),
+      inspect(image,more+'<a href="#jump"></a>'),inspect(image,more+'<button>拡大</button>'),
+      inspect(image,more,'<div hidden>'+image+'</div>')
+    ]];
+  });
+  assert.deepEqual(leadPhotos[0],[1,0,1,true]);
+  passed('PASS keep the source URL and original photo once across a restored preview boundary');
+  assert.deepEqual(leadPhotos[1],[1,0,1,true]);
+  passed('PASS keep the first photo and the article continuation anchor across a restored first reply');
+  assert.equal(leadPhotos[2].length,15);
+  for(const item of leadPhotos[2])assert.ok(item[0]===2&&item[3],JSON.stringify(item));
+  passed('PASS preserve separate replies, captions, media, links, controls and reader comments across photo boundaries');
   const compactNews=await p.evaluate(()=>{
     const address='https://news4vip.livedoor.biz/archives/91400201.html';
     const row=(n,text,num=n)=>'<div id="n'+n+'" data-res="'+num+'"><div><div>'+
@@ -3192,7 +3238,78 @@ async function main(){
     assert.equal(trace.external,0);assert.deepEqual(trace.errors,[]);
     passed('PASS reject changed same-revision cache entries and keep a verified offline response without downloading it again');
   }finally{await sealed.close()}
-  assert.equal(completed.size,174,'article quality check count');
+  const flowChecks=[];
+  for(const model of ['iPhone 13','iPad Pro 11']){
+    const scene=await browser.newPage({...devices[model],serviceWorkers:'block'});
+    const records={errors:[],external:0,attempts:[]};
+    scene.setDefaultTimeout(4800);
+    let hits=0;
+    try{
+      // Same two-colour GIF fixture as the gallery tests at 4 by 4 pixels.
+      const gif=Buffer.from('47494638396104000400800000ff552200447721ff0b4e45545343415045322e300301000000'+
+        '21f904000a0000002c000000000400040000020d0441100441100441100441100500'+
+        '21f904000a0000002c000000000400040000020d0cc3300cc3300cc3300cc33005003b','hex');
+      const src='/prepared/assets/'+'6'.repeat(64)+'.gif';
+      await stub(scene,{html:'<p>画像の動きを確認する記事です。</p>',title:'写真',complete:true},records,loopback);
+      await scene.route('**'+src,async r=>{
+        if(++hits>2)return r.fulfill({status:503,body:''});
+        await new Promise(resolve=>setTimeout(resolve,180));
+        return r.fulfill({body:gif,contentType:'image/gif'});
+      });
+      await scene.route('**/unavailable.webp',r=>r.fulfill({status:404,body:''}));
+      await scene.goto(atReader);
+      await scene.waitForSelector('#article:not([hidden]) #content');
+      const result=await scene.evaluate(async url=>{
+        const holder=document.createElement('div');
+        holder.style.cssText='position:fixed;left:15px;top:140px;width:165px;z-index:3';
+        document.body.append(holder);
+        const img=new Image();img.alt='写真';img.style.display='block';
+        img.src='/unavailable.webp';holder.append(img);
+        await img.decode().catch(()=>{});
+        const missing=img.complete&&img.naturalWidth===0;
+        img.dataset.preparedPoster='/unavailable.webp';
+        img.dataset.preparedGif=url;
+        setupPreparedGifPlayback(img);
+        const shell=img.closest('.prepared-gif-shell');
+        let zero=0,frames=0;
+        const t=performance.now();
+        while(performance.now()-t<680){
+          await new Promise(resolve=>requestAnimationFrame(resolve));
+          if(shell.classList.contains('gif-loading')){
+            frames++;
+            if(shell.getBoundingClientRect().height<1)zero++;
+          }
+        }
+        const running=img.complete&&img.naturalWidth===4&&img.classList.contains('hover-gif-playing');
+        holder.style.top='-900px';window.dispatchEvent(new Event('scroll'));
+        await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+        const idle=img.getAttribute('src')==='/unavailable.webp'&&!img.classList.contains('hover-gif-playing');
+        holder.remove();
+        const root=document.createElement('div');
+        const breaks='<br> \u200b<br>&nbsp;';
+        const keep='<pre><br>  あ<br><br></pre><div class="site-feedback-card"><br>そのまま<br></div>';
+        root.innerHTML=breaks.repeat(80)+'<div data-reader-head="1"></div><div data-reader-post="1">'+breaks+
+          '最初'+breaks+'次'+breaks+'</div><p>'+breaks+'</p>'+keep+breaks;
+        normalizeReaderArticleSpacing(root);
+        const post=root.querySelector('[data-reader-post]');
+        const flow=[root.querySelectorAll(':scope > br,p').length,root.querySelectorAll('[data-reader-head]').length,
+          post.querySelectorAll('br').length,post.textContent.replace(/[\s\u200b]+/g,''),root.innerHTML.includes(keep)];
+        const once=root.innerHTML;
+        normalizeReaderArticleSpacing(root);
+        return {zero,frames,missing,running,idle,flow,stable:root.innerHTML===once};
+      },src);
+      assert.deepEqual(records.errors,[]);assert.equal(records.external,0);
+      flowChecks.push({...result,hits});
+    }finally{await scene.close()}
+  }
+  assert.equal(flowChecks.length,2);
+  for(const r of flowChecks)assert.ok(r.missing&&r.frames>0&&r.zero===0);
+  passed('PASS keep a measurable GIF loading area even if the saved poster is missing');
+  for(const r of flowChecks)assert.ok(r.running&&r.hits===1&&r.idle);
+  passed('PASS a delayed GIF with a failed poster starts once on screen and stops off screen');
+  for(const r of flowChecks){assert.deepEqual(r.flow,[0,1,1,'最初次',true]);assert.equal(r.stable,true);}
+  passed('PASS normalize runs of blank lines once without altering protected comments, headers and preformatted text');
+  assert.equal(completed.size,180,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }
