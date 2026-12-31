@@ -1354,6 +1354,10 @@ function pauseThumbsForArticle(ms=1400) {
   thumbResumeTimer = setTimeout(pumpThumbs, ms + 30);
 }
 
+// Back off only for a confirmed 404 from the article lookup. Missing timing
+// information (e.g. a full buffer) cannot establish a new 404 on its own.
+const THUMB_LOOKUP_DELAYS = [1500, 1500, 3000, 6000, 8000, 8000, 8000, 8000, 8000, 8000];
+
 function makeThumb(item, index, generation) {
   const box = document.createElement("div");
   box.className = "thumbbox";
@@ -1362,10 +1366,12 @@ function makeThumb(item, index, generation) {
   ph.textContent = "画像";
   box.appendChild(ph);
   let finished = false, loading = false, startedAt = 0, retryTimer = 0;
+  let lookupRetries = 0, lastLookupMissing = false;
   const tryLocalThumb = () => {
     if (finished || loading || generation !== thumbGeneration) return;
     loading = true;
     if (!startedAt) startedAt = Date.now();
+    const mapped = String(item.thumb || "");
     // Return a promise so the six-worker queue limits actual image requests.
     return new Promise(resolve => {
       const img = new Image();
@@ -1375,24 +1381,43 @@ function makeThumb(item, index, generation) {
       // Detached lazy images may never start. Visibility is handled below.
       img.loading = "eager";
       let settled = false;
-      const complete = success => {
+      const complete = (success, missing = false) => {
         if (settled) return;
         settled = true;
         clearTimeout(timeout);
         loading = false;
         img.onload = img.onerror = null;
         if (generation === thumbGeneration) {
+          const remaining = 60000 - (Date.now() - startedAt);
           if (success) { finished = true; box.replaceChildren(img); }
-          else if (Date.now() - startedAt < 60000) {
+          else if (!mapped && item.thumb) {
+            // The map arrived while this request was in flight.
+            queueLoad();
+          } else if (remaining > 0 && !missing) {
             retryTimer = setTimeout(queueLoad, 1500);
+          } else if (remaining > 0 && lookupRetries < THUMB_LOOKUP_DELAYS.length) {
+            const delay = Math.min(THUMB_LOOKUP_DELAYS[lookupRetries++], Math.max(1500, remaining));
+            retryTimer = setTimeout(queueLoad, delay);
           } else ph.textContent = "画像なし";
         }
         resolve();
       };
       const timeout = setTimeout(() => { complete(false); img.src = ""; }, 8000);
       img.onload = () => complete(true);
-      img.onerror = () => complete(false);
-      const mapped = String(item.thumb || "");
+      const issuedAt = performance.now();
+      img.onerror = () => {
+        if (mapped) return complete(false);
+        // A local Pi can respond even when the browser reports no Internet.
+        try {
+          const entries = performance.getEntriesByName?.(img.src, "resource");
+          const entry = entries?.[entries.length - 1];
+          if (entry?.initiatorType === "img" && entry.startTime >= issuedAt &&
+              Number.isFinite(entry.responseStatus)) {
+            lastLookupMissing = entry.responseStatus === 404;
+          }
+        } catch { lastLookupMissing = false; }
+        complete(false, lastLookupMissing);
+      };
       img.src = mapped ? (window.MatomePi?.assetUrl?.(mapped) || mapped) :
         (window.MatomePi?.articleThumbUrl?.(item.link) || `/api/thumb?article=${encodeURIComponent(item.link)}`);
     });
