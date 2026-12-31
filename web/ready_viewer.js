@@ -110,14 +110,43 @@ function recordExtractFailure(url, error) {
   } catch {}
 }
 
-function saveReaderScroll() {
-  if (!requestedUrl) return;
-  sessionStorage.setItem(READER_SCROLL_KEY, String(scrollY));
+// Leaving the document can change the viewport and reflow earlier
+// paragraphs before pagehide. Remember the visible offset, without a DOM
+// walk or a storage write on scroll. A failed open has no position to save.
+let visibleReaderY=null;
+window.addEventListener('scroll',()=>{
+  if(!PREPARING&&!document.hidden&&!articleEl.hidden&&!readerBackInFlight)
+    visibleReaderY=scrollY;
+},{passive:true});
+function saveReaderScroll(event) {
+  if (!requestedUrl||PREPARING||articleEl.hidden) return;
+  if(event?.type!=='pagehide'||visibleReaderY===null)visibleReaderY=scrollY;
+  try{sessionStorage.setItem(READER_SCROLL_KEY, String(visibleReaderY))}catch{}
+}
+
+// Defer only the layout of an offscreen, structured comment list. Keep the
+// actual DOM, fragment links and search available from the first frame.
+// Saved offsets need real heights on the first layout, including on mobile.
+function sizeReaderFeedback(section){
+  if(section.childElementCount<256||!window.CSS?.supports('contain-intrinsic-block-size','auto 112px'))return;
+  const cards=section.querySelectorAll(':scope > .site-feedback-card').length;
+  if(cards<256)return;
+  let offset;
+  try{offset=Number(sessionStorage.getItem(READER_SCROLL_KEY)||0)}catch{return}
+  if(offset>0){
+    section.style.contentVisibility='visible';
+    return;
+  }
+  // "auto" retains the real height once the reader reaches the list.
+  // Estimate two lines, the byline and card margins before that point.
+  section.style.contentVisibility='auto';
+  section.style.containIntrinsicBlockSize='auto '+cards*112+'px';
 }
 
 function restoreReaderScroll() {
-  const y = Number(sessionStorage.getItem(READER_SCROLL_KEY) || "0");
-  if (!(y > 0)) return;
+  let y;
+  try{y=Number(sessionStorage.getItem(READER_SCROLL_KEY)||0)}catch{return}
+  if (!(y > 0)||!Number.isFinite(y)) return;
   const apply = () => scrollTo({top: y, behavior: "auto"});
   requestAnimationFrame(() => {
     apply();
@@ -2465,6 +2494,7 @@ async function loadPreparedArticle() {
   }
   if(feedback && article.comment_stats?.kind==='structured'){
     for(const old of contentEl.querySelectorAll('.site-feedback-section[data-reader-feedback="1"]'))old.remove();
+    if(!PREPARING)sizeReaderFeedback(feedback);
     contentEl.append(feedback);
   }
   describeUnreadableComments(contentEl,article.original_url||requestedUrl);

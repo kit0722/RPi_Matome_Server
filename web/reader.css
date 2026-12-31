@@ -72,7 +72,7 @@ h1 {
 .content p {
   margin: 0 0 .42em;
 }
-.content br + br {
+.content br.reader-extra-break {
   display: none;
 }
 .content blockquote {

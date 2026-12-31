@@ -106,6 +106,7 @@ async function loadPreparedArticle() {
         ? null : (e=>{e.preventDefault();openLightbox(img.src);});
     }
   }
+  markReaderBlankLines(contentEl);
   loadingEl.hidden=true;articleEl.hidden=false;applyReaderFont(localStorage.getItem(readerFontKey())||16,false);restoreReaderScroll();
   // Keep lazy media of the currently open article safe if it moves outside the latest 500.
   setInterval(()=>{if(!document.hidden)fetch('/api/ready-lease?url='+encodeURIComponent(requestedUrl),{cache:'no-store'}).catch(()=>{});},60000);

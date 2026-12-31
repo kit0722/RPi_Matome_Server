@@ -2045,7 +2045,7 @@ function publisherLink(raw,site,base) {
 function listingTime(value) {
   // Home-page text has no zone. All supported local dates here are JST.
   // Refuse partial dates and rollover, even when Date.parse accepts them.
-  const s=cleanText(value);
+  const s=cleanText(value).replace(/\u3000/g,' ');
   const m=s.match(/(?:^|[^\d])(20\d{2})(?:年|[-/.])\s*(\d{1,2})(?:月|[-/.])\s*(\d{1,2})日?(?:\([日月火水木金土]\))?(?:[ T]+|(?<=日))(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?(?![\d:])/);
   if(!m)return NaN;
   const [year,month,day,hour,minute,second]=m.slice(1,7).map(n=>Number(n||0));
@@ -2054,11 +2054,141 @@ function listingTime(value) {
   const pad=n=>String(n).padStart(2,'0');
   return Date.parse(year+'-'+pad(month)+'-'+pad(day)+'T'+pad(hour)+':'+pad(minute)+':'+pad(second)+(m[7]||'+09:00'));
 }
+// Only pair title and publication time in the publisher's own index card.
+// A date printed inside a quoted post, ranking, excerpt or comment is not
+// the publication date. Keep the generic parser for other site templates.
+function publisherCardLayout(site){
+  const host=site.hostname.replace(/^www\./,'');
+  switch(host){
+    case 'alfalfalfa.com':
+      return ['article.main_article_continue','.main_article_title > a[href] > h2',null];
+    case 'news4vip.livedoor.biz':
+      return ['div.ently_outline',':scope > h2.ently_title > a[href]',null];
+    case 'goldennews.blog.jp':
+      return ['div.article','.article-title > a[href]:not(.twitter-share-button)',null];
+    case 'fesoku.net':
+      return ['div.recent_article','.recent_article-r > h2 > a[href]',null];
+    case 'gossip1.net':
+      return ['article.entry','h2.entry__title > a[href]',null];
+    case 'digital-thread.com':
+      return ['.article-outer.hentry','.article-header .article-title > a[href]',null];
+    case 'iphone-mania.jp':
+      return ['li.p-postList__item','.p-postList__link .p-postList__title','.p-postList__link .p-postList__meta time.c-postTimes__posted'];
+    case 'blog.esuteru.com':
+    case 'otakomu.jp':
+      return ['article.articleBottom','h2.articleBottom-title > a.articleBottom-title-link[href]','.articleBottom-main-date > .articleBottom-date'];
+    case 'vippers.jp':
+      return ['.article-wrapper > .article2',':scope > a[href] > h2.article-text',':scope > a[href] > time.article-time[datetime]'];
+    case 'burusoku-vip.com':
+      return ['div.top_cnt1-4,div.top_cnt5',':scope > h2 > a[href]',':scope > abbr[title]'];
+    case 'hamusoku.com':
+    case 'honwaka2ch.livedoor.biz':
+      return ['.article-outer.hentry','.article-header .article-title > a[href]:not(.twitter-share-button)',
+        ':scope > .article-outer-2 > .article-outer-3 > :is(.article-inner,.article-body) > .article-footer > ul.article-post > li.article-date-outer > abbr.updated[title]'];
+    case 'blog.livedoor.jp':
+      if(site.pathname==='/kinisoku/')return ['div.section',':scope > h1 > a[href]',':scope > ul.info > li.info_time'];
+      break;
+    case 'michaelsan.livedoor.biz':
+      return ['div.blogbody',':scope > h3.title > a[href]',':scope > .posted > a.aposted'];
+    case 'matometanews.com':
+      return ['div.fullbody > div.blogbody',':scope > .titlebody > h2.title > a[href]',':scope > .posted'];
+    case 'usi32.com':
+      return ['.articles-body-innner','.recent_article-r > h2 > a[href]','.recent_article-r .rparts > .article-date'];
+    case 'rabitsokuhou.2chblog.jp':
+      return ['div.entry',':scope > h2 > a[href]',':scope > ul.postmeta > li.meta-time'];
+    case 'kyousoku.net':
+      return ['.article-outer','.article-title-outer > h2.article-title > a[href]','.article-title-outer > ol > li.date > abbr[title]'];
+    case 'world-fusigi.net':
+      return ['.article_list_box','.article_list_title > h1 > a[href]','.article_list_title > ul > li:first-child'];
+    case 'news30over.com':
+      return ['div.entryList',':scope > h2 > a[href]',':scope > ul.entryHeader > li.entryDate'];
+  }
+}
+// Some index cards show only a day. Pair their visible heading with the
+// publisher's explicit metadata for that same permalink. These detached
+// nodes are never mounted, evaluated or allowed to request external data.
+function listingPermalinkTimes(root,site,base){
+  const times=new Map();
+  function record(url,date){
+    const key=publisherLink(url,site,base);
+    if(!key)return;
+    const at=listingTime(date);
+    times.set(key,times.has(key)&&times.get(key)!==at?NaN:at);
+  }
+  if(site.hostname==='gossip1.net'){
+    const notes=document.createTreeWalker(root,NodeFilter.SHOW_COMMENT);
+    while(notes.nextNode()){
+      const s=notes.currentNode.data;
+      if(s.length>16384||!/^\s*<rdf:RDF\s/.test(s))continue;
+      const entry=s.match(/<rdf:Description\s+([^<>]+)\/>/);
+      if(!entry||s.indexOf('<rdf:Description')!==s.lastIndexOf('<rdf:Description'))continue;
+      const url=entry[1].match(/\brdf:about="([^"]+)"/)?.[1];
+      const id=entry[1].match(/\bdc:identifier="([^"]+)"/)?.[1];
+      const date=entry[1].match(/\bdc:date="(20\d\d-\d\d-\d\dT\d\d:\d\d:\d\d\+09:00)"/)?.[1];
+      if(url&&url===id&&date)record(url,date);
+    }
+  }else{
+    for(const node of root.querySelectorAll('script:not([src])')){
+      if(node.closest('blockquote,.entry-content,.article-body,.post-content,.comment-body,.ranking,.ad,.sponsored'))continue;
+      const s=node.textContent;
+      if(s.length>8192||!s.includes('ld_blog_vars.articles.push('))continue;
+      const row=s.match(/^\s*(?:<!--\s*)?if\s*\(ld_blog_vars\)\s*\{\s*ld_blog_vars\.articles\.push\(\{\s*id\s*:\s*'(\d+)',\s*permalink\s*:\s*'(https?:\/\/[^'\s<>]+)',/);
+      const end=s.match(/\],\s*date\s*:\s*'(20\d\d-\d\d-\d\d \d\d:\d\d:\d\d)'\s*\}\);\s*\}\s*(?:\/\/-->)?\s*$/);
+      if(!row||!end||!row[2].endsWith('/'+row[1]+'.html'))continue;
+      if(s.indexOf('ld_blog_vars.articles.push(')!==s.lastIndexOf('ld_blog_vars.articles.push('))continue;
+      record(row[2],end[1]);
+    }
+  }
+  return times;
+}
+function listingCardTime(el,layout,own,link,site,base,days){
+  const stamps=[...el.querySelectorAll(layout[2])].filter(own).filter(stamp=>
+    site.hostname!=='michaelsan.livedoor.biz'||/^\d{1,2}:\d{2}$/.test(cleanText(stamp.textContent)));
+  if(stamps.length!==1)return NaN;
+  const stamp=stamps[0];
+  if(stamp.closest('blockquote,.comment-body,.post-content,.related,.related-posts,.ranking,.sponsored,.ad,nav,[hidden],[aria-hidden="true"]'))return NaN;
+  // These two publishers put the header or footer inside .article-body.
+  // The selectors above bind the stamp to their specific metadata list.
+  if(stamp.closest('.article-body,.entry-content')&&
+     !['kyousoku.net','honwaka2ch.livedoor.biz'].includes(site.hostname))return NaN;
+  const owner=stamp.closest('a[href]');
+  if(owner&&publisherLink(owner.getAttribute('href'),site,base)!==link)return NaN;
+  const raw=stamp.getAttribute('datetime')||stamp.getAttribute('title')||stamp.textContent;
+  // This time element stores just the day in datetime and the complete
+  // local time in its label. Require both days to agree.
+  if(stamp.matches('time.c-postTimes__posted')&&/^20\d\d-\d\d-\d\d$/.test(raw)){
+    const at=listingTime(stamp.textContent);
+    if(!Number.isFinite(at)||new Date(at+9*3600000).toISOString().slice(0,10)!==raw)return NaN;
+    return at;
+  }
+  if(site.hostname==='world-fusigi.net')return listingTime(raw.replace(/日：(?=\d{1,2}:)/,'日 '));
+  if(site.hostname==='matometanews.com'){
+    const header=el.parentElement.previousElementSibling;
+    if(!header?.matches('.datetop'))return NaN;
+    const date=cleanText(el.parentElement.querySelector(':scope > .datebody > .date')?.textContent);
+    const clock=[...stamp.childNodes].filter(n=>n.nodeType===3).map(n=>n.data).join(' ').trim().replace(/^[|│\s]+|│$/g,'').trim();
+    if(!/^20\d{2}年\d{1,2}月\d{1,2}日$/.test(date)||!/^\d{1,2}:\d{2}$/.test(clock))return NaN;
+    return listingTime(date+' '+clock);
+  }
+  if(site.hostname==='michaelsan.livedoor.biz'){
+    // Only a sibling day heading starts a group. If the clock increases
+    // across a missing midnight separator, stop using that day.
+    const group=days.get(el.parentElement);
+    if(!group||!/^\d{1,2}:\d{2}$/.test(cleanText(raw)))return NaN;
+    const value=listingTime(group.date+' '+cleanText(raw));
+    if(!Number.isFinite(value)||value>group.last){days.delete(el.parentElement);return NaN}
+    group.last=value;
+    return value;
+  }
+  return listingTime(raw);
+}
 function parsePublisherListing(html,cfg,finalUrl,now=Date.now()) {
   if(!html||html.length>3000000)return [];
   const site=publisherHome(cfg);
   const template=document.createElement('template');
   template.innerHTML=html; // keep remote media, frames and custom elements inert
+  const layout=publisherCardLayout(site);
+  const indexed=layout?.[2]===null?listingPermalinkTimes(template.content,site,finalUrl):null;
   const roots='article,.article-outer,.hentry,.index_article,.blogbody2,.article-list-main,.aj-news-item';
   const titles='h1 a[href],h2 a[href],h3 a[href],.article-title a[href],.article-title-outer>a[href],.postTitle>a[href],.aj-news-title a[href]';
   const dates='time[datetime],abbr.updated[title],.article-date-outer,.article-date,.date-data,time,.posted1,.posted3';
@@ -2066,10 +2196,20 @@ function parsePublisherListing(html,cfg,finalUrl,now=Date.now()) {
   // Itainews groups multiple items beneath one calendar date. Never take
   // the timestamps printed inside the thread as publication time.
   let groupDay='',lastPosted=Infinity;
-  for(const el of template.content.querySelectorAll(roots)){
+  const boxes=layout?roots+','+layout[0]:roots;
+  const groups=site.hostname==='michaelsan.livedoor.biz',days=new Map();
+  for(const el of template.content.querySelectorAll(groups?boxes+',h2.date':boxes)){
     if(items.length>=60)break;
     if(el.closest('nav,.widget,.widget-sidebar,.ranking,.related-posts,.popularArticlesWithImage,.ad,.sponsored,[hidden],[aria-hidden="true"]'))continue;
-    const own=n=>n.closest(roots)===el&&!n.closest('.comment-body,.article-body-more,.popular,.related,.widget,nav');
+    if(groups&&el.matches('h2.date')){
+      const date=cleanText(el.textContent);
+      if(/^20\d{2}年\d{1,2}月\d{1,2}日$/.test(date))days.set(el.parentElement,{date,last:Infinity});
+      else days.delete(el.parentElement);
+      continue;
+    }
+    const card=layout&&el.matches(layout[0]);
+    const own=n=>n.closest(boxes)===el&&!n.closest('.comment-body,.article-body-more,.popular,.related,.widget,nav')&&
+      (!card||!n.closest('blockquote,.ranking,.sponsored,.ad,.related-posts,[hidden],[aria-hidden="true"]'));
     const datedGroup=site.hostname==='itainews.com'&&el.matches('.hentry');
     if(datedGroup){
       const stamp=[...el.querySelectorAll('.datebody abbr.updated[title],.datetop abbr.updated[title]')].find(own);
@@ -2079,14 +2219,16 @@ function parsePublisherListing(html,cfg,finalUrl,now=Date.now()) {
         lastPosted=listingTime(stamp.title);
       }
     }
-    const headings=[...el.querySelectorAll(titles)].filter(own);
+    const headings=[...el.querySelectorAll(card?layout[1]:titles)].filter(own);
     if(headings.length!==1)continue;
-    const a=headings[0], title=cleanText(a.textContent);
+    const a=headings[0].closest('a[href]'), title=cleanText(headings[0].textContent);
+    if(!a||!el.contains(a))continue;
     if(!looksLikeArticleTitle(title))continue;
     const link=publisherLink(a.getAttribute('href'),site,finalUrl);
     if(!link||seen.has(link))continue;
     let timestamp=NaN;
-    for(const node of el.querySelectorAll(dates)){
+    if(card)timestamp=indexed?indexed.get(link):listingCardTime(el,layout,own,link,site,finalUrl,days);
+    if(!card)for(const node of el.querySelectorAll(dates)){
       if(!own(node)||node.closest('.article-body,.entry-content,.post-content')&&!node.closest('.post-cate'))continue;
       timestamp=listingTime(node.getAttribute('datetime')||node.getAttribute('title')||node.textContent);
       if(Number.isFinite(timestamp))break;

@@ -92,6 +92,98 @@ const assert=require('node:assert/strict'),path=require('node:path');
   });
   assert.deepEqual(coverage,['/kinisoku/archives/100.html','/kinisoku/archives/101.html']);
   console.log('PASS feed boundaries, host and blog isolation, stale and future dates');
+  // The publisher may wrap the heading in a link, append social links or
+  // omit the clock on the card. A date inside a reply is never a fallback.
+  const cards=await page.evaluate(()=>{
+    const title='冬休みの図書館で見つけた新しい本';
+    const now=Date.parse('2026-12-31T16:00:00+09:00');
+    const iso='2026-12-31T12:34:00+09:00',date='2026年12月31日',clock='12:34';
+    const stamp=date+' '+clock;
+    const run=(id,html)=>{
+      const cfg=HIGH_UPDATE_FEEDS[id-1],base=publisherHome(cfg);
+      return parsePublisherListing(html,cfg,base.href,now);
+    };
+    const visited=[],invalid=[];
+    const sample=(id,render,path='archives/812345.html',metadata=null)=>{
+      const root=publisherHome(HIGH_UPDATE_FEEDS[id-1]),url=new URL(path,root).href;
+      const deco='<div class="comment-body"><time datetime="2026-12-31T15:59:00+09:00"></time></div>';
+      const card=render(url,title),meta=metadata?.(url)||'';
+      const items=run(id,deco+meta+card+card);
+      visited.push([id,items.length,items[0]?.link===(id===3?root.origin+'/apple-812345':url),items[0]?.title===title,items[0]?.time]);
+      const wrapper='<div class="ranking">'+card+'</div><nav>'+card+'</nav><div hidden>'+card+'</div>';
+      invalid.push([id,run(id,meta+wrapper).length,run(id,meta+render(url,'【広告】'+title)).length,
+        run(id,meta+render('https://outside.test/archives/812345.html',title)).length]);
+      return {url,meta,card};
+    };
+    const anchor=(url,text)=>'<a href="'+url+'">'+text+'</a>';
+    const compact=(u,t)=>'<article class="articleBottom"><h2 class="articleBottom-title">'+
+      '<a class="articleBottom-title-link" href="'+u+'">'+t+'</a></h2>'+
+      '<ul class="articleBottom-main-date"><li class="articleBottom-date">2026.12.31 12:34</li></ul></article>';
+    const footer=(kind,u,t)=>'<div class="article-outer hentry"><div class="article-outer-2"><div class="article-outer-3">'+
+      '<div class="article-header"><h2 class="article-title">'+anchor(u,t)+
+      '<a class="twitter-share-button" href="https://example.test/share">共有</a></h2></div>'+
+      '<div class="'+kind+'"><div class="article-footer"><ul class="article-post">'+
+      '<li class="article-date-outer"><abbr class="updated" title="'+iso+'">'+date+'</abbr></li></ul></div></div></div></div></div>';
+    const mania=sample(3,(u,t)=>'<li class="p-postList__item"><a class="p-postList__link" href="'+u+'">'+
+      '<h2 class="p-postList__title">'+t+'</h2><div>概要と分類を含めない</div><div class="p-postList__meta">'+
+      '<time class="c-postTimes__posted" datetime="2026-12-31">'+stamp+'</time></div></a></li>','apple-812345/');
+    sample(9,compact);sample(36,compact);
+    const vip=sample(10,(u,t)=>'<div class="article-wrapper"><div class="article2">'+
+      anchor(u,'<time class="article-time" datetime="'+iso+'">'+date+'</time>')+
+      anchor(u,'<h2 class="article-text">'+t+'</h2><div>続き</div>')+'</div></div>');
+    sample(11,(u,t)=>'<div class="top_cnt5"><abbr title="'+iso+'"></abbr><h2>'+anchor(u,t)+'</h2></div>');
+    sample(14,(u,t)=>footer('article-inner',u,t));
+    sample(65,(u,t)=>footer('article-body entry-content',u,t));
+    sample(17,(u,t)=>'<div class="section"><h1>'+anchor(u,t)+'</h1><ul class="info"><li class="info_time">'+stamp+'</li></ul></div>');
+    sample(25,(u,t)=>'<div class="articles-body-innner"><div class="recent_article-r"><h2>'+anchor(u,t)+
+      '</h2><div class="rparts"><div class="article-date">'+stamp+'</div></div></div></div>');
+    sample(30,(u,t)=>'<div class="entry"><h2>'+anchor(u,t)+'</h2><ul class="postmeta"><li class="meta-time">'+date+'　12:34　｜</li></ul></div>');
+    sample(37,(u,t)=>'<div class="article-outer"><div class="article-body"><div class="article-title-outer">'+
+      '<h2 class="article-title">'+anchor(u,t)+'</h2><ol><li class="date"><abbr title="'+iso+'">'+date+'</abbr></li></ol></div></div></div>');
+    sample(39,(u,t)=>'<div class="article_list_box"><div class="article_list_title"><h1>'+anchor(u,t)+
+      '</h1><ul><li>'+date+'：12:34</li><li>2026/12/31 13:00</li></ul></div></div>');
+    sample(56,(u,t)=>'<div class="entryList"><h2>'+anchor(u,t)+'</h2><ul class="entryHeader"><li class="entryDate">'+stamp+'</li></ul></div>');
+    const dated=(u,t)=>'<div class="blogbody"><h3 class="title">'+anchor(u,t)+'</h3><div class="posted">'+
+      '<a class="aposted" href="'+u+'">12:34</a><a class="aposted" href="'+u+'#comments">コメント(7)</a></div></div>';
+    const group=sample(19,(u,t)=>'<h2 class="date">'+date+'</h2>'+dated(u,t));
+    sample(27,(u,t)=>'<div class="datetop"></div><div class="fullbody"><div class="datebody"><div class="date">'+date+'</div></div>'+
+      '<div class="blogbody"><div class="titlebody"><h2 class="title">'+anchor(u,t)+'</h2></div>'+
+      '<div class="posted">'+anchor('archives/cat_1.html','話題')+' | │12:34│'+anchor(u+'#comments','123')+'</div></div></div>');
+    const index=u=>"<script>if (ld_blog_vars) { ld_blog_vars.articles.push({ id : '812345', permalink : '"+u+
+      "', title : '見出しは表示欄から取得', categories : [ { id:'1', name:'記事', permalink:'https://example.test/' } ], date : '2026-12-31 12:34:00' }); }</script>";
+    sample(5,(u,t)=>'<article class="main_article_continue"><div class="main_article_title">'+
+      anchor(u,'<h2>'+t+'</h2>')+'</div></article>','articles/812345.html',index);
+    const legacy=sample(6,(u,t)=>'<div class="ently_outline"><h2 class="ently_title">'+anchor(u,t)+
+      '</h2><div class="by"><time>2026/12/31 15:59:00</time></div></div>',undefined,index);
+    sample(18,(u,t)=>'<div class="article"><div class="article-title">'+anchor(u,t)+'</div></div>',undefined,index);
+    sample(21,(u,t)=>'<div class="recent_article"><div class="recent_article-r"><h2>'+anchor(u,t)+'</h2></div></div>',undefined,index);
+    sample(64,(u,t)=>'<div class="article-outer hentry"><div class="article-header"><h2 class="article-title">'+anchor(u,t)+'</h2></div></div>',undefined,index);
+    const blog=sample(46,(u,t)=>'<article class="entry"><h2 class="entry__title">'+anchor(u,t)+'</h2></article>',
+      'article/812345.html',u=>'<!--<rdf:RDF xmlns:rdf="urn:test"><rdf:Description rdf:about="'+u+
+        '" dc:identifier="'+u+'" dc:date="'+iso+'" /></rdf:RDF>-->');
+    const split=run(19,group.card+dated('archives/812346.html',title).replace('12:34','23:45')+
+      dated('archives/812347.html',title).replace('12:34','08:00'));
+    const errors=[
+      run(3,mania.card.replace('datetime="2026-12-31"','datetime="2026-12-29"')),
+      run(10,vip.card.replace(vip.url,'archives/812346.html')),
+      run(19,dated('archives/812347.html',title)),
+      run(6,legacy.card),run(6,legacy.meta.replace("id : '812345'","id : '812346'")+legacy.card),
+      run(6,legacy.meta+legacy.meta.replace('12:34','12:35')+legacy.card),
+      run(6,legacy.meta.replace('12:34','25:59')+legacy.card),
+      run(6,'<blockquote>'+legacy.meta+'</blockquote>'+legacy.card),
+      run(6,legacy.meta.replace('ld_blog_vars.articles.push','other.articles.push')+legacy.card),
+      run(46,blog.meta.replace(blog.url,'http://gossip1.net/article/812346.html')+blog.card)
+    ];
+    return {visited,invalid,errors:errors.map(a=>a.length),group:split.map(x=>x.time)};
+  });
+  assert.equal(new Set(cards.visited.map(v=>v[0])).size,21);
+  for(const [id,...fields] of cards.visited)assert.deepEqual(fields,[1,true,true,'12:34'],'title and time '+id);
+  console.log('PASS 21 publisher layouts with exact visible title and matching publication time');
+  for(const [id,...fields] of cards.invalid)assert.deepEqual(fields,[0,0,0],'publisher boundaries '+id);
+  console.log('PASS 21 publisher cards ignore paid titles, hidden cards, rankings and offsite links');
+  assert.deepEqual(cards.errors,Array(10).fill(0));
+  assert.deepEqual(cards.group,['12:34']);
+  console.log('PASS reject ambiguous or unpaired metadata, reply timestamps and clock rollover');
   const cycle=await page.evaluate(async()=>{
     // Exercise the actual task scheduler. These stubs consume no request slots outside the fixture.
     let requested=[],inFlight=0,busy=0,peak=0;

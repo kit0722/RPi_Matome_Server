@@ -9882,6 +9882,7 @@ async function extractArticle() {
   } catch {}
   if (isUshi32Url(finalUrl)) { try { ensureUshi32LeadImage(contentEl, doc, finalUrl, title); } catch {} }
   loadingEl.hidden = true;
+  if(!PREPARING)markReaderBlankLines(contentEl);
   articleEl.hidden = false;
   restoreReaderScroll();
 
@@ -10035,6 +10036,7 @@ async function extractArticle() {
   if(!PREPARING)appendReaderFeedback(contentEl,feedbackPages);
   if (PREPARING) return await prepareSnapshot({title,finalUrl,date,quoteWarnings,feedbackPages,threadRecords,forumRef,structured:!!structured,jinPostIds,newsPostIds:quotedNews?.ids,kanasoku,
     thumb:metaContent(doc,['meta[property="og:image"]','meta[name="twitter:image"]'])});
+  if(!PREPARING)markReaderBlankLines(contentEl);
   initHoverGifs(contentEl);
   for (const img of contentEl.querySelectorAll("img")) {
     img.onclick = (e) => {

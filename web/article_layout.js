@@ -1,5 +1,17 @@
 // Shared by the Pi snapshot viewer and archived HTML, including pre-update caches.
 'use strict';
+// Adjacent-element selectors ignore intervening text. Mark only actual
+// spacer runs, including old inline wrappers that survive block cleanup.
+function markReaderBlankLines(root){
+  for(const br of root.querySelectorAll('br + br,br.reader-extra-break')){
+    let prior=br.previousSibling;
+    while(prior&&(prior.nodeType===Node.COMMENT_NODE ||
+      (prior.nodeType===Node.TEXT_NODE&&!/[^\s\u200b\ufeff]/u.test(prior.data))))prior=prior.previousSibling;
+    const spacer=prior?.nodeName==='BR'&&!br.closest('pre,code');
+    br.classList.toggle('reader-extra-break',spacer);
+  }
+}
+
 // Resolve references only within their own stream. The same number can occur
 // in a forum post and a reader comment, or on two continuation pages.
 function formatPreparedReplies(root){
@@ -68,6 +80,7 @@ function formatPreparedReplies(root){
       if(last){fragment.append(n.data.slice(last));n.replaceWith(fragment);}
     }
   }
+  markReaderBlankLines(root);
 }
 
 // Saved articles may carry inline foregrounds (including <font color>).

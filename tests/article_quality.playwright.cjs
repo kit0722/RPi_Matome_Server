@@ -2908,6 +2908,53 @@ async function main(){
   assert.ok(census[2]>0&&census[2]<4500,'first paint with 15000 comments exceeded display deadline');
   await longList.close();
   passed('PASS timely opening and end of 15000 ordered comments with all names and bodies intact');
+  // Scroll through a structured list beyond a long first screen, then
+  // reopen at an interior card. Every comment must remain addressable.
+  for(const profile of ['iPhone 13','iPad Pro 11']){
+    const screen=await browser.newPage({...devices[profile],serviceWorkers:'block'});
+    const size=320;
+    const intro=Array.from({length:40},(_,i)=>'<p data-reader-post="1">'+('今日は図書館で本を読みました。'.repeat(12))+(i+1)+'</p>').join('');
+    await stub(screen,{...article,comment_stats:{kind:'structured',expected:size,verified:size,appended:size,final:size},
+      html:intro+'<section class="site-feedback-section" data-reader-feedback="1"><div class="site-feedback-heading">コメント</div>'+
+        rows.slice(0,size).join('')+'</section>',videos:[]},log);
+    const addr=server+'/reader.html?url='+encodeURIComponent(source)+'&rev=long';
+    const open=async()=>{
+      await screen.goto(addr,{waitUntil:'domcontentloaded'});
+      await screen.waitForFunction(n=>!document.querySelector('#article').hidden&&
+        document.querySelectorAll('#content .site-feedback-body').length===n,size,{polling:'raf',timeout:5000});
+    };
+    await open();
+    const first=await screen.evaluate(async()=>{
+      const section=document.querySelector('#content .site-feedback-section');
+      const style=getComputedStyle(section);
+      const estimate=style.containIntrinsicBlockSize,offscreen=section.offsetTop>innerHeight*2;
+      const cards=section.querySelectorAll('.site-feedback-card');
+      const move=async el=>{
+        el.scrollIntoView({block:'center',behavior:'instant'});
+        await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+        const box=el.getBoundingClientRect();
+        return box.height>0&&box.top>0&&box.bottom<=innerHeight+1;
+      };
+      const end=await move(cards[319]),middle=await move(cards[168]);
+      return {estimate,offscreen,end,middle,y:scrollY,top:cards[168].getBoundingClientRect().top};
+    });
+    assert.equal(first.estimate,'auto 35840px');
+    assert.ok(first.offscreen&&first.end&&first.middle&&first.y>0,JSON.stringify(first));
+    await open();
+    await screen.waitForFunction(y=>Math.abs(y-scrollY)<=1,first.y,{polling:'raf',timeout:4000});
+    const last=await screen.evaluate(()=>{
+      const section=document.querySelector('#content .site-feedback-section');
+      const card=section.querySelectorAll('.site-feedback-card')[168];
+      return {top:card.getBoundingClientRect().top,text:card.querySelector('.site-feedback-body').textContent,
+        strategy:getComputedStyle(section).contentVisibility};
+    });
+    assert.equal(last.strategy,'visible');
+    assert.equal(last.text,'図書館の本棚 169 番の記録です。');
+    assert.ok(Math.abs(last.top-first.top)<=1,JSON.stringify({first,last}));
+    await screen.close();
+  }
+  passed('PASS defer only offscreen feedback layout on phone and tablet with bottom and interior cards intact');
+  passed('PASS restore exact interior card position on reopen with measured comment heights');
   const savedClip=async stale=>{
     const screen=await browser.newPage({...devices['iPhone 13'],serviceWorkers:'block'});
     const src='https://example.test/inside.webm',link='<a href="'+src+'">'+src+'</a>';
@@ -3296,7 +3343,37 @@ async function main(){
           post.querySelectorAll('br').length,post.textContent.replace(/[\s\u200b]+/g,''),root.innerHTML.includes(keep)];
         const once=root.innerHTML;
         normalizeReaderArticleSpacing(root);
-        return {zero,frames,missing,running,idle,flow,stable:root.innerHTML===once};
+        const sample=document.createElement('section');
+        sample.className='content';
+        sample.style.cssText='position:fixed;top:8px;left:8px;width:290px;font-size:16px;line-height:1.6';
+        document.body.append(sample);
+        const read=html=>{
+          sample.innerHTML=html;
+          const before=sample.textContent;
+          markReaderBlankLines(sample);
+          const visible=[...sample.querySelectorAll('br')].filter(br=>getComputedStyle(br).display!=='none');
+          const once=sample.innerHTML;
+          markReaderBlankLines(sample);
+          const rows=[...sample.querySelectorAll('span')].map(node=>node.getBoundingClientRect().top);
+          return {visible:visible.length,unchanged:before===sample.textContent&&once===sample.innerHTML,
+            height:sample.getBoundingClientRect().height,rows};
+        };
+        const three=read('最初<br>次の行<br>最後');
+        const two=read('最初<br>最後');
+        const split=read('最初<br>次の行<br> \u200b <!--空行--> <br>&nbsp;<br>最後');
+        const inline=read('<span>前<br>次<br>終</span><span>続き</span>');
+        const safe=read('<pre>上<br><br>下</pre><code>前<br><br>後</code>');
+        const author=read('前<br>0<br>。<br>🙂<br>後');
+        sample.innerHTML='前<br> \u200b <br>後';
+        markReaderBlankLines(sample);
+        const tail=sample.querySelector('br:last-of-type');
+        const old=getComputedStyle(tail).display;
+        tail.previousSibling.nodeValue='追記';
+        markReaderBlankLines(sample);
+        const restored=old==='none'&&getComputedStyle(tail).display!=='none';
+        sample.remove();
+        const breaksOK={three,two,split,inline,safe,author,restored};
+        return {zero,frames,missing,running,idle,flow,breaksOK,stable:root.innerHTML===once};
       },src);
       assert.deepEqual(records.errors,[]);assert.equal(records.external,0);
       flowChecks.push({...result,hits});
@@ -3309,7 +3386,19 @@ async function main(){
   passed('PASS a delayed GIF with a failed poster starts once on screen and stops off screen');
   for(const r of flowChecks){assert.deepEqual(r.flow,[0,1,1,'最初次',true]);assert.equal(r.stable,true);}
   passed('PASS normalize runs of blank lines once without altering protected comments, headers and preformatted text');
-  assert.equal(completed.size,180,'article quality check count');
+  for(const {breaksOK:r} of flowChecks){
+    assert.equal(r.three.visible,2);assert.equal(r.two.visible,1);
+    assert.ok(r.three.height-r.two.height>20);
+    assert.equal(r.inline.visible,2);assert.equal(r.author.visible,4);
+  }
+  passed('PASS preserve authored line breaks separated by ordinary text, zero, punctuation and emoji');
+  for(const {breaksOK:r} of flowChecks){
+    assert.equal(r.split.visible,2);assert.equal(r.three.height,r.split.height);
+    assert.equal(r.safe.visible,4);assert.equal(r.restored,true);
+    for(const sample of [r.three,r.two,r.split,r.inline,r.safe,r.author])assert.equal(sample.unchanged,true);
+  }
+  passed('PASS collapse only blank runs and preserve code and inserted text on the second layout');
+  assert.equal(completed.size,184,'article quality check count');
   console.log('PASS ARTICLE_QUALITY '+completed.size);
  }finally{await browser.close()}
 }
