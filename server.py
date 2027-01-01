@@ -187,6 +187,7 @@ def schedule_retention(force=False):
 VIEWER_ACTIVITY_LOCK = threading.Lock()
 VIEWER_LAST_ACTIVITY = 0.0
 VIEWER_ACTIVE_SECONDS = 100.0
+REFILL_UNTIL = 0.0
 
 # Only two completion times, no URL or request state. A background archive
 # is neither a page view nor permission to publish additional entries.
@@ -202,15 +203,20 @@ def prefetch_recently_busy():
                 time.monotonic()-PREFETCH_BODIES[0]<STANDBY_INTERVAL_SECONDS)
 
 
-def mark_viewer_active():
-    global VIEWER_LAST_ACTIVITY
+def mark_viewer_active(refill=0):
+    global VIEWER_LAST_ACTIVITY, REFILL_UNTIL
     with VIEWER_ACTIVITY_LOCK:
         VIEWER_LAST_ACTIVITY = time.monotonic()
+        if refill:
+            # Finish the requested refill even if the viewer closes. Bound
+            # the idle lifetime to one tick per pair plus one scheduling tick.
+            ticks = (refill + STANDBY_BATCH - 1) // STANDBY_BATCH
+            REFILL_UNTIL = VIEWER_LAST_ACTIVITY + (ticks + 1) * STANDBY_INTERVAL_SECONDS
 
 def viewer_recently_active():
     with VIEWER_ACTIVITY_LOCK:
         return (VIEWER_LAST_ACTIVITY > 0 and
-                time.monotonic() - VIEWER_LAST_ACTIVITY < VIEWER_ACTIVE_SECONDS)
+                time.monotonic() < max(VIEWER_LAST_ACTIVITY + VIEWER_ACTIVE_SECONDS, REFILL_UNTIL))
 
 def standby_release_pump(stop_event):
     """Best-effort server-side 5s tick; does not touch existing article bodies."""
@@ -249,7 +255,7 @@ def standby_release_pump(stop_event):
 
 LEGACY_CLEANUP_LOCK = threading.RLock()
 LEGACY_CLEANUP_STATE = {"running":False,"last_run":0.0,"result":{"removed":0,"freed_bytes":0}}
-UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.353"
+UA = "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 Chrome/153 Safari/537.36 RPiMatome/0.1.354"
 IMAGE_EXT_RE = re.compile(r"\.(?:jpe?g|png|gif|webp|avif|bmp)(?:$|[?#])", re.I)
 FEED_HINT_RE = re.compile(r"(?:\.rdf(?:$|[?#])|/feed/?(?:$|[?#])|[?&](?:xml|feed)(?:=|&|$)|new-soku\.net/new\.php|2chub\.sekaiwatch\.jp|matomeant\.com|owata-net\.com|ikioi\.jp)", re.I)
 
@@ -1136,7 +1142,7 @@ def resolve_instagram_post(raw_url):
     return {'ok':False,'post_id':info['id'],'post_url':info['url'],'kind':info['kind'],'error':last_error}
 
 class Handler(SimpleHTTPRequestHandler):
-    server_version = "RPiMatome/0.1.353"
+    server_version = "RPiMatome/0.1.354"
     protocol_version = "HTTP/1.1"
     def _mark_interactive_request(self):
         # A suspended app may refresh a list, prefetch a body or renew a
@@ -1306,8 +1312,8 @@ class Handler(SimpleHTTPRequestHandler):
                                "viewer_active":viewer_recently_active(),
                                "auto_release_seconds":STANDBY_INTERVAL_SECONDS,
                                "auto_release_batch":STANDBY_BATCH,
-                               "full_buffer_swap_seconds":FULL_BUFFER_SWAP_INTERVAL_SECONDS,
-                               "full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH,
+                               "full_buffer_swap_seconds":0,
+                               "full_buffer_swap_batch":0,
                                "refill_state":refill_state,
                                "candidate_pending":pending,
                                "candidate_retry_due":retry,
@@ -1334,7 +1340,7 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception: return self._json({"ok":False,"error":"bad name"},400)
             if data is None: return self._json({"ok":False,"error":"not found"},404)
             return self._json({"ok":True,"data":data})
-        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.353","build":353,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":FULL_BUFFER_SWAP_BATCH,"new_max":MAX_NEW_BUFFER})
+        if u.path == "/api/health": return self._json({"ok":True,"version":"0.1.354","build":354,"publication_mode":"ready-only","app_api":1,"standby_release_worker":True,"standby_release_owner":"viewer_server_only","new_buffer_ack":2,"hidden_manifest":True,"new_buffer_state":True,"full_buffer_swap_batch":0,"new_max":MAX_NEW_BUFFER})
         return super().do_GET()
     def do_HEAD(self):
         u=urllib.parse.urlparse(self.path)
@@ -1356,6 +1362,17 @@ class Handler(SimpleHTTPRequestHandler):
             if not isinstance(data,dict):raise ValueError('JSON object required')
         except (ValueError,UnicodeError):
             return self._json({"ok":False,"error":"JSON object required"},400)
+        if u.path == "/api/exchange-new":
+            try:
+                result=READY.exchange_new(data.get("urls"))
+            except ValueError:
+                return self._json({"ok":False,"error":"invalid or stale selection"},409)
+            except sqlite3.OperationalError as exc:
+                if not any(t in str(exc).lower() for t in ("locked","busy")):raise
+                return self._json({"ok":False,"error":"new buffer busy"},503)
+            mark_viewer_active(MAX_NEW_BUFFER-result["new_buffer"])
+            schedule_retention()
+            return self._json(result)
         if u.path == "/api/consume-new-buffer":
             mark_viewer_active()
             through=data.get("through") if isinstance(data,dict) else None
@@ -1674,7 +1691,7 @@ class ViewerHandler(Handler):
 def main():
     ap=argparse.ArgumentParser(); ap.add_argument("--host",default="0.0.0.0"); ap.add_argument("--port",type=int,default=int(CFG["port"])); args=ap.parse_args()
     httpd=ThreadingHTTPServer((args.host,args.port),ViewerHandler)
-    print(f"RPi Matome Server v0.1.353  http://{args.host}:{args.port}/")
+    print(f"RPi Matome Server v0.1.354  http://{args.host}:{args.port}/")
     print(f"cache: text {CFG['text_retention_days']}d / image {CFG['image_retention_days']}d / max {CFG['max_cache_gb']}GB")
     stop_release=threading.Event()
     release_thread=threading.Thread(target=standby_release_pump, args=(stop_release,),

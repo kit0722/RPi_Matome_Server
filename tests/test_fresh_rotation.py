@@ -31,22 +31,22 @@ class FreshRotation(unittest.TestCase):
                 c.execute('UPDATE articles SET item=? WHERE url=?',
                           (json.dumps({'link': row['url']}), row['url']))
         state = self.store.new_buffer_status()
-        self.assertTrue(state['auto_slide_eligible'])
+        self.assertFalse(state['auto_slide_eligible'])
         self.assertFalse(state['standby_full'])
         self.assertEqual(state['standby_ready'], 1996)
-        self.assertEqual(self.tick(), 16)
+        self.assertEqual(self.tick(), 0)
         items = self.store.list_ready()
         self.assertEqual(len(items), 1000)
         self.assertEqual(len({r['link'] for r in items}), 1000)
         self.assertEqual([r['link'].split('/')[-1] for r in items[:16]],
-                         list(map(str, range(5015, 4999, -1))))
-        self.assertGreater(items[0]['ready_time'], items[0]['completed_at_ms'])
-        self.assertEqual(items[0]['completed_at_ms'], 2000001)
+                         list(map(str, range(1999, 1983, -1))))
+        self.assertEqual(items[0]['ready_time'], items[0]['completed_at_ms']*1000)
+        self.assertEqual(items[0]['completed_at_ms'], 1999)
         self.assertEqual(self.counts()[0], 500)
         self.assertEqual(len(self.counts()[1]), 500)
         self.assertEqual(self.tick(), 0)
         state = self.store.new_buffer_status()
-        self.assertEqual((state['standby_ready'], state['standby_target']), (1980, 2000))
+        self.assertEqual((state['standby_ready'], state['standby_target']), (1996, 2000))
         self.assertFalse(state['auto_slide_eligible'])
 
     def test_single_completion_retry_and_tied_cutoff(self):
@@ -60,21 +60,21 @@ class FreshRotation(unittest.TestCase):
         self.assertEqual(self.tick(), 0)
         with self.store.connect() as c:
             c.execute("UPDATE articles SET release_time=1501 WHERE url LIKE '%/new/1501'")
-        self.assertEqual(self.tick(), 1)
+        self.assertEqual(self.tick(), 0)
         self.assertEqual(self.counts()[0], 500)
 
     def test_burst_and_late_completion(self):
         self.prepare(21, 1900)
-        self.assertEqual(self.tick(), 20)
+        self.assertEqual(self.tick(), 0)
         self.assertEqual(self.store.release_waiting()['slid_count'], 0)
-        self.assertEqual(self.tick(), 1)
+        self.assertEqual(self.tick(), 0)
         self.assertEqual(self.tick(), 0)
         self.seed('late', 6000, 6001, hidden=True)
         with self.store.connect() as c:
             c.execute("UPDATE articles SET ready_time=2000002 WHERE url LIKE '%/late/%'")
-        self.assertEqual(self.tick(), 1)
+        self.assertEqual(self.tick(), 0)
         self.assertEqual(self.counts()[0], 500)
-        self.assertEqual(self.store.new_buffer_status()['standby_ready'], 1900)
+        self.assertEqual(self.store.new_buffer_status()['standby_ready'], 1922)
 
     def test_body_revision_repair_no_republication(self):
         import hashlib
@@ -124,15 +124,15 @@ assert s.READY.set_standby_target(n)==n
     def test_full_refill_is_not_repeatedly_drained(self):
         self.prepare(40, 1960)
         for cycle in range(2):
-            self.assertEqual(self.tick(), 20)
+            self.assertEqual(self.tick(), 0)
             self.assertEqual(self.tick(), 0)
             self.assertFalse(self.store.new_buffer_status()['auto_slide_eligible'])
-            self.assertEqual(self.store.new_buffer_status()['standby_ready'], 1980)
+            self.assertEqual(self.store.new_buffer_status()['standby_ready'], 2000+21*cycle)
             self.seed('late'+str(cycle), 6000, 6001, hidden=True)
             with self.store.connect() as c:
                 c.execute("UPDATE articles SET ready_time=? WHERE url LIKE ?",
                           (2000002 + cycle*2, '%/late'+str(cycle)+'/%'))
-            self.assertEqual(self.tick(), 1)
+            self.assertEqual(self.tick(), 0)
             self.assertEqual(self.tick(), 0)
             if cycle == 0:
                 self.seed('refill', 7000, 7020, hidden=True)
@@ -143,6 +143,6 @@ assert s.READY.set_standby_target(n)==n
         self.prepare(1, 1255)
         with self.store.connect() as c:
             c.execute("INSERT INTO status VALUES ('rotation_since_ms','1000')")
-        self.assertEqual(self.tick(), 1)
         self.assertEqual(self.tick(), 0)
-        self.assertEqual(self.store.new_buffer_status()['standby_ready'], 1255)
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.store.new_buffer_status()['standby_ready'], 1256)

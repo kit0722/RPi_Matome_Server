@@ -3,6 +3,8 @@ from unittest.mock import patch
 from ready_store import ReadyStore
 
 class RetentionTests(unittest.TestCase):
+    # Exercise cleanup failures and leases under stock pressure.
+    @patch.object(ReadyStore, "_stock_capacity", new=staticmethod(lambda target: 0))
     def test_restart_offline_expiry_removal_and_storage(self):
         with tempfile.TemporaryDirectory() as tmp:
             s=ReadyStore(tmp)

@@ -2530,7 +2530,7 @@ function showNewBadge(count=0) {
   newBadge.dataset.mode = "new";
   newBadge.classList.remove("update-state");
   const maxed = Number(count) >= 500;
-  newBadge.textContent = maxed ? "新着MAX 500件" : (count > 0 ? `新着あり ${count}件` : "新着あり");
+  newBadge.textContent = "新着100";
   newBadge.title = maxed ? "新着500件。待機記事は裏で保持しています" : "新着記事を表示";
   window.__matomeForceHeaderBadge?.();
   newBadge.style.setProperty("background", maxed ? "#ef6c00" : "#e53935", "important");
@@ -2561,41 +2561,7 @@ function applyFreshList(items) {
   return true;
 }
 
-function applyPeerCommittedList(items, cutoff) {
-  if(!Array.isArray(items)||!items.length||!(Number(cutoff)>0))return false;
-  // The cutoff is stored in seconds; public ready_time is in milliseconds.
-  const committed=items.filter(x=>normalizePublicEpochMs(x?.ready_time||x?.timestamp||0)<=Number(cutoff)*1000).slice(0,500);
-  if(!committed.length)return false;
-  const mobile=isMobileLayout();
-  const scroller=mobile?(document.scrollingElement||document.documentElement):leftPaneEl;
-  const oldScroll=scroller?.scrollTop||0;
-  const viewTop=mobile?0:(leftPaneEl?.getBoundingClientRect().top||0);
-  const firstVisible=[...listEl.querySelectorAll('.item')].find(row=>row.getBoundingClientRect().bottom>viewTop+6);
-  const anchorLink=firstVisible?.dataset.link||'';
-  const anchorTop=firstVisible?.getBoundingClientRect().top||0;
-  const oldPage=currentPage;
-  allItems=committed;
-  fillSourceFilter(allItems);
-  newestSnapshot=newestItemSnapshot(allItems);
-  rememberCurrentItems(allItems);
-  saveListCache(allItems);
-  void renewFrozenListLeases(allItems,true);
-  pendingFreshItems=null;
-  currentPage=oldPage;
-  lastRenderKey='';
-  render(true,{preserveReader:true});
-  requestAnimationFrame(()=>{
-    const target=anchorLink?[...listEl.querySelectorAll('.item')].find(row=>row.dataset.link===anchorLink):null;
-    const scrollerTarget=mobile?window:leftPaneEl;
-    if(target){
-      const delta=target.getBoundingClientRect().top-anchorTop;
-      if(Math.abs(delta)>0.5)scrollerTarget?.scrollBy?.({top:delta,behavior:'auto'});
-    }else scrollerTarget?.scrollTo?.({top:oldScroll,behavior:'auto'});
-  });
-  return true;
-}
-
-// Poll tiny state metadata; download the 500-1000 titles only on tap or peer commit.
+// Only bootstrap or a button press downloads the full title list.
 // Bound the entire JSON read, including response-body delivery. iOS may
 // suspend an outstanding fetch across device lock; never hold UI guards forever.
 const liveRequests = new Set();
@@ -2645,33 +2611,20 @@ async function checkForNewOnly(applyIfFound=false, syncPeerState=false) {
     if(sequence!==newBufferSequence||newBufferCommitInFlight)return;
     const freshCutoff=Number(live?.new_buffer_cutoff||0);
     const knownCutoff=storedServerBufferCutoff();
-    if(syncPeerState&&freshCutoff>0&&(knownCutoff<=0||freshCutoff>knownCutoff+0.5)){
-      const fresh=await fetchReadyList();
-      if(sequence!==newBufferSequence||newBufferCommitInFlight)return;
-      if(applyPeerCommittedList(fresh.items,freshCutoff))
-        rememberServerBufferCutoff(freshCutoff);
-    }else if(knownCutoff<=0&&freshCutoff>0){
-      rememberServerBufferCutoff(freshCutoff);
-    }
+    // Peers and polling can change the badge only.
+    if(knownCutoff<=0 && freshCutoff>0)rememberServerBufferCutoff(freshCutoff);
     if(!allItems.length){
       const fresh=await fetchReadyList();
-      if(sequence!==newBufferSequence||newBufferCommitInFlight)return;
-      if(fresh?.items?.length){
-        applyFreshList(fresh.items);
-        rememberServerBufferCutoff(freshCutoff);
-      }
+      if(sequence!==newBufferSequence||newBufferCommitInFlight||allItems.length)return;
+      const initial=fresh.items.filter(item=>item.window_tier!=='new');
+      if(initial.length)applyFreshList(initial);
     }
     const count=Math.min(500,Math.max(0,Number(live?.new_buffer||0)));
     pendingFreshItems=null;
     pendingFreshPreparation=live;
     latestNewCount=count;
-    if(count>0){
-      if(applyIfFound){
-        const fresh=await fetchReadyList();
-        if(sequence!==newBufferSequence||newBufferCommitInFlight)return;
-        applyFreshList(fresh.items);
-      }else showNewBadge(count);
-    }else hideNewBadge(lastListDisplayTime());
+    if(count>0)showNewBadge(count);
+    else hideNewBadge(lastListDisplayTime());
   }catch{
     if(newBadge.dataset.mode!=='new')showUpdateBadge(lastListDisplayTime());
   }finally{
@@ -2814,7 +2767,8 @@ async function load(forceNetwork=false) {
     // Do not restore legacy/raw lists: only the server's committed ready set is authoritative.
     const result=await fetchReadyList();
     if (token!==loadToken)return;
-    allItems=result.items.slice(0,500);fillSourceFilter(allItems);
+    if(allItems.length || newBufferCommitInFlight)return;
+    allItems=result.items.filter(item=>item.window_tier!=='new').slice(0,500);fillSourceFilter(allItems);
     void renewFrozenListLeases(allItems,true);
     rememberServerBufferCutoff(result?.preparation?.new_buffer_cutoff);
     newestSnapshot=newestItemSnapshot(allItems);rememberCurrentItems(allItems);
@@ -3089,7 +3043,7 @@ function showStandbyInventory(data){
   const count=Math.max(0,Number(data.new_buffer||0));
   const full=count>=Number(data.new_max||500);
   const cycle=full
-    ? '満杯時は条件が揃うと最短'+(data.full_buffer_swap_seconds||30)+'秒ごとに最大'+(data.full_buffer_swap_batch||20)+'件を入れ替え'
+    ? '満杯のため補充停止。通常一覧は新着100を押したときだけ更新'
     : '閲覧中は'+(data.auto_release_seconds||5)+'秒ごとに最大'+(data.auto_release_batch||2)+'件を補充';
   field.textContent='待機 '+ready+'件（再準備中を含む保持 '+held+'件）／ 新着 '+count+'件。'+cycle+'。';
 }
@@ -3318,46 +3272,32 @@ function startStandbyReleaseLoop(immediate=false){
   standbyReleaseTimer=setTimeout(releaseStandbyTick,immediate?250:5000);
 }
 
-async function consumeServerNewBuffer(through) {
-  const result=await fetchLiveJSON('/api/consume-new-buffer',{
-    method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify(through>0?{through}:{})
-  },17000);
-  if(result?.ok!==true)throw new Error('新着の確定に失敗しました');
-  const actual=Number(result.new_buffer_cutoff||0);
-  if(through>0 && actual+0.001<through)throw new Error('確認した新着がまだ確定されていません');
-  rememberServerBufferCutoff(actual);
-  return result;
-}
-
 let newBadgeTapRunning=false;
 newBadge.addEventListener('click',async()=>{
   if(newBadgeTapRunning)return;
-  if(newBadge.dataset.mode!=='new'){forceLatestListTop();return;}
   newBadgeTapRunning=true;
   newBufferCommitInFlight=true;
   ++newBufferSequence;
   const beforeCount=Math.max(1,latestNewCount);
   try{
     newBadge.textContent='新着 '+beforeCount+'件を反映中…';
-    let meta=pendingFreshPreparation;
-    if(!meta)meta=await fetchNewBufferState();
-    const through=Number(meta?.latest_new_release_time||0);
-    const result=await consumeServerNewBuffer(through);
-    let confirmed=Array.isArray(result.items)&&result.items.length?result.items:null;
-    if(!confirmed?.length){
-      const fresh=await fetchReadyList();
-      confirmed=fresh.items;
+    const fresh=await fetchReadyList();
+    if(fresh._offlineSnapshot || !fresh.items.length)throw Error('一覧の取得失敗');
+    const excluded=new Set([...allItems.map(r=>r.link),...readSet()]);
+    const incoming=fresh.items.filter(item=>{
+      if(item.window_tier!=='new'||!item.ready||excluded.has(item.link)||disabledSources.has(item.source||''))return false;
+      excluded.add(item.link);
+      return true;
+    }).slice(0,100);
+    if(!allItems.length){
+      applyFreshList(fresh.items.filter(row=>row.window_tier!=='new'));
+      return;
     }
-    // Another standby item can release *during* the acknowledgement. Keep
-    // these newer-than-cutoff rows behind the red new badge, not mixed into
-    // the already committed 500 before the next tap.
-    const commitCutoff=Number(result.new_buffer_cutoff||0);
-    const committed=commitCutoff>0?
-      confirmed.filter(item=>normalizePublicEpochMs(item?.ready_time||item?.timestamp||0)
-        <= commitCutoff*1000+1):[];
-    if(!applyFreshList(committed.length?committed:confirmed))
-      throw new Error('一覧を更新できません');
+    if(!incoming.length){showNewBadge(latestNewCount);forceLatestListTop();return;}
+    const result=await fetchLiveJSON('/api/exchange-new',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify({urls:incoming.map(row=>row.link)})});
+    if(!result.ok)throw Error('新着の確定失敗');
+    if(!applyFreshList([...incoming,...allItems]))throw Error('更新失敗');
     const left=Math.max(0,Number(result.new_buffer||0));
     latestNewCount=left;
     if(left>0)showNewBadge(left);
@@ -3430,12 +3370,12 @@ function restoreMobileReturnSnapshot() {
 if (!WORKER_MODE) {
   const restoredExactList = restoreMobileReturnSnapshot();
   if (restoredExactList) {
-    // Keep the restored list stable, but also follow a committed-buffer change made by the other device.
+    // A peer changes the badge, never this list.
     scheduleNewCheck();
     checkForNewOnly(false,true);
   } else {
     // v0.1.218: keep the visible list stable across normal launch/F5.
-    // A peer device consuming the shared buffer may update only the committed 500 rows.
+    // Keep the local order until an explicit tap.
     const cached = restoreListCache();
     if (cached?.items?.length) {
       allItems = cached.items.slice(0, 500);

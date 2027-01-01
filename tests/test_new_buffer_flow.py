@@ -57,14 +57,14 @@ class NewBufferFlowTests(unittest.TestCase):
         self.seed('spare',5000,5001,hidden=True)
         counts(500,500,2000)
         response=self.store.release_waiting()
-        self.assertEqual((response['released_count'],response['slid_count']),(20,20))
-        counts(500,500,1980)
+        self.assertEqual((response['released_count'],response['slid_count']),(0,0))
+        counts(500,500,2000)
         self.store.consume_new_buffer(through=bound)
-        counts(500,20,1980)
+        counts(500,0,2000)
         self.store.consume_new_buffer(through=bound)
-        counts(500,20,1980)
+        counts(500,0,2000)
         self.store.consume_new_buffer()
-        counts(500,0,1980)
+        counts(500,0,2000)
 
     def test_retired_body_and_inventory_share_the_same_read_lease(self):
         self.seed("lease", 1, 2)
@@ -178,6 +178,8 @@ class NewBufferFlowTests(unittest.TestCase):
     def test_1000_ready_standby_is_a_distinct_stock_target(self):
         self.seed("base", 1000, 1500)
         self.seed("hidden", 3000, 4000, hidden=True)
+        self.assertEqual(self.store.standby_target(), 2000)
+        self.store.set_standby_target(1000)
         self.assertEqual(self.store.standby_target(), 1000)
         self.assertEqual(self.store.initial_progress()["standby_ready"], 1000)
         self.assertEqual(self.store.new_buffer_status()["standby_ready"], 1000)
@@ -201,7 +203,7 @@ class NewBufferFlowTests(unittest.TestCase):
         self.assertIn("if not viewer_recently_active():",server)
         self.assertIn("READY.release_waiting()",server)
 
-    def test_full_500_is_replaced_20_for_20_atomically(self):
+    def test_full_500_remains_fixed(self):
         self.seed("base", 1000, 1500)
         self.seed("new", 1500, 2000)
         self.seed("hidden", 3000, 4000, hidden=True)
@@ -209,20 +211,20 @@ class NewBufferFlowTests(unittest.TestCase):
         self.assertEqual(before["new_buffer"], 500)
         self.assertEqual(before["standby_ready"], 1000)
         released = self.store.release_waiting()
-        self.assertTrue(released["released"])
-        self.assertEqual(released["slid_count"], 20)
-        self.assertEqual(released["released_count"], 20)
+        self.assertFalse(released["released"])
+        self.assertEqual(released["slid_count"], 0)
+        self.assertEqual(released["released_count"], 0)
         self.assertEqual(released["new_buffer"], 500)
-        self.assertEqual(released["standby"], 980)
+        self.assertEqual(released["standby"], 1000)
         after = self.store.new_buffer_status()
         self.assertEqual(after["new_buffer"], 500)
-        self.assertEqual(after["standby_ready"], 980)
-        self.assertEqual(after["new_buffer_cutoff"], 1519.0)
+        self.assertEqual(after["standby_ready"], 1000)
+        self.assertEqual(after["new_buffer_cutoff"], 1499.0)
         manifest = self.store.app_manifest(scope="all")
         new_urls = [row["url"] for row in manifest if row["tier"] == "new"]
         self.assertEqual(len(new_urls), 500)
-        self.assertEqual(sum("/hidden/" in url for url in new_urls), 20)
-        self.assertNotIn("https://example.test/new/1500", new_urls)
+        self.assertEqual(sum("/hidden/" in url for url in new_urls), 0)
+        self.assertIn("https://example.test/new/1500", new_urls)
 
     def test_less_than_20_ready_preserves_the_original_500(self):
         self.seed("new", 1500, 2000)
@@ -241,39 +243,39 @@ class NewBufferFlowTests(unittest.TestCase):
         self.seed("hidden", 3000, 4020, hidden=True)
         first = self.store.release_waiting()
         second = self.store.release_waiting()
-        self.assertEqual(first["slid_count"], 20)
+        self.assertEqual(first["slid_count"], 0)
         self.assertEqual(second["slid_count"], 0)
         self.assertEqual(second["new_buffer"], 500)
         with self.store.connect() as db:
             db.execute("INSERT OR REPLACE INTO status(key,value) VALUES (?,?)",
                        ("auto_slide_last_ms", json.dumps(0)))
         third = self.store.release_waiting()
-        self.assertEqual(third["slid_count"], 20)
+        self.assertEqual(third["slid_count"], 0)
         self.assertEqual(third["new_buffer"], 500)
-        self.assertEqual(self.store.new_buffer_status()["standby_ready"], 980)
+        self.assertEqual(self.store.new_buffer_status()["standby_ready"], 1020)
 
-    def test_simultaneous_full_swaps_publish_one_batch(self):
+    def test_simultaneous_full_ticks_keep_all_rows(self):
         self.seed("new", 1500, 2000)
         self.seed("hidden", 3000, 4020, hidden=True)
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
             results = list(executor.map(lambda _: self.store.release_waiting(), range(3)))
-        self.assertEqual(sum(row["slid_count"] for row in results), 20)
+        self.assertEqual(sum(row["slid_count"] for row in results), 0)
         self.assertTrue(all(row["new_buffer"] == 500 for row in results))
-        self.assertEqual(self.store.new_buffer_status()["standby_ready"], 1000)
+        self.assertEqual(self.store.new_buffer_status()["standby_ready"], 1020)
 
     def test_swap_is_invisible_to_concurrent_reader_until_commit(self):
         self.seed("new", 1500, 2000)
         self.seed("hidden", 3000, 4000, hidden=True)
-        with self.store.connect() as writer:
-            writer.execute("BEGIN IMMEDIATE")
-            self.assertEqual(self.store._slide_full_new_buffer(writer), 20)
-            # The reader's separate WAL transaction sees the old full list.
-            before = self.store.new_buffer_status()
-            self.assertEqual(before["new_buffer"], 500)
-            self.assertEqual(before["standby_ready"], 1000)
-        after = self.store.new_buffer_status()
-        self.assertEqual(after["new_buffer"], 500)
-        self.assertEqual(after["standby_ready"], 980)
+        with self.store.connect() as reader:
+            reader.execute("BEGIN")
+            self.assertEqual(self.store._buffer_cutoff(reader),1499)
+            result=self.store.exchange_new([f"https://example.test/new/{i}" for i in range(1999,1899,-1)])
+            self.assertEqual(result["consumed_count"],100)
+            self.assertEqual(self.store._buffer_cutoff(reader),1499)
+            self.assertEqual(reader.execute("SELECT COUNT(*) FROM articles WHERE release_time>1499").fetchone()[0],500)
+        after=self.store.new_buffer_status()
+        self.assertEqual(after["new_buffer"],400)
+        self.assertEqual(after["standby_ready"],1000)
 
     def test_full_buffer_slide_still_keeps_500_max(self):
         self.seed("base", 1000, 1500)

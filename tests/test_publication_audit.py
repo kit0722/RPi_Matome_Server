@@ -70,9 +70,9 @@ class PublicationTests(unittest.TestCase):
         self.seed('current',2400,2402,hidden=True)
         with self.store.connect() as c:
             c.execute("UPDATE articles SET ready_time=2400000 WHERE url LIKE '%/current/%'")
-        self.assertEqual(self.store.release_waiting()['slid_count'],2)
         self.assertEqual(self.store.release_waiting()['slid_count'],0)
-        self.assertEqual(self.store.new_buffer_status()['standby_ready'],360)
+        self.assertEqual(self.store.release_waiting()['slid_count'],0)
+        self.assertEqual(self.store.new_buffer_status()['standby_ready'],362)
 
     def test_new_and_committed_tie_order_matches_manifest(self):
         self.seed('new',1500,1502)
@@ -104,6 +104,21 @@ class EndpointTests(unittest.TestCase):
 
     def post(self,value):
         return self.request('/api/standby-settings','POST',json.dumps({'standby_articles':value}))
+
+    def test_exchange_http_reject_repeat_and_bounded_refill(self):
+        m=self.module
+        self.enterContext(patch.object(m, 'REFILL_UNTIL', 0))
+        def exchange(urls):
+            return self.request('/api/exchange-new','POST',json.dumps({'urls':urls}))
+        for invalid in [[], [self.url]*2, ['unpublished']]:
+            self.assertEqual(exchange(invalid)[0],409)
+        status,d=exchange([self.url])
+        self.assertEqual((status,d['consumed_count'],d['new_buffer']),(200,1,0))
+        self.assertEqual(exchange([self.url])[1]['consumed_count'],0)
+        with patch.object(m.time,'monotonic',return_value=m.VIEWER_LAST_ACTIVITY+250):
+            self.assertTrue(m.viewer_recently_active())
+        with patch.object(m.time,'monotonic',return_value=m.VIEWER_LAST_ACTIVITY+1260):
+            self.assertFalse(m.viewer_recently_active())
 
     def test_bad_or_partial_config_not_replaced(self):
         for raw in ('{', '[]', 'null'):
@@ -147,5 +162,5 @@ class EndpointTests(unittest.TestCase):
         self.assertTrue(self.request('/api/new-buffer-state')[1]['can_release_from_standby'])
         d = self.request('/api/standby-settings')[1]
         self.assertEqual((d['auto_release_batch'],d['auto_release_seconds']),(2,5))
-        self.assertEqual((d['full_buffer_swap_batch'],d['full_buffer_swap_seconds']),(20,30))
+        self.assertEqual((d['full_buffer_swap_batch'],d['full_buffer_swap_seconds']),(0,0))
         self.assertEqual(d['standby_shortage'],999)

@@ -30,6 +30,8 @@ class StabilityTests(unittest.TestCase):
             c.execute('''INSERT INTO articles(url,item,source_time,ready_time,state,body_file,schema_version,release_time)
               VALUES (?,?,?,?,?,?,?,?)''',(url,item,1500,1500 if body else None,state,name if body else None,33,release))
 
+    # Exercise cleanup failures and leases under stock pressure.
+    @patch.object(ReadyStore, "_stock_capacity", new=staticmethod(lambda target: 0))
     def test_retired_body_failure_cannot_rollback_committed_retirement(self):
         url = 'https://example.test/retire-unlink-error'
         self.seed(url, release=0)
@@ -46,6 +48,8 @@ class StabilityTests(unittest.TestCase):
         self.assertTrue((self.store.bodies/
                          (hashlib.sha256(url.encode('utf-8')).hexdigest()+'.json')).exists())
 
+    # Exercise cleanup failures and leases under stock pressure.
+    @patch.object(ReadyStore, "_stock_capacity", new=staticmethod(lambda target: 0))
     def test_retired_body_removed_after_successful_commit(self):
         url = 'https://example.test/retire-normal'
         self.seed(url, release=0)

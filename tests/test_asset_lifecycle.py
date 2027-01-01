@@ -90,6 +90,8 @@ class AssetLifecycle(unittest.TestCase):
             c.execute("UPDATE articles SET state='retired' WHERE url=?",(self.post,))
         return self.db.bodies/self.row()['body_file']
 
+    # Exercise cleanup failures and leases under stock pressure.
+    @patch.object(ReadyStore, "_stock_capacity", new=staticmethod(lambda target: 0))
     def test_failed_retirement_cannot_remove_gif_or_thumbnail(self):
         body=self.retired()
         real=self.db.connect
@@ -113,6 +115,8 @@ class AssetLifecycle(unittest.TestCase):
         self.assertTrue(self.file.is_file() and self.variant.is_file())
         self.assertEqual(self.file.read_bytes(),self.data)
 
+    # Exercise cleanup failures and leases under stock pressure.
+    @patch.object(ReadyStore, "_stock_capacity", new=staticmethod(lambda target: 0))
     def test_cleanup_failure_is_retried_without_losing_the_identity(self):
         body=self.retired()
         with patch.object(Path,'unlink',side_effect=OSError('not available')):

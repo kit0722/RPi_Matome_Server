@@ -41,5 +41,5 @@
   "selenium_max_swapout_pages_s": 64,
   "selenium_swap_used_hard_pct": 70,
   "selenium_safety_profile_version": 153,
-  "standby_articles": 1000
+  "standby_articles": 2000
 }

@@ -45,7 +45,7 @@ STANDBY_INTERVAL_SECONDS = 5
 FULL_BUFFER_SWAP_BATCH = 20
 FULL_BUFFER_SWAP_INTERVAL_SECONDS = 30
 STANDBY_CHOICES = (500, 1000, 1500, 2000, 2500, 3000)
-DEFAULT_STANDBY = 1000
+DEFAULT_STANDBY = 2000
 MAX_STANDBY = max(STANDBY_CHOICES)
 MAX_PUBLISHED = MAX_BODY_CACHE + MAX_NEW_BUFFER + MAX_STANDBY
 MAX_DISCOVERY = MAX_PUBLISHED
@@ -2419,7 +2419,7 @@ class ReadyStore:
             was_completed = restoring or bool(previous['body_file'] and previous['ready_time'])
             publish_time = previous['ready_time'] if was_completed else now
             marker=self._buffer_cutoff(c)
-            # Only the viewer-active release pump rotates a full 500.
+            # Only a manual exchange advances the reading window.
             if was_completed:
                 # Keep hidden standby (0) hidden through reprepare.
                 previous_release=previous['release_time']
@@ -2544,25 +2544,6 @@ class ReadyStore:
         except Exception:return None
 
 
-    def _rotation_rows(self, c, latest, stock):
-        """Use newly completed articles below target, never drain old reserves."""
-        marker = c.execute("SELECT value FROM status WHERE key='rotation_reserve_ms'").fetchone()
-        # On upgrade, discard the stale b300/301 migration boundary.
-        # Releases are in seconds, completion times in milliseconds.
-        try:
-            since = float(marker['value']) if marker else latest * 1000
-            if not math.isfinite(since) or since <= 0:
-                raise ValueError
-        except (TypeError, ValueError):
-            since = latest * 1000
-        full = stock >= self._standby_target(c)
-        rows = c.execute("""SELECT url FROM articles
-          WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
-            AND release_time<=0 AND state='ready' AND (? OR ready_time>?)
-          ORDER BY source_time DESC,ready_time DESC,url LIMIT ?""",
-          (VIEW_SCHEMA_MIN,full,since,FULL_BUFFER_SWAP_BATCH)).fetchall()
-        return rows, since
-
     @staticmethod
     def _last_release_ms(c, full):
         key = 'auto_slide_last_ms' if full else 'standby_last_release_ms'
@@ -2589,60 +2570,57 @@ class ReadyStore:
             return 0
         return max(0, interval * 1000 - elapsed) / 1000
 
-    def _slide_full_new_buffer(self, c):
-        """Advance the cutoff and publish exactly as many rows in one transaction."""
-        cutoff = self._buffer_cutoff(c)
-        if cutoff is None:
-            return 0
-        oldest = c.execute("""SELECT release_time FROM articles
-          WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
-            AND release_time>? AND state IN ('ready','retry','preparing')
-          ORDER BY release_time ASC,url ASC LIMIT ?""",
-          (VIEW_SCHEMA_MIN,cutoff,MAX_NEW_BUFFER+1)).fetchall()
-        if len(oldest) != MAX_NEW_BUFFER:
-            return 0
-        stock = c.execute("""SELECT COUNT(*) FROM articles
-          WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
-            AND release_time<=0 AND state='ready'""", (VIEW_SCHEMA_MIN,)).fetchone()[0]
-        newest = float(oldest[-1]['release_time'])
-        standby, since = self._rotation_rows(c, newest, stock)
-        batch = len(standby)
-        if not batch:
-            return 0
-        boundary = float(oldest[batch-1]['release_time'])
-        if boundary<=cutoff or float(oldest[batch]['release_time'])<=boundary:
-            # Never advance a timestamp cutoff across a tied batch boundary.
-            return 0
-        now_ms=int(time.time()*1000)
-        if self._release_delay(c, True, now_ms):
-            return 0
-        # All updates use the release_waiting BEGIN IMMEDIATE transaction.
-        # Other readers see the old or new 500, not the intermediate 480.
-        # A full refill becomes reserve after one batch. Use only completions
-        # visible in this transaction. Below target keep the boundary fixed
-        # so a burst of more than one batch survives the next tick.
-        if stock >= self._standby_target(c):
-            since = c.execute("""SELECT MAX(ready_time) FROM articles
-              WHERE schema_version>=? AND body_file IS NOT NULL AND ready_time IS NOT NULL
-                AND release_time<=0 AND state='ready'""", (VIEW_SCHEMA_MIN,)).fetchone()[0]
-        c.execute("INSERT OR REPLACE INTO status(key,value) VALUES ('rotation_reserve_ms',?)",
-                  (json.dumps(since),))
-        released_at=max(time.time(),newest+0.001)
-        c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',
-                  ('new_buffer_cutoff',json.dumps(boundary)))
-        for i,row in enumerate(standby):
-            c.execute("UPDATE articles SET release_time=? WHERE url=?",
-                      (released_at+(batch-i)*0.000001,row['url']))
-        previous=c.execute("SELECT value FROM status WHERE key='auto_slide_total'").fetchone()
-        try:
-            cumulative=int(json.loads(previous['value'])) if previous else 0
-        except (TypeError,ValueError):
-            cumulative=0
-        c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',
-                  ('auto_slide_total',json.dumps(cumulative+batch)))
-        c.execute('INSERT OR REPLACE INTO status(key,value) VALUES (?,?)',
-                  ('auto_slide_last_ms',json.dumps(time.time()*1000)))
-        return batch
+    def exchange_new(self, urls):
+        """Promote only the exact visible selection. A replay never consumes other rows."""
+        if (not isinstance(urls,list) or not 1 <= len(urls) <= 100 or
+                not all(isinstance(x,str) and 0 < len(x) <= 8192 for x in urls) or
+                len(set(urls)) != len(urls)):
+            raise ValueError("invalid selection")
+        with self.connect() as c:
+            c.execute("PRAGMA busy_timeout=1500")
+            c.execute("BEGIN IMMEDIATE")
+            cutoff=self._buffer_cutoff(c)
+            if cutoff is None:
+                raise ValueError("initial load incomplete")
+            fresh=c.execute("""SELECT url,release_time FROM articles WHERE schema_version>=?
+                AND body_file IS NOT NULL AND ready_time IS NOT NULL AND release_time>?
+                AND state IN ('ready','retry','preparing') ORDER BY release_time DESC,url""",
+                (VIEW_SCHEMA_MIN,cutoff)).fetchall()
+            base=c.execute("""SELECT url FROM articles WHERE schema_version>=?
+                AND body_file IS NOT NULL AND ready_time IS NOT NULL AND release_time>0 AND release_time<=?
+                AND state IN ('ready','retry','preparing') ORDER BY release_time DESC,url LIMIT ?""",
+                (VIEW_SCHEMA_MIN,cutoff,MAX_BODY_CACHE)).fetchall()
+            pending={r['url'] for r in fresh}
+            selected=set(urls)
+            committed={r['url'] for r in base}
+            if not selected <= (pending|committed):
+                raise ValueError("selection no longer published")
+            moving=[url for url in urls if url in pending]
+            if moving:
+                # Place this batch immediately above the old cutoff. Keep every
+                # unselected publication in its original order on the new side.
+                stamp=max(time.time(),cutoff)
+                assignments=[]
+                for url in reversed(moving):
+                    stamp=max(stamp+0.000001,math.nextafter(stamp,math.inf))
+                    assignments.append((stamp,url))
+                cutoff=stamp
+                for row in reversed(fresh):
+                    if row['url'] in selected:continue
+                    stamp=max(stamp+0.000001,float(row['release_time']))
+                    if stamp!=row['release_time']:
+                        assignments.append((stamp,row['url']))
+                c.executemany("UPDATE articles SET release_time=? WHERE url=?",assignments)
+                c.execute("INSERT OR REPLACE INTO status(key,value) VALUES ('new_buffer_cutoff',?)",
+                          (json.dumps(cutoff),))
+                # Retire only the tail. Bodies and shared assets stay under
+                # maintenance ownership, even when there is no active lease.
+                c.executemany("""UPDATE articles SET state='retired' WHERE url=? AND state='ready'""",
+                              [(r['url'],) for r in base[MAX_BODY_CACHE-len(moving):]])
+                c.execute("INSERT OR REPLACE INTO status(key,value) VALUES ('standby_last_release_ms',?)",
+                          (json.dumps(time.time()*1000),))
+            return dict(ok=True,consumed_count=len(moving),new_buffer=len(fresh)-len(moving),
+                        new_buffer_cutoff=cutoff,committed=min(MAX_BODY_CACHE,len(base)+len(moving)))
 
     def buffer_count(self):
         with self.connect() as c:
@@ -2680,13 +2658,13 @@ class ReadyStore:
             try:target=self._clamp_standby_target(json.loads(target_row['value'])) if target_row else DEFAULT_STANDBY
             except (ValueError,TypeError):target=DEFAULT_STANDBY
             standby=int(ready['n'] or 0)
-            eligible = count == MAX_NEW_BUFFER and bool(self._rotation_rows(c, latest, standby)[0])
+            eligible = False
             wait = self._release_delay(c, count >= MAX_NEW_BUFFER, time.time() * 1000)
         return {
             'ok':True,
             'initial_complete':raw_cutoff is not None,
             'release_wait_seconds':math.ceil(wait),
-            'full_buffer_swap_seconds':FULL_BUFFER_SWAP_INTERVAL_SECONDS,
+            'full_buffer_swap_seconds':0,
             'new_buffer':min(MAX_NEW_BUFFER,count),
             'new_max':MAX_NEW_BUFFER,
             'new_buffer_cutoff':cutoff,
@@ -2695,8 +2673,8 @@ class ReadyStore:
             'standby_target':target,
             'standby_full':standby>=target,
             'auto_slide_eligible':eligible,
-            'auto_slide_waiting_for_standby':count==MAX_NEW_BUFFER and not eligible,
-            'full_buffer_swap_batch':FULL_BUFFER_SWAP_BATCH,
+            'auto_slide_waiting_for_standby':False,
+            'full_buffer_swap_batch':0,
         }
 
     def release_waiting(self):
@@ -2734,13 +2712,12 @@ class ReadyStore:
         return result,max(0.05,delay-elapsed)
 
     def _release_batch(self, c, now):
-        """Grow by at most two, or atomically rotate up to 20 if full."""
+        """Grow by at most two. A full buffer waits for a manual exchange."""
         now_ms=now*1000.0
         cutoff=self._buffer_cutoff(c)
         if cutoff is None:
             return {'released':False,'released_count':0,'new_buffer':0,'standby':0,'next_interval_seconds':5,'slid_count':0}
-        slid=self._slide_full_new_buffer(c)
-        cutoff=self._buffer_cutoff(c)
+        slid=0
         target_row=c.execute("SELECT value FROM status WHERE key='standby_target'").fetchone()
         try:target=self._clamp_standby_target(json.loads(target_row['value'])) if target_row else DEFAULT_STANDBY
         except Exception:target=DEFAULT_STANDBY
@@ -2887,6 +2864,7 @@ class ReadyStore:
             public_time=(float(row['release_time'])*1000.0 if row['release_time'] else float(row['ready_time'] or 0))
             item.update(source_time=row['source_time'],completed_at_ms=row['ready_time'],ready_time=public_time,timestamp=public_time,
                         thumb=row['thumb'],ready=True,title=row['title'],revision=revision)
+            item['window_tier']='new' if cutoff is not None and row['release_time']>cutoff else 'committed'
             items.append(item)
         return items
 
@@ -3661,6 +3639,10 @@ class ReadyStore:
               FROM articles WHERE state IN ('pending','retry','preparing')""",(now,now,now-86400)).fetchone()
         return {k:int(row[k] or 0) for k in ('pending','retry_due','priority_due','retry_total','preparing','failed')}
 
+    @staticmethod
+    def _stock_capacity(standby_target):
+        return MAX_BODY_CACHE + MAX_NEW_BUFFER + standby_target
+
     def maintain(self):
         """Keep the newest publications and garbage-collect only truly unowned assets.
 
@@ -3699,7 +3681,13 @@ class ReadyStore:
             retired=[r for r in rows if r['url'] not in keep_urls]
             for row in retired:
                 c.execute("UPDATE articles SET state='retired' WHERE url=?",(row['url'],))
-            expired=c.execute("SELECT * FROM articles WHERE state='retired' AND view_until<=? AND url NOT IN (SELECT url FROM article_owners)",(now,)).fetchall()
+            # A removed title is still saved until the stock actually overflows.
+            stored=c.execute("""SELECT COUNT(*) FROM articles WHERE body_file IS NOT NULL
+                    AND state IN ('ready','retry','preparing','retired')""").fetchone()[0]
+            overflow=max(0,stored-self._stock_capacity(standby_target))
+            expired=c.execute("""SELECT * FROM articles WHERE state='retired' AND body_file IS NOT NULL
+                AND view_until<=? AND url NOT IN (SELECT url FROM article_owners)
+                ORDER BY source_time,ready_time,url LIMIT ?""",(now,overflow)).fetchall()
 
             candidates=set()
             retired_files={}
@@ -3752,7 +3740,7 @@ class ReadyStore:
                 c.execute('DELETE FROM asset_sources WHERE path=?',(public,))
                 c.execute('DELETE FROM asset_files WHERE path=?',(public,))
 
-            protected={r['url'] for r in c.execute("SELECT url FROM articles WHERE state IN ('ready','retry','preparing') OR (state='retired' AND (view_until>? OR url IN (SELECT url FROM article_owners)))",(now,))}
+            protected={r['url'] for r in c.execute("SELECT url FROM articles WHERE state IN ('ready','retry','preparing','retired')")}
             # Only queued raw URLs need checking. Probe by primary key.
             protected.update(r['url'] for r in c.execute(
                 'SELECT g.url,s.path FROM raw_gc g CROSS JOIN asset_sources s ON s.url=g.url')
